@@ -103,7 +103,11 @@ class NoiseFitWorker(QObject):
 
 
 class NoiseComparisonWorker(QObject):
-    """The comparison pair: per-cell AF (or OLS) and M2pg, as full unmixed arrays."""
+    """
+    The comparison pair as full unmixed arrays: per-cell AF (or OLS) and
+    M2pg; with ``variant_terms`` in the job, M2pg without and with the
+    spectral variant terms (``af_bend`` in the job: the AF shape bend).
+    """
     finished = Signal(object, object)
     error = Signal(str)
 
@@ -132,15 +136,82 @@ class NoiseComparisonWorker(QObject):
                     fixed_af = (np.asarray(r1['af_idx'], dtype=np.int64) - 1, r1['af_scale'])
             else:
                 left = apply_transfer_matrix(j['transfer'], raw)
+            terms = j.get('variant_terms')
             res = gu.unmix_m2pg(fl, j['spectra'], j['noise'], None if af is None else af.spectra, j['envelope'],
                                 null_var_no_af=j['null_var'], spread=j['spread'], prior_lambda=j['prior_lambda'],
-                                ceiling=j['ceiling'], n_threads=j['n_threads'], fixed_af=fixed_af)
+                                ceiling=j['ceiling'], n_threads=j['n_threads'], fixed_af=fixed_af,
+                                af_bend=j.get('af_bend') if fixed_af is not None else None, variant_terms=terms)
+            index_map = None if af is None else af.index_map
             right = gu.assemble_unmixed(raw, j['transfer'], j['settings'], res, spillover=j['spillover'],
-                                        af_index_map=None if af is None else af.index_map)
+                                        af_index_map=index_map)
+            if terms is not None:
+                first = dict(res, unmixed=res.get('without_terms', res['unmixed']))
+                left = gu.assemble_unmixed(raw, j['transfer'], j['settings'], first, spillover=j['spillover'],
+                                           af_index_map=index_map)
             self.finished.emit(left, right)
         except Exception as e:
             logger.exception('AutoSpectral Noise: comparison failed')
             self.error.emit(str(e) or type(e).__name__)
+
+
+def noise_comparison_job(controller, state: gu.NoiseState, profiles: list, cap: int, clamped: bool = False) -> tuple:
+    """
+    (job, note, key) for NoiseComparisonWorker on up to ``cap`` events of
+    the current sample with its assigned AF ``profiles``: the sample's AF
+    with its noise-aware posterior, the noise model of its particle class
+    (or the clamped-data weights), the envelope or the no-AF negative
+    variances and spread; ``key`` holds what decides the result. Raises
+    ValueError with the status text when the sample cannot be compared.
+    """
+    c = controller
+    _names, spectra = gu.fluor_names_and_spectra(c)
+    if spectra is None:
+        raise ValueError('Fluorophore profiles unavailable.')
+    layout = raw_layout(c)
+    af = resolve_af_for_profiles(c, profiles) if profiles else None
+    if profiles and af is None:
+        raise ValueError('AF matrices are not available yet for this sample. Wait for the spectral '
+                         'process to finish, then run the comparison again.')
+    context = af_posterior.noise_context(c)
+    if context is not None and af is not None and c.current_sample_path is not None:
+        live = c.live_sample_path is not None and c.current_sample_path == c.live_sample_path
+        af = context.attach(af, c.current_sample_path, live=live)
+    note = ''
+    envelope = null_var = spread = None
+    bead = is_bead_sample(c.experiment.samples, c.current_sample_path)
+    noise = state.clamped_model if clamped else state.model_for(bead)
+    if af is not None:
+        envelope = af_envelope_for_profiles(c, profiles)
+        if envelope is None:
+            note = (' The AF profiles have no negative envelope, so the noise model runs without the '
+                    'positivity prior; extract the profiles again to add it.')
+    else:
+        null_var = state.bead_null_var if bead else state.cell_null_var
+        if null_var is None:
+            note = ' No bead negative was fitted, so beads run without the positivity prior.'
+        names_f, _s = gu.fluor_names_and_spectra(c)
+        entry = c.experiment.process.get('af_spread')
+        if spread_is_current(entry, names_f, spectra):
+            spread = np.asarray(entry['spread'], dtype=np.float64)
+    lam = gu.prior_lambda(c.experiment.process)
+    n = len(c.raw_event_data)
+    rows = np.arange(n) if n <= cap else np.sort(np.random.default_rng(0).choice(n, cap, replace=False))
+    key = (
+        c.current_sample_path, tuple(profiles),
+        None if af is None else bytes(np.ascontiguousarray(af.spectra).data),
+        lam, cap,
+        None if envelope is None else np.asarray(envelope['null_var']).tobytes(), bead, clamped,
+        None if af is None or af.posterior is None else af.posterior.fingerprint,
+    )
+    job = {
+        'raw': np.ascontiguousarray(c.raw_event_data[rows]), 'fl_ids': layout['fl_ids'],
+        'transfer': np.array(c.transfer_matrix, dtype=np.float64, copy=True),
+        'settings': c.experiment.settings, 'spillover': c.experiment.process.get('spillover'),
+        'spectra': spectra, 'noise': noise, 'af': af, 'envelope': envelope,
+        'null_var': null_var, 'spread': spread, 'prior_lambda': lam, 'ceiling': layout['ceiling'],
+        'n_threads': max(1, (os.cpu_count() or 2) - 1),
+    }
+    return job, note, key
 
 
 def _selected_text(entry: dict | None) -> dict | None:
@@ -764,50 +835,13 @@ class NoisePage(QWidget):
         if state is None:
             self._cmp_status.setText('Model the noise first.')
             return
-        _names, spectra = gu.fluor_names_and_spectra(c)
-        if spectra is None:
-            self._cmp_status.setText('Fluorophore profiles unavailable.')
+        try:
+            job, note, key = noise_comparison_job(c, state, self._assigned_profiles(),
+                                                  int(self._cmp_events_spin.value()), self._clamped_in_use())
+        except ValueError as exc:
+            self._cmp_status.setText(str(exc))
             return
-        layout = raw_layout(c)
-        profiles = self._assigned_profiles()
-        af = resolve_af_for_profiles(c, profiles) if profiles else None
-        if profiles and af is None:
-            self._cmp_status.setText('AF matrices are not available yet for this sample. Wait for the spectral '
-                                     'process to finish, then run the comparison again.')
-            return
-        context = af_posterior.noise_context(c)
-        if context is not None and af is not None and c.current_sample_path is not None:
-            live = c.live_sample_path is not None and c.current_sample_path == c.live_sample_path
-            af = context.attach(af, c.current_sample_path, live=live)
-        note = ''
-        envelope = null_var = spread = None
-        bead = is_bead_sample(c.experiment.samples, c.current_sample_path)
-        clamped = self._clamped_in_use()
-        noise = state.clamped_model if clamped else state.model_for(bead)
-        if af is not None:
-            envelope = af_envelope_for_profiles(c, profiles)
-            if envelope is None:
-                note = (' The AF profiles have no negative envelope, so the noise model runs without the '
-                        'positivity prior; extract the profiles again to add it.')
-        else:
-            null_var = state.bead_null_var if bead else state.cell_null_var
-            if null_var is None:
-                note = ' No bead negative was fitted, so beads run without the positivity prior.'
-            names_f, _s = gu.fluor_names_and_spectra(c)
-            entry = c.experiment.process.get('af_spread')
-            if spread_is_current(entry, names_f, spectra):
-                spread = np.asarray(entry['spread'], dtype=np.float64)
-        lam = gu.prior_lambda(c.experiment.process)
-        n = len(c.raw_event_data)
-        cap = int(self._cmp_events_spin.value())
-        rows = np.arange(n) if n <= cap else np.sort(np.random.default_rng(0).choice(n, cap, replace=False))
-        state_key = (
-            c.current_sample_path, tuple(profiles),
-            None if af is None else bytes(np.ascontiguousarray(af.spectra).data),
-            self._state_key, lam, cap,
-            None if envelope is None else np.asarray(envelope['null_var']).tobytes(), bead, clamped,
-            None if af is None or af.posterior is None else af.posterior.fingerprint,
-        )
+        state_key = (self._state_key, key)
         if state_key == self._last_cmp_state and self._left_data is not None:
             self._cmp_status.setText(
                 f'No change — redrawing from cached result ({self._left_data.shape[0]:,} events).{note}')
@@ -818,14 +852,6 @@ class NoisePage(QWidget):
         self._plot_right.set_status('Computing...')
         self._cmp_status.setText('Running unmixing on current sample...')
         self._cmp_note = note
-        job = {
-            'raw': np.ascontiguousarray(c.raw_event_data[rows]), 'fl_ids': layout['fl_ids'],
-            'transfer': np.array(c.transfer_matrix, dtype=np.float64, copy=True),
-            'settings': c.experiment.settings, 'spillover': c.experiment.process.get('spillover'),
-            'spectra': spectra, 'noise': noise, 'af': af, 'envelope': envelope,
-            'null_var': null_var, 'spread': spread, 'prior_lambda': lam, 'ceiling': layout['ceiling'],
-            'n_threads': max(1, (os.cpu_count() or 2) - 1),
-        }
         self._pending_cmp_state = state_key
         self._cmp_running = True
         self._cmp_thread = QThread()

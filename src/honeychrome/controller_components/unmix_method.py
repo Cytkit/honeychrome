@@ -11,7 +11,11 @@ Methods (``process['unmixing']``)
           nothing else is ticked.
     M2pg  The noise model with the positivity prior (``gls_unmix.unmix_m2pg``),
           when a noise model is stored and ``noise_model`` is ticked; the
-          noise model of the sample's particle class (beads or cells).
+          noise model of the sample's particle class (beads or cells). With
+          ``variants`` ticked as well, the spectral variant terms learnt for
+          the current noise fit and controls (``variant_terms``) are
+          integrated out in a second pass; without current terms M2pg runs
+          without them.
     Mc    Data clamped at zero: M2pg's path with ``NoiseState.clamped_model``
           (Poisson weights with a floor, M1p, or flat weights, M0p), when
           ``weights`` is ``'clamped'`` (set by Model Noise for clamped data)
@@ -310,6 +314,7 @@ class MethodState:
     noise: object = None                     # gls_unmix.NoiseState
     spread_no_af: np.ndarray | None = None
     variants: dict | None = None             # {'meta', 'active', 'thresholds', 'kernel'}
+    variant_terms: object = None             # variant_terms.VariantTerms for M2pg
     corrected_sets: dict = field(default_factory=dict)
     sample_sets: dict = field(default_factory=dict)
     unmixing_weights: np.ndarray | None = None
@@ -456,6 +461,19 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
             spread_entry = process.get('af_spread')
             if spread_is_current(spread_entry, names, spectra):
                 spread = np.asarray(spread_entry['spread'], dtype=np.float64)
+    terms = None
+    if method == M2PG and unmixing_settings(process)['variants']:
+        from honeychrome.controller_components import variant_terms as vt
+        terms = vt.load_terms(process, controller.experiment_dir, list(names), spectra.shape[1],
+                              vt.terms_fingerprint(controller))
+        if terms is None:
+            logger.warning('Unmixing: spectral variants are ticked with the noise model but no current variant '
+                           'terms are learnt; the noise model runs without them.')
+        else:
+            from honeychrome.controller_components import af_posterior
+            if af_posterior.af_abundance_mode(process) != af_posterior.NOISE_AWARE:
+                logger.warning('Unmixing: the spectral variant terms need the noise-aware AF abundance; samples '
+                               'with an AF profile are unmixed without them.')
     r2_kernel = False
     if method == R2:
         r2_kernel = _r2_kernel_available()
@@ -490,6 +508,8 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
                      kernel=m2p_kernel)
         if method == M2PG and shape_bend_on(process):
             parts['shape_bend'] = gu.SHAPE_BEND_VERSION
+        if terms is not None:
+            parts['variant_terms'] = terms.fingerprint
     if method == R2:
         meta = variants['meta']
         parts.update(active=variants['active'], thresholds=variants['thresholds'], kernel=variants['kernel'],
@@ -504,7 +524,7 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
                    for n, e in (process.get('af_profiles') or {}).items()} if corrected else {}
     return MethodState(
         method=method, fluor_names=tuple(names), spectra=spectra, ceiling=ceiling, prior_lambda=lam,
-        noise=noise, spread_no_af=spread, variants=variants, corrected_sets=corrected,
+        noise=noise, spread_no_af=spread, variants=variants, variant_terms=terms, corrected_sets=corrected,
         sample_sets=membership, unmixing_weights=weights, bead_samples=beads, m2p_kernel=m2p_kernel,
         r2_kernel=r2_kernel, n_threads=n_threads_default(), experiment_dir=str(controller.experiment_dir),
         af_profiles=af_profiles, set_extras=extras, fingerprint=digest(parts),
@@ -746,10 +766,13 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
                 from honeychrome.controller_components.spread_model import spread_is_current
                 if spread_is_current(extra['spread'], list(state.fluor_names), spectra):
                     spread_no_af = np.asarray(extra['spread']['spread'], dtype=np.float64)
-        return gu.unmix_m2pg(raw_fl, spectra, model, None if af is None else af.spectra, envelope,
-                             null_var_no_af=null_var, spread=spread_no_af,
-                             prior_lambda=state.prior_lambda, ceiling=state.ceiling, n_threads=state.n_threads,
-                             fixed_af=fixed_af, af_bend=af_bend)
+        res = gu.unmix_m2pg(raw_fl, spectra, model, None if af is None else af.spectra, envelope,
+                            null_var_no_af=null_var, spread=spread_no_af,
+                            prior_lambda=state.prior_lambda, ceiling=state.ceiling, n_threads=state.n_threads,
+                            fixed_af=fixed_af, af_bend=af_bend,
+                            variant_terms=state.variant_terms if method == M2PG else None)
+        res.pop('without_terms', None)
+        return res
     if method == R2:
         _bundled()
         from autospectral_optimization_functions import unmix_autospectral_optimization
