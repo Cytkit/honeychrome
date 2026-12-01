@@ -896,7 +896,9 @@ def test_anchor_is_the_viable_population_then_singlets_then_cells():
     assert ag_review.default_reference(defs, on_anchor) is None
 
 
-def test_trimodal_axis_fits_a_three_component_cut():
+def test_trimodal_axis_is_proposed_a_two_component_mixture():
+    """A three-component mixture can be set by hand (threshold_mixture fits it),
+    but the review does not propose one: its cut moves between training sets."""
     rng = np.random.default_rng(7)
     values = np.concatenate([rng.normal(0.2, 0.03, 4000), rng.normal(0.45, 0.04, 2500),
                              rng.normal(0.75, 0.04, 1500)])
@@ -907,10 +909,10 @@ def test_trimodal_axis_fits_a_three_component_cut():
     defs[2]['template']['M+']['boundary'] = _rect(0.6, 1.0, 0, 1)
     ev, _res = _evidence(defs, data, index, 'M+', zeros={'M': 0.18})
     algo, reason, params = ag_review.evidence_axes(ev)['x']
-    assert algo == 'mixture' and params == {'mixture_components': 3, 'mixture_cut': 'upper'}
+    assert algo == 'mixture' and params == {'mixture_components': 2, 'mixture_cut': 'outer'}
     proposed = ag_review.proposed_definition(defs[2], evidence=ev)
-    assert proposed['gate_param']['mixture_components'] == 3
-    assert proposed['gate_param']['mixture_cut'] == 'upper'
+    assert proposed['gate_param']['mixture_components'] == 2
+    assert proposed['gate_param']['mixture_cut'] == 'outer'
 
 
 def test_split_steps_and_split_keeping_the_shapes_as_drawn():

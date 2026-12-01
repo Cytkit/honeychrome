@@ -25,6 +25,7 @@ class _FakeBus:
         self.customiseGateRequested = self._Signal()
         self.revertGateRequested = self._Signal()
         self.adoptGateRequested = self._Signal()
+        self.applyGateToGroupRequested = self._Signal()
 
 
 class _FakeGating:
@@ -89,6 +90,7 @@ def test_customised_gate_offers_revert_and_adopt(qtbot):
         'Delete Gate',
         "Revert 'Lymphocytes' to template",
         "Adopt 'Lymphocytes' custom gate as template",
+        "Apply 'Lymphocytes' custom gate to this sample's group",
     ]
 
 
@@ -100,10 +102,12 @@ def test_actions_emit_the_same_bus_signals_as_the_tree(qtbot):
 
     label = _FakeLabel(mode='unmixed', custom=['Lymphocytes'])
     menu = _menu_with(label)
+    menu.actions()[-3].trigger()
     menu.actions()[-2].trigger()
     menu.actions()[-1].trigger()
     assert label.bus.revertGateRequested.emitted == [('unmixed', 'Lymphocytes')]
     assert label.bus.adoptGateRequested.emitted == [('unmixed', 'Lymphocytes')]
+    assert label.bus.applyGateToGroupRequested.emitted == [('unmixed', 'Lymphocytes')]
 
 
 def test_actions_follow_a_rename(qtbot):
@@ -127,6 +131,7 @@ def test_menu_is_rebuilt_on_every_right_click(qtbot):
         'Delete Gate',
         "Revert 'Lymphocytes' to template",
         "Adopt 'Lymphocytes' custom gate as template",
+        "Apply 'Lymphocytes' custom gate to this sample's group",
     ]
 
     label.gating = _FakeGating()

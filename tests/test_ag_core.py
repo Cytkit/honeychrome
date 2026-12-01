@@ -691,18 +691,20 @@ def test_stats_parent_ending_in_slash_is_repaired_on_load():
 
 
 @pytest.mark.numpy_only
-def test_singlet_band_spans_the_axis():
+def test_singlet_band_runs_from_the_debris_cut_to_the_density_edge():
     rng = np.random.default_rng(6)
     x = rng.uniform(0.3, 0.6, 5000)
     data = np.column_stack([x, x + rng.normal(0, 0.01, 5000)])
     g = _gate('S', 'singlets', 'A', 'H')
     res = ag.train_boundaries([g], data, {'A': 0, 'H': 1}, axis_limits={'A': (0, 1), 'H': (0, 1)})
     poly = np.asarray(res.boundaries['S']['in']['boundary'])
-    assert poly[:, 0].min() <= 0.0 and poly[:, 0].max() >= 1.0
+    assert poly[:, 0].min() == pytest.approx(0.3, abs=0.01)
+    assert poly[:, 0].max() == pytest.approx(0.6, abs=0.01)
+    assert res.masks['S']['in'].mean() > 0.97
 
 
 @pytest.mark.numpy_only
-def test_singlet_fit_ignores_saturated_pile_but_keeps_it_in_the_band():
+def test_singlet_fit_ignores_saturated_pile_and_ends_the_band_below_it():
     rng = np.random.default_rng(7)
     x = rng.uniform(0.2, 0.8, 9000)
     singlets = np.column_stack([x, x + rng.normal(0, 0.01, 9000)])
@@ -711,26 +713,26 @@ def test_singlet_fit_ignores_saturated_pile_but_keeps_it_in_the_band():
     g = _gate('S', 'singlets', 'A', 'H')
     res = ag.train_boundaries([g], data, {'A': 0, 'H': 1}, axis_limits={'A': (0, 1), 'H': (0, 1)})
     poly = np.asarray(res.boundaries['S']['in']['boundary'])
-    slope = (poly[1, 1] - poly[0, 1]) / (poly[1, 0] - poly[0, 0])
+    centre = (poly[[0, 1]] + poly[[3, 2]]) / 2.0
+    slope = (centre[1, 1] - centre[0, 1]) / (centre[1, 0] - centre[0, 0])
     assert slope == pytest.approx(1.0, abs=0.02)
-    inside = res.masks['S']['in'][9000:]
-    assert inside[np.abs(pile[:, 1] - 1.0) < 0.02].all()
-    assert not inside[pile[:, 1] < 0.9].any()
+    assert poly[:, 0].max() < 1.0
+    assert not res.masks['S']['in'][9000:].any()
 
 
 @pytest.mark.numpy_only
 def test_singlet_band_width_is_not_widened_by_a_doublet_shoulder():
     rng = np.random.default_rng(8)
     x = rng.uniform(0.2, 0.8, 8500)
-    singlets = np.column_stack([x, x + rng.normal(0, 0.01, 8500)])
+    singlets = np.column_stack([x, x * (1.0 + rng.normal(0, 0.01, 8500))])
     xd = rng.uniform(0.3, 0.9, 1500)
-    doublets = np.column_stack([xd, xd - 0.045 + rng.normal(0, 0.01, 1500)])
+    doublets = np.column_stack([xd, xd * (0.92 + rng.normal(0, 0.01, 1500))])
     g = _gate('S', 'singlets', 'A', 'H')
     res = ag.train_boundaries([g], np.vstack([singlets, doublets]), {'A': 0, 'H': 1},
                               axis_limits={'A': (0, 1), 'H': (0, 1)})
     poly = np.asarray(res.boundaries['S']['in']['boundary'])
-    half_width = (poly[3, 1] - poly[0, 1]) / 2.0
-    assert half_width == pytest.approx(0.03, abs=0.006)
+    relative_half_width = (poly[3, 1] - poly[0, 1]) / 2.0 / poly[0, 0]
+    assert relative_half_width == pytest.approx(0.03, abs=0.006)
     inside = res.masks['S']['in']
     assert inside[:8500].mean() > 0.98
     assert inside[8500:].mean() < 0.2
