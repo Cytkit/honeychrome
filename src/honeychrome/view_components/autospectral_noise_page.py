@@ -17,6 +17,12 @@ Sections
    model (no AF) when it has no AF profile; the comparison plots keep their
    own gate menus.
 
+After the fit, Model Noise fits the spillover spread again on the
+single-stain controls as the noise model itself unmixes them, until it
+settles (spread_model.settle_spread), and stores it with the model. M2pg
+uses that matrix for samples with an AF profile; without a current one the
+first-pass spread (experiment.process['af_spread']) stays in use.
+
 The numerics live in controller_components/gls_unmix.py and noise_model.py.
 """
 
@@ -25,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal
@@ -35,6 +42,7 @@ from PySide6.QtWidgets import (
 
 from honeychrome.controller_components import gls_unmix as gu
 from honeychrome.controller_components import noise_model as nm
+from honeychrome.controller_components import spread_model
 from honeychrome.controller_components import unmix_method
 from honeychrome.controller_components.autospectral_functions import apply_af_transfer, apply_af_unmixing
 from honeychrome.controller_components import af_posterior
@@ -102,6 +110,24 @@ class NoiseFitWorker(QObject):
             self.error.emit(str(e) or type(e).__name__)
 
 
+class SpreadSettleWorker(QObject):
+    """Runs spread_model.settle_spread in a QThread, with each control's AF posterior as samples have it."""
+    finished = Signal(object)
+    error = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, job: dict):
+        super().__init__()
+        self.job = job
+
+    def run(self):
+        try:
+            self.finished.emit(spread_model.settle_spread(self.job, self.progress.emit, refit_priors=False))
+        except Exception as e:
+            logger.exception('AutoSpectral Noise: the spread could not be fitted on the controls')
+            self.error.emit(str(e) or type(e).__name__)
+
+
 class NoiseComparisonWorker(QObject):
     """
     The comparison pair as full unmixed arrays: per-cell AF (or OLS) and
@@ -109,6 +135,7 @@ class NoiseComparisonWorker(QObject):
     spectral variant terms (``af_bend`` in the job: the AF shape bend).
     """
     finished = Signal(object, object)
+    progress = Signal(str)
     error = Signal(str)
 
     def __init__(self, job: dict):
@@ -131,7 +158,7 @@ class NoiseComparisonWorker(QObject):
                     raw_settings = j['settings']['raw']
                     log_ssc = posterior.log_ssc(raw, raw_settings.get('whitelisted_pnn')
                                                 or raw_settings['event_channels_pnn'])
-                    r1 = apply_af_unmixing(fl, af.precomputed, np.asarray(af.spectra, dtype=np.float64),
+                    r1 = apply_af_unmixing(fl, j['af_noise'].precomputed, np.asarray(af.spectra, dtype=np.float64),
                                            af_posterior=posterior, log_ssc=log_ssc)
                     fixed_af = (np.asarray(r1['af_idx'], dtype=np.int64) - 1, r1['af_scale'])
             else:
@@ -160,7 +187,10 @@ def noise_comparison_job(controller, state: gu.NoiseState, profiles: list, cap: 
     the current sample with its assigned AF ``profiles``: the sample's AF
     with its noise-aware posterior, the noise model of its particle class
     (or the clamped-data weights), the envelope or the no-AF negative
-    variances and spread; ``key`` holds what decides the result. Raises
+    variances and spread; the envelope carries the settled spread stored
+    with the noise model when there is a current one (``af_noise`` is the
+    sample's AF with that envelope), as the app's unmixing does. ``key``
+    holds what decides the result. Raises
     ValueError with the status text when the sample cannot be compared.
     """
     c = controller
@@ -193,6 +223,18 @@ def noise_comparison_job(controller, state: gu.NoiseState, profiles: list, cap: 
         entry = c.experiment.process.get('af_spread')
         if spread_is_current(entry, names_f, spectra):
             spread = np.asarray(entry['spread'], dtype=np.float64)
+    af_noise, settled = af, None
+    if af is not None and envelope is not None and af.precomputed.get('envelope') is not None and not clamped:
+        process = c.experiment.process
+        settled = spread_model.load_settled_spread(
+            process, c.experiment_dir, spread_model.settled_fingerprint(process, list(_names), spectra))
+        if settled is None:
+            note += (' No current spread fitted on the controls is stored, so the first-pass spread is used; '
+                     'model the noise again to fit it.')
+        else:
+            envelope = {**envelope, 'spread': settled}
+            af_noise = replace(af, precomputed={**af.precomputed, 'envelope': {**af.precomputed['envelope'],
+                                                                              'spread': settled}})
     lam = gu.prior_lambda(c.experiment.process)
     n = len(c.raw_event_data)
     rows = np.arange(n) if n <= cap else np.sort(np.random.default_rng(0).choice(n, cap, replace=False))
@@ -202,12 +244,13 @@ def noise_comparison_job(controller, state: gu.NoiseState, profiles: list, cap: 
         lam, cap,
         None if envelope is None else np.asarray(envelope['null_var']).tobytes(), bead, clamped,
         None if af is None or af.posterior is None else af.posterior.fingerprint,
+        None if settled is None else settled.tobytes(),
     )
     job = {
         'raw': np.ascontiguousarray(c.raw_event_data[rows]), 'fl_ids': layout['fl_ids'],
         'transfer': np.array(c.transfer_matrix, dtype=np.float64, copy=True),
         'settings': c.experiment.settings, 'spillover': c.experiment.process.get('spillover'),
-        'spectra': spectra, 'noise': noise, 'af': af, 'envelope': envelope,
+        'spectra': spectra, 'noise': noise, 'af': af, 'af_noise': af_noise, 'envelope': envelope,
         'null_var': null_var, 'spread': spread, 'prior_lambda': lam, 'ceiling': layout['ceiling'],
         'n_threads': max(1, (os.cpu_count() or 2) - 1),
     }
@@ -259,6 +302,11 @@ class NoisePage(QWidget):
         self._pending_cmp_state = None
         self._left_data = None
         self._right_data = None
+        self._spread_thread = None
+        self._spread_worker = None
+        self._spread_token = None
+        self._spread_job = None
+        self._spread_done = ''
         self._cmp_note = ''
         # (unstained choice, bead choice) of the fit running now
         self._fit_choice = (gu.AUTO, 'auto')
@@ -452,10 +500,14 @@ class NoisePage(QWidget):
         splitter.setSizes([500, 500])
         layout.addWidget(splitter)
 
-        for plot, other in ((self._plot_left, self._plot_right), (self._plot_right, self._plot_left)):
-            plot.sourceGateChanged.connect(other.set_source_gate)
-            plot.channelChanged.connect(lambda x, y, o=other: self._mirror(o, 'set_channels', x, y))
-            plot.scalingChanged.connect(lambda a, tr, o=other: self._mirror(o, 'set_scaling', a, tr))
+        plots = (self._plot_left, self._plot_right)
+        for plot in plots:
+            for other in plots:
+                if other is plot:
+                    continue
+                plot.sourceGateChanged.connect(other.set_source_gate)
+                plot.channelChanged.connect(lambda x, y, o=other: self._mirror(o, 'set_channels', x, y))
+                plot.scalingChanged.connect(lambda a, tr, o=other: self._mirror(o, 'set_scaling', a, tr))
 
         parent_layout.addWidget(grp)
 
@@ -698,7 +750,7 @@ class NoisePage(QWidget):
     # ------------------------------------------------------------------
 
     def _run_fit(self):
-        if self._fit_thread is not None:
+        if self._fit_thread is not None or self._spread_thread is not None:
             self._fit_status.setText('Already fitting — please wait.')
             return
         bead = self._bead_combo.currentData() or 'auto'
@@ -756,8 +808,91 @@ class NoisePage(QWidget):
                                      f'{gu.clamped_weights_text(fit.clamped_weights.get("kind"))} and the '
                                      'positivity prior, not the noise model.')
         else:
-            self._fit_status.setText(f'Done. Noise model fitted {source}; the experiment is '
-                                     f'now unmixed with it.{cells}')
+            done = f'Done. Noise model fitted {source}; the experiment is now unmixed with it.{cells}'
+            self._fit_status.setText(done)
+            if self._start_spread_fit(done):
+                return
+        self._after_fit()
+
+    def _start_spread_fit(self, done: str) -> bool:
+        """
+        Second stage of Model Noise: the spillover spread fitted again on the
+        single-stain controls as the noise model unmixes them. ``done`` is
+        the status text of the fit. False when there is nothing to fit or
+        another job holds the gate (the first-pass spread stays in use).
+        """
+        c = self.controller
+        try:
+            job = spread_model.control_refit_job(c)
+        except Exception as e:
+            logger.exception('AutoSpectral Noise: the controls could not be read for the spread')
+            self._fit_status.setText(f'{done} The spread could not be fitted on the controls ({e}); the '
+                                     'first-pass spread stays in use.')
+            return False
+        if job is None or not spread_model.fitted_controls(job) and not job['to_match']:
+            return False
+        token = acquire_job(c, 'AutoSpectral: Model Noise, spread on the controls')
+        if token is None:
+            self._fit_status.setText(f'{done} The spread was not fitted on the controls because another job is '
+                                     'running; the first-pass spread stays in use. Model the noise again to fit it.')
+            return False
+        self._spread_token, self._spread_job, self._spread_done = token, job, done
+        self._fit_btn.setEnabled(False)
+        self._spread_thread = QThread()
+        self._spread_worker = SpreadSettleWorker(job)
+        self._spread_worker.moveToThread(self._spread_thread)
+        self._spread_thread.started.connect(self._spread_worker.run)
+        self._spread_worker.progress.connect(self._fit_status.setText)
+        self._spread_worker.finished.connect(self._on_spread_finished)
+        self._spread_worker.error.connect(self._on_spread_error)
+        self._spread_worker.finished.connect(self._spread_thread.quit)
+        self._spread_worker.error.connect(self._spread_thread.quit)
+        self._spread_thread.finished.connect(self._spread_thread.deleteLater)
+        self._spread_thread.finished.connect(self._on_spread_thread_finished)
+        self._spread_thread.start()
+        return True
+
+    def _on_spread_finished(self, result):
+        c = self.controller
+        process = c.experiment.process
+        job, done = self._spread_job, self._spread_done
+        names, spectra = gu.fluor_names_and_spectra(c)
+        current = None if spectra is None else spread_model.settled_fingerprint(process, list(names), spectra)
+        if result is None:
+            text = ' The spread could not be fitted on any control; the first-pass spread stays in use.'
+        elif current is None or current != job['fingerprint']:
+            text = (' The spectra, the AF profiles or the noise model changed while the spread was being fitted '
+                    'on the controls, so it was not kept; model the noise again to fit it.')
+        else:
+            try:
+                spread_model.store_settled_spread(process, c.experiment_dir, result, job['fingerprint'])
+            except OSError as e:
+                text = f' The spread fitted on the controls could not be saved ({e}); the first-pass spread stays in use.'
+            else:
+                rounds = len(result['rounds'])
+                text = (f' The spread was fitted again on {result["rounds"][-1]["rows"]} controls as the noise '
+                        f'model unmixes them ({rounds} round{"s" if rounds != 1 else ""})')
+                text += '.' if result['settled'] else (f'; it had not settled after {rounds} rounds and the last '
+                                                       'round is used.')
+                if self.bus:
+                    self.bus.autoSaveRequested.emit()
+        self._fit_status.setText(done + text)
+        self._after_fit()
+
+    def _on_spread_error(self, msg: str):
+        self._fit_status.setText(f'{self._spread_done} The spread could not be fitted on the controls ({msg}); '
+                                 'the first-pass spread stays in use.')
+        self._after_fit()
+
+    def _on_spread_thread_finished(self):
+        self._spread_token.release()
+        self._spread_thread = None
+        self._spread_worker = None
+        self._spread_job = None
+        self._fit_btn.setEnabled(self._fit_thread is None)
+
+    def _after_fit(self):
+        """What follows a stored fit: the summary, the method in use and the comparison."""
         self._refresh_summary()
         self._refresh_use_check()
         self._method_changed()
@@ -773,7 +908,7 @@ class NoisePage(QWidget):
         self._fit_token.release()
         self._fit_thread = None
         self._fit_worker = None
-        self._fit_btn.setEnabled(True)
+        self._fit_btn.setEnabled(self._spread_thread is None)
 
     # ------------------------------------------------------------------
     # Comparison
@@ -848,8 +983,8 @@ class NoisePage(QWidget):
             self._initialise_comparison_plots()
             return
 
-        self._plot_left.set_status('Computing...')
-        self._plot_right.set_status('Computing...')
+        for plot in (self._plot_left, self._plot_right):
+            plot.set_status('Computing...')
         self._cmp_status.setText('Running unmixing on current sample...')
         self._cmp_note = note
         self._pending_cmp_state = state_key
@@ -858,6 +993,7 @@ class NoisePage(QWidget):
         self._cmp_worker = NoiseComparisonWorker(job)
         self._cmp_worker.moveToThread(self._cmp_thread)
         self._cmp_thread.started.connect(self._cmp_worker.run)
+        self._cmp_worker.progress.connect(self._cmp_status.setText)
         self._cmp_worker.finished.connect(self._on_comparison_finished)
         self._cmp_worker.error.connect(self._on_comparison_error)
         self._cmp_worker.finished.connect(self._cmp_thread.quit)
@@ -871,13 +1007,13 @@ class NoisePage(QWidget):
         self._right_data = right
         self._last_cmp_state = self._pending_cmp_state
         self._cmp_status.setText(f'Done. {left.shape[0]:,} events.{self._cmp_note}')
-        self._plot_left.set_status('')
-        self._plot_right.set_status('')
+        for plot in (self._plot_left, self._plot_right):
+            plot.set_status('')
         self._initialise_comparison_plots()
 
     def _on_comparison_error(self, msg: str):
-        self._plot_left.set_status('Error')
-        self._plot_right.set_status('Error')
+        for plot in (self._plot_left, self._plot_right):
+            plot.set_status('Error')
         self._cmp_status.setText(f'Error: {msg}')
 
     def _on_cmp_thread_finished(self):

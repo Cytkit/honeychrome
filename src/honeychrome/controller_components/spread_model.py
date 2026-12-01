@@ -24,6 +24,29 @@ compute_spread_entry(snapshot, progress, loader, projection_sets)
     taken against its own (snapshot) spectrum and projected through the
     unmixing matrix of each set.
 
+refit_spread(snapshot, unmix, base, progress, loader)
+    Second pass: the spread read again on the controls as the experiment's
+    own method unmixes them. Returns a matrix of the same form as 'spread'.
+
+control_refit_job(controller)
+    Main-thread snapshot for settle_spread: the controls, the AF library
+    each cell control is unmixed with, the unmixing state and the
+    first-pass matrix.
+
+settle_spread(job, progress, max_rounds, settled, on_round, loader, refit_priors, half_step)
+    refit_spread on the controls as the noise model unmixes them, repeated
+    until the matrix settles.
+
+settled_fingerprint(process, fluor_names, fluor_spectra)
+store_settled_spread(process, experiment_dir, result, fingerprint)
+load_settled_spread(process, experiment_dir, fingerprint)
+    The settled spread kept with the noise model (a file beside it and an
+    entry in experiment.process['noise_model']), and what it depends on.
+
+variance_terms(x, values, n_bins, square)
+    How each target's variance grows with a dye's brightness: per unit of
+    brightness and, optionally, per unit of brightness squared.
+
 spread_is_current(entry, fluor_names, fluor_spectra)
     Whether a stored spread still matches the current spectra.
 
@@ -34,6 +57,8 @@ residual_model_spread_one(pos_raw, pos_scatter, neg_raw, neg_scatter, spectra,
 """
 
 import logging
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +75,13 @@ N_BINS = 20
 MIN_BIN_EVENTS = 20
 HUBER_K = 1.345
 _MAX_NEGATIVE_EVENTS = 100_000
+MAX_ROUNDS = 8
+SETTLED_CHANGE = 0.01
+AF_FROM_NEGATIVE, AF_SINGLE, AF_BY_SCATTER = 'negative', 'single', 'scatter'
+HALF_STEP_NEVER, HALF_STEP_REVERSING, HALF_STEP_ALWAYS = 'never', 'reversing', 'always'
+SETTLED_FILE = 'noise_spread.npz'
+SETTLED_VERSION = 1
+_settled_cache: dict = {}
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +197,90 @@ def residual_model_spread_one(
     if projection_spectra:
         out['sets'] = {key: project(np.asarray(s, dtype=np.float64))[0] for key, s in projection_spectra.items()}
     return out
+
+
+def variance_terms(x: np.ndarray, values: np.ndarray, n_bins: int = 20, square: bool = True) -> tuple:
+    """
+    How the variance of each column of ``values`` grows with the brightness
+    ``x`` of the events' own dye: (per unit of brightness, per unit of
+    brightness squared), both non-negative and fitted together with a
+    constant through the squared normalised MADs of quantile bins of x,
+    each bin weighted by the inverse of its variance so that dim and bright
+    bins count alike. Photon noise gives the first term; differences in the
+    dye's own spectrum from cell to cell give the second. Without
+    ``square`` only the first is fitted and the second is zero.
+    """
+    from scipy.optimize import nnls
+
+    edges = np.quantile(x, np.linspace(0.0, 1.0, n_bins + 1))
+    which = np.clip(np.searchsorted(edges, x, side='right') - 1, 0, n_bins - 1)
+    centre = np.array([x[which == b].mean() for b in range(n_bins)])
+    spread = np.array([(1.4826 * np.median(np.abs(values[which == b] - np.median(values[which == b], axis=0)),
+                                           axis=0)) ** 2 for b in range(n_bins)])
+    top = max(float(centre.max()), 1.0)
+    terms = np.stack([np.ones(n_bins), centre / top] + ([(centre / top) ** 2] if square else []), axis=1)
+    per_unit, per_square = np.zeros(values.shape[1]), np.zeros(values.shape[1])
+    for g in range(values.shape[1]):
+        weight = 1.0 / np.maximum(spread[:, g], 0.05 * np.median(spread[:, g]) + 1e-300)
+        coef = nnls(terms * weight[:, np.newaxis], spread[:, g] * weight)[0]
+        per_unit[g] = coef[1] / top
+        if square:
+            per_square[g] = coef[2] / top ** 2
+    return per_unit, per_square
+
+
+def refit_spread(snapshot: dict, unmix, base: np.ndarray, progress, loader=None, max_events: int = 20_000,
+                 min_events: int = 1000, seed: int = 0, with_scatter: bool = False) -> np.ndarray | None:
+    """
+    The spread of every control in the snapshot read on its events as the
+    experiment unmixes them: ``unmix(record, raw_fluorescence)`` returns the
+    (n, F) unmixed values (None to leave a control out). The Residual Model
+    of the first pass works on a residual that no per-cell AF or noise
+    weighting has touched, so it describes a noise the unmixed values no
+    longer have. Here each control's row is the straight line of
+    ``variance_terms`` through its bright events (own abundance above 2% of
+    its 99th percentile, at most ``max_events`` drawn at random): the form
+    every user of the spread takes. Rows of fluorophores without a control
+    of ``min_events`` such events keep ``base`` (the first pass's matrix).
+    With ``with_scatter`` the call is ``unmix(record, raw_fluorescence,
+    scatter)``, the scatter of the same events.
+    Returns the matrix (F x F), or None when no control could be fitted.
+    """
+    loader = loader or load_events
+    spread = np.array(base, dtype=np.float64, copy=True)
+    rng = np.random.default_rng(seed)
+    controls = snapshot['controls']
+    fitted = 0
+    for n, rec in enumerate(controls):
+        progress(f'Spread on the unmixed controls: {rec["label"]} ({n + 1}/{len(controls)})')
+        try:
+            loaded = loader(snapshot['experiment_dir'], rec['path'], snapshot['base_gate'],
+                            snapshot['layout'], snapshot['gating'])
+            raw = np.asarray(loaded[0], dtype=np.float64)
+            scatter = np.asarray(loaded[1], dtype=np.float64) if with_scatter else None
+        except Exception as exc:
+            logger.warning(f'Spread: control {rec["label"]} not loaded ({exc})')
+            continue
+        if len(raw) > 4 * max_events:
+            keep = np.sort(rng.choice(len(raw), 4 * max_events, replace=False))
+            raw = raw[keep]
+            scatter = None if scatter is None else scatter[keep]
+        if len(raw) < min_events:
+            continue
+        unmixed = unmix(rec, raw, scatter) if with_scatter else unmix(rec, raw)
+        if unmixed is None:
+            continue
+        own = unmixed[:, rec['fluor_idx']]
+        bright = np.flatnonzero(own > 0.02 * np.quantile(own, 0.99))
+        if bright.size > max_events:
+            bright = np.sort(rng.choice(bright, max_events, replace=False))
+        if bright.size < min_events:
+            continue
+        row = variance_terms(own[bright], unmixed[bright], square=False)[0]
+        row[rec['fluor_idx']] = 0.0
+        spread[rec['fluor_idx']] = row
+        fitted += 1
+    return _align_spread(spread) if fitted else None
 
 
 def _align_spread(slope: np.ndarray) -> np.ndarray:
@@ -371,3 +487,284 @@ def compute_spread_entry(snapshot: dict, progress, loader=None, projection_sets:
         if built is not None:
             out[key] = built
     return out
+
+
+# ---------------------------------------------------------------------------
+# Spread settled on the cell controls as the noise model unmixes them
+# ---------------------------------------------------------------------------
+
+def control_refit_job(controller) -> dict | None:
+    """
+    What settle_spread needs, read on the main thread. None when the
+    experiment has no noise model or no first-pass spread for its current
+    spectra.
+
+    Each cell control is unmixed with one AF library, chosen in this order:
+    the profiles extracted from the unstained cell sample the spectral model
+    gives the control as its negative (AF_FROM_NEGATIVE); else the profiles
+    of the only unstained sample the experiment has profiles from
+    (AF_SINGLE); else those of the unstained sample whose forward and side
+    scatter match the control's best (AF_BY_SCATTER, found by
+    resolve_control_af off the main thread). ``to_extract`` lists the
+    controls' unstained negatives that have no AF profiles yet. Bead
+    controls need no AF library: they are unmixed as bead samples are.
+    """
+    from honeychrome.controller_components import af_posterior, unmix_method
+    from honeychrome.controller_components.af_auto_assign import reference_sources
+    from honeychrome.controller_components.gls_unmix import fluor_names_and_spectra, unstained_cell_samples
+    from honeychrome.controller_components.particle_type import (
+        is_bead_sample, scatter_ceilings, scatter_channel_pair,
+    )
+    from honeychrome.controller_components.sample_loader import resolve_af_for_profiles
+
+    experiment = controller.experiment
+    process, samples = experiment.process, experiment.samples
+    names, spectra = fluor_names_and_spectra(controller)
+    state = unmix_method.method_state(controller)
+    entry = process.get('af_spread')
+    if spectra is None or state is None or state.noise is None:
+        return None
+    spectra = np.asarray(spectra, dtype=np.float64)
+    if not spread_is_current(entry, list(names), spectra):
+        return None
+    state = replace(state, settled_spread=None)
+    unstained = (process.get('noise_model') or {}).get('unstained') or process.get('default_cell_unstained')
+    snapshot = spread_snapshot(controller, list(names), spectra, unstained)
+
+    all_samples = samples.get('all_samples') or {}
+    beads = [p for p in all_samples if is_bead_sample(samples, p)]
+    sources = reference_sources(process.get('af_profiles') or {}, all_samples, exclude=beads)
+    libraries = {}
+    for source, profile_names in sources.items():
+        af = resolve_af_for_profiles(controller, profile_names)
+        if af is not None and af.precomputed and af.precomputed.get('envelope') is not None:
+            libraries[source] = af
+    unstained_cells = {str(p) for p, _name in unstained_cell_samples(samples)}
+    af_of, rule, to_match, to_extract = {}, {}, [], []
+    for rec in snapshot['controls']:
+        if not rec['is_cell']:
+            continue
+        negative = rec.get('neg_path')
+        if negative in unstained_cells and negative not in sources and negative not in to_extract:
+            to_extract.append(negative)
+        if negative in libraries:
+            af_of[rec['path']], rule[rec['path']] = negative, AF_FROM_NEGATIVE
+        elif len(sources) == 1 and libraries:
+            af_of[rec['path']], rule[rec['path']] = next(iter(libraries)), AF_SINGLE
+        elif libraries:
+            to_match.append(rec['path'])
+
+    raw = experiment.settings['raw']
+    pair = scatter_channel_pair(raw, experiment.cytometry.get('raw_plots'))
+    context = af_posterior.noise_context(controller)
+    ssc_column = None
+    if context is not None:
+        context = replace(context, scratch={})
+        pnn = raw.get('whitelisted_pnn') or raw['event_channels_pnn']
+        scatter_names = [pnn[i] for i in snapshot['layout']['sc_ids']]
+        if context.ssc_name in scatter_names:
+            ssc_column = scatter_names.index(context.ssc_name)
+    return {
+        'snapshot': snapshot, 'state': state, 'context': context, 'ssc_column': ssc_column,
+        'libraries': libraries, 'af_of': af_of, 'rule': rule, 'to_match': to_match, 'to_extract': to_extract,
+        'pair': pair, 'ceilings': None if pair is None else scatter_ceilings(raw, pair),
+        'base': np.asarray(entry['spread'], dtype=np.float64), 'frozen': {},
+        'fingerprint': settled_fingerprint(process, list(names), spectra),
+    }
+
+
+def resolve_control_af(job: dict, progress) -> dict:
+    """
+    The job with the AF library of every control still to be matched by
+    scatter (AF_BY_SCATTER): its single best unstained reference
+    (af_auto_assign). Reads the samples' scatter; safe on a worker thread.
+    Controls that match nothing are left without a library.
+    """
+    if not job['to_match'] or job['pair'] is None:
+        return job
+    from honeychrome.controller_components.af_auto_assign import suggest_af_profiles
+
+    found = suggest_af_profiles(job['snapshot']['experiment_dir'], {source: [] for source in job['libraries']},
+                                list(job['to_match']), job['pair'], job['ceilings'], progress=progress,
+                                max_references=1)
+    af_of, rule = dict(job['af_of']), dict(job['rule'])
+    for path in job['to_match']:
+        chosen = (found['details'].get(path) or {}).get('references') or []
+        if chosen and chosen[0] in job['libraries']:
+            af_of[path], rule[path] = chosen[0], AF_BY_SCATTER
+    return {**job, 'af_of': af_of, 'rule': rule, 'to_match': []}
+
+
+def control_unmix(job: dict, spread: np.ndarray, refit_priors: bool = True):
+    """
+    ``unmix(record, raw_fluorescence, scatter)`` for refit_spread: a
+    control unmixed by the noise model as a sample is. A cell control has
+    ``spread`` in its AF library's envelope and, when the experiment uses
+    the noise-aware AF abundance, its posterior attached. The posterior is
+    fitted under the envelope it is used with; with ``refit_priors`` off,
+    the one fitted under the first-pass spread is kept. A bead control is
+    unmixed without AF, with ``spread`` as the no-AF spread. None for a
+    cell control without an AF library.
+    """
+    from honeychrome.controller_components import unmix_method
+
+    state, context, column = job['state'], job['context'], job['ssc_column']
+    bead_state = replace(state, spread_no_af=spread)
+
+    def unmix(rec, raw_fl, scatter):
+        if not rec['is_cell']:
+            return np.asarray(unmix_method.unmix_fluorescence(raw_fl, bead_state, None, rec['path'],
+                                                              method=unmix_method.M2PG)['unmixed'], dtype=np.float64)
+        source = job['af_of'].get(rec['path'])
+        if source is None:
+            return None
+        af = job['libraries'][source]
+        used = replace(af, precomputed={**af.precomputed, 'envelope': {**af.precomputed['envelope'],
+                                                                      'spread': spread}})
+        if context is not None and refit_priors:
+            used = context.attach(used, rec['path'])
+        elif context is not None:
+            if rec['path'] not in job['frozen']:
+                job['frozen'][rec['path']] = context.posterior_for(af, rec['path'])
+            used = replace(used, posterior=job['frozen'][rec['path']])
+        log_ssc = None
+        if used.posterior is not None and column is not None and scatter is not None and scatter.shape[1] > column:
+            log_ssc = np.log(np.maximum(scatter[:, column], 1.0))
+        return np.asarray(unmix_method.unmix_fluorescence(raw_fl, state, used, rec['path'], method=unmix_method.M2PG,
+                                                          log_ssc=log_ssc)['unmixed'], dtype=np.float64)
+    return unmix
+
+
+def fitted_controls(job: dict) -> list:
+    """The controls settle_spread fits: every bead control and the cell controls with an AF library."""
+    return [rec for rec in job['snapshot']['controls'] if not rec['is_cell'] or rec['path'] in job['af_of']]
+
+
+def settle_spread(job: dict, progress, max_rounds: int = MAX_ROUNDS, settled: float = SETTLED_CHANGE,
+                  on_round=None, loader=None, refit_priors: bool = True,
+                  half_step: str = HALF_STEP_REVERSING) -> dict | None:
+    """
+    The spread of the controls as the noise model unmixes them
+    (refit_spread), fitted again with each result in use until the fitted
+    rows change by less than ``settled`` at the median, at most
+    ``max_rounds`` times. The first round unmixes with the first-pass matrix.
+    Some controls' rows swing between two matrices from one round to the
+    next and never come to rest; with ``half_step`` HALF_STEP_REVERSING a
+    row that moves the opposite way to the round before (in more than half
+    of its targets) goes only half of the way from then on, which brings
+    such a row to the middle of its swing (HALF_STEP_ALWAYS: every row,
+    every round; HALF_STEP_NEVER: none).
+    The spread is used in the unmixing itself (each cell's AF choice and
+    the prior against values below zero), so a matrix read from the unmixed
+    values changes those values when it is put to use: the fit is repeated
+    until what is read matches what was used. Worker-safe.
+
+    Returns {'spread' (F x F, the last round), 'settled', 'rounds': [{'round',
+    'rows', 'half_stepped', 'change_q50', 'change_q95', 'seconds'}], 'rule': {control: how
+    its AF library was chosen}, 'af_of': {control: unstained sample}}, or
+    None when no control could be fitted. ``on_round(entry, matrix)`` is
+    called after every round.
+    """
+    job = resolve_control_af(job, progress)
+    usable = fitted_controls(job)
+    if not usable:
+        return None
+    snapshot = {**job['snapshot'], 'controls': usable}
+    first = np.asarray(job['base'], dtype=np.float64)
+    latest, rounds, done = first, [], False
+    direction, slowed = None, set()
+    for n in range(1, max_rounds + 1):
+        started = time.perf_counter()
+        fitted = refit_spread(snapshot, control_unmix(job, latest, refit_priors), latest,
+                              lambda text, n=n: progress(f'{text}, round {n}'), loader=loader, with_scatter=True)
+        if fitted is None:
+            return None
+        rows = np.flatnonzero((fitted != first).any(axis=1) | (latest != first).any(axis=1))
+        both = (fitted > 0) & (latest > 0)
+        moved = np.where(both, np.log(np.where(both, fitted, 1.0) / np.where(both, latest, 1.0)), np.nan)
+        if half_step == HALF_STEP_ALWAYS:
+            slowed.update(int(i) for i in rows)
+        elif half_step == HALF_STEP_REVERSING and direction is not None:
+            for i in rows:
+                seen = np.isfinite(moved[i]) & np.isfinite(direction[i]) & (np.abs(moved[i]) > 0.002)
+                if seen.sum() >= 5 and np.mean(np.sign(moved[i][seen]) != np.sign(direction[i][seen])) > 0.5:
+                    slowed.add(int(i))
+        if slowed:
+            half = sorted(slowed)
+            fitted[half] = 0.5 * (fitted[half] + latest[half])
+        direction = moved
+        held = latest[rows] > 0
+        step = np.abs(fitted[rows] - latest[rows])[held] / latest[rows][held]
+        entry = {'round': n, 'rows': int(rows.size), 'half_stepped': len(slowed),
+                 'change_q50': float(np.median(step)) if step.size else 0.0,
+                 'change_q95': float(np.quantile(step, 0.95)) if step.size else 0.0,
+                 'seconds': round(time.perf_counter() - started, 1)}
+        rounds.append(entry)
+        latest = fitted
+        if on_round is not None:
+            on_round(entry, fitted)
+        if step.size and entry['change_q50'] < settled:
+            done = True
+            break
+    return {'spread': latest, 'settled': done, 'rounds': rounds, 'rule': dict(job['rule']),
+            'af_of': dict(job['af_of'])}
+
+
+def settled_fingerprint(process: dict, fluor_names, fluor_spectra) -> str | None:
+    """
+    What a settled spread depends on: the spectra, the noise fit, the
+    first-pass spread, the AF abundance setting, the controls of the
+    spectral model and the AF profiles they can be unmixed with. None
+    without a noise fit or without a first-pass spread for the spectra.
+    """
+    from honeychrome.controller_components.af_posterior import af_abundance_mode
+    from honeychrome.controller_components.unmix_method import digest
+
+    noise = process.get('noise_model') or {}
+    entry = process.get('af_spread')
+    if not noise.get('fingerprint') or not spread_is_current(entry, list(fluor_names), fluor_spectra):
+        return None
+    controls = [[c.get('label'), c.get('sample_name'), c.get('universal_negative_name'), c.get('particle_type')]
+                for c in process.get('spectral_model', [])]
+    profiles = [[name, e.get('source_fcs'), np.asarray(e['spectra'], dtype=np.float64)]
+                for name, e in sorted((process.get('af_profiles') or {}).items()) if e.get('spectra') is not None]
+    return digest(SETTLED_VERSION, list(fluor_names), np.asarray(fluor_spectra, dtype=np.float64),
+                  noise.get('fingerprint'), np.asarray(entry['spread'], dtype=np.float64),
+                  af_abundance_mode(process), controls, profiles)
+
+
+def store_settled_spread(process: dict, experiment_dir, result: dict, fingerprint: str) -> None:
+    """Save settle_spread's matrix beside the noise model and describe it in the noise model's entry."""
+    from honeychrome.controller_components.autospectral_functions import AF_SUBDIR
+
+    path = Path(experiment_dir) / AF_SUBDIR / SETTLED_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, spread=np.asarray(result['spread'], dtype=np.float64), fingerprint=np.array(fingerprint))
+    _settled_cache.clear()
+    process['noise_model']['spread'] = {
+        'file': SETTLED_FILE, 'fingerprint': fingerprint, 'settled': bool(result['settled']),
+        'rounds': len(result['rounds']), 'controls': int(result['rounds'][-1]['rows']) if result['rounds'] else 0,
+        'fitted': time.strftime('%Y-%m-%d %H:%M'),
+    }
+
+
+def load_settled_spread(process: dict, experiment_dir, fingerprint: str | None) -> np.ndarray | None:
+    """The stored settled spread when it was fitted for ``fingerprint``, else None."""
+    entry = (process.get('noise_model') or {}).get('spread')
+    if not entry or fingerprint is None or entry.get('fingerprint') != fingerprint:
+        return None
+    from honeychrome.controller_components.autospectral_functions import AF_SUBDIR
+
+    path = Path(experiment_dir) / AF_SUBDIR / entry.get('file', SETTLED_FILE)
+    try:
+        key = (str(path), path.stat().st_mtime_ns, fingerprint)
+        if key not in _settled_cache:
+            with np.load(path, allow_pickle=False) as data:
+                if str(data['fingerprint']) != fingerprint:
+                    return None
+                _settled_cache.clear()
+                _settled_cache[key] = np.asarray(data['spread'], dtype=np.float64)
+        return _settled_cache[key]
+    except Exception as exc:
+        logger.warning('Spread: the settled spread could not be read (%s); the first-pass spread is used.', exc)
+        return None

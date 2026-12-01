@@ -313,6 +313,7 @@ class MethodState:
     prior_lambda: float = 1.0
     noise: object = None                     # gls_unmix.NoiseState
     spread_no_af: np.ndarray | None = None
+    settled_spread: np.ndarray | None = None  # spread_model.settle_spread's matrix, for M2pg with an AF library
     variants: dict | None = None             # {'meta', 'active', 'thresholds', 'kernel'}
     variant_terms: object = None             # variant_terms.VariantTerms for M2pg
     corrected_sets: dict = field(default_factory=dict)
@@ -446,7 +447,7 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
         return None
 
     lam = gu.prior_lambda(process)
-    noise = spread = variants = None
+    noise = spread = variants = settled = None
     if method in NOISE_METHODS:
         noise = _noise_state(controller)
         if noise is None:
@@ -461,6 +462,11 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
             spread_entry = process.get('af_spread')
             if spread_is_current(spread_entry, names, spectra):
                 spread = np.asarray(spread_entry['spread'], dtype=np.float64)
+                if method == M2PG:
+                    from honeychrome.controller_components import spread_model
+                    settled = spread_model.load_settled_spread(
+                        process, controller.experiment_dir,
+                        spread_model.settled_fingerprint(process, list(names), spectra))
     terms = None
     if method == M2PG and unmixing_settings(process)['variants']:
         from honeychrome.controller_components import variant_terms as vt
@@ -504,7 +510,7 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
 
         parts.update(noise=[noise.entry.get('fingerprint'), noise.entry.get('fitted'), noise.cell_null_var,
                             noise.bead_null_var, noise.entry.get('flat_phi'), noise.entry.get('clamped_weights')],
-                     prior_lambda=lam, spread=spread,
+                     prior_lambda=lam, spread=spread, settled_spread=settled,
                      kernel=m2p_kernel)
         if method == M2PG and shape_bend_on(process):
             parts['shape_bend'] = gu.SHAPE_BEND_VERSION
@@ -524,7 +530,8 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
                    for n, e in (process.get('af_profiles') or {}).items()} if corrected else {}
     return MethodState(
         method=method, fluor_names=tuple(names), spectra=spectra, ceiling=ceiling, prior_lambda=lam,
-        noise=noise, spread_no_af=spread, variants=variants, variant_terms=terms, corrected_sets=corrected,
+        noise=noise, spread_no_af=spread, settled_spread=settled, variants=variants, variant_terms=terms,
+        corrected_sets=corrected,
         sample_sets=membership, unmixing_weights=weights, bead_samples=beads, m2p_kernel=m2p_kernel,
         r2_kernel=r2_kernel, n_threads=n_threads_default(), experiment_dir=str(controller.experiment_dir),
         af_profiles=af_profiles, set_extras=extras, fingerprint=digest(parts),
@@ -733,6 +740,11 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
     spectra = state.spectra_for(set_id)
     af = _set_af(state, set_id, af)
     extra = state.set_extras.get(set_id) or {} if set_id else {}
+    if (method == M2PG and state.settled_spread is not None and af is not None and af.precomputed
+            and af.precomputed.get('envelope') is not None):
+        # the spread as M2pg itself leaves it on the controls, for the base spectra and corrected sets alike
+        af = replace(af, precomputed={**af.precomputed, 'envelope': {**af.precomputed['envelope'],
+                                                                    'spread': state.settled_spread}})
     raw_fl = np.ascontiguousarray(raw_fl, dtype=np.float64)
     if method == R1:
         n = len(raw_fl)
