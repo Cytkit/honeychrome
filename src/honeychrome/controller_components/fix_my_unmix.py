@@ -48,6 +48,89 @@ Phase one
     positive residual spillover lifts its positive events above the target's
     boundary is missing from the lasso's fit, the lasso returns zero or the
     wrong sign and the agreement zeroes the trust of a well-fitted slope.
+    With ``line_start='refused'`` a pair the masked fit refuses (no slope,
+    or too few target-negative events among the source's brightest third)
+    is looked at without the mask. A spectral error moves every event of
+    the source along one line through the origin, so a large one lifts all
+    of them above the target's boundary and leaves the fit no negative
+    events to start on, while a marker expressed on some of the cells
+    leaves a group at zero and adds a second one. The line the source's
+    events lie on (the half-sample mode of target / source,
+    ``line_through_events``) becomes the fit's starting slope when at least
+    ``line_min_share`` of the events are within ``line_band`` noise SDs of
+    it, at most ``line_zero_ratio`` of that share are within the band of
+    zero, and the slope is at least ``line_min_slope``. The anchored fit
+    then gives the coefficient and its standard error as for any pair, and
+    every later test applies to it. Two dyes always present together in a
+    near-constant proportion look the same as an error; the plausibility
+    bounds and phase two's gates are what stand against that.
+    Where only part of a source's events follow the line (a tandem broken
+    down more on some cells than on others), its whole slope leaves the
+    rest below the target's negative boundary and the hypernegative check
+    takes all its trust. With ``line_backoff`` (parts of the slope, tried
+    in the order given) the first part the check lets through is taken in
+    its place: a partial correction, right for none of the cells exactly
+    and closer for most.
+    ``hypernegative_rule='weight'`` replaces the fixed shares by a weight
+    read on the scale of each event's own noise. Spread alone leaves some
+    of a bright dye's cells below zero in a neighbouring channel, more of
+    them the brighter the cells and the larger that dye's spread into the
+    channel, so a fixed share is too strict for some pairs and too lenient
+    for others. Each event's value in the channel is divided by the noise
+    SD expected for it (the channel's negative population and the source's
+    spread at the event's brightness), and the share of the source's
+    events more than ``hypernegative_k`` SDs below zero is compared with
+    its reference: the share before any coefficient of the run was taken
+    out, or the share a normal distribution gives for the events not above
+    zero once the coefficient is, whichever is greater. The excess over the
+    reference is counted in its binomial standard error (few events allow
+    more) or ``hypernegative_floor``, whichever is greater; trust is full
+    up to ``hypernegative_low`` of those and none from
+    ``hypernegative_high`` (``tail_weight``). A coefficient that loses
+    trust is not dropped: the largest part of it that keeps full trust is
+    taken (a tandem broken down more on some cells than on others gets the
+    part that is right for the least broken-down cells).
+    The noise SD of an event in a target channel (``pair_sd``) is the
+    target's negative variance plus the spread the source adds at the
+    event's brightness. ``pair_noise`` ({'line', 'square'}: source x
+    target) gives that spread as fitted on the single-stain controls with
+    a term in brightness and a term in brightness squared (handed over by
+    the controller when ``fitted_noise`` is on); without it the spread
+    matrix alone is used. It scales the line start, the
+    hypernegative weight, the proportion check and the co-expression gate;
+    with ``fitted_boundaries`` (on) the per-event positive and negative
+    boundaries as well.
+    With ``tandem_majority`` (a share; 0 is off) a tandem's coefficient
+    into its parent is read from the tandem's own cells alone. A tandem
+    that has broken down emits its parent's light in proportion to its
+    own, and the single-stain control cannot show by how much the sample's
+    cells do. Where at least that share of the tandem's cells lie on one
+    line through the origin (``majority_line``), with their parent over
+    tandem ratio no wider than ``tandem_majority_width`` about it, the
+    line's slope is the coefficient and the pair's other tests are left
+    out: the cells that do not share the proportion (a population whose
+    tandem is intact) are then pushed below zero in the parent, which is
+    the price of correcting the rest. A line too shallow to act on
+    (under ``line_min_slope``, or fewer than ``tandem_majority_clear`` of
+    the cells' own SDs from zero, so that the cells on it cannot be told
+    from cells without breakdown) is not taken, and the pair is fitted as
+    any other. Once a tandem's line has been taken in a run
+    (``majority_taken``), the decision is kept for the rest of the run: a
+    later line of at least ``line_min_slope`` is taken as well (what a low
+    trust left of the first), and with ``tandem_majority_parent_first``
+    phase two offers the tandem's parent-fraction row before its
+    re-measured and back-solved rows; otherwise the pair is settled with no
+    coefficient, whether or not a line is found again, so that the cells
+    pushed below zero are not fitted and the correction undone; phase
+    two's co-expression gate leaves the parent's part of that tandem's
+    row in; and ``smooth_fix`` adopts the tandem's parent-fraction row
+    whole in the round that accepts it, the line being read from most of
+    the tandem's cells and not from a noisy re-measurement.
+    With ``proportion_check`` a measured lean loses its trust when the
+    source's cells do not share it: an error moves every cell by the same
+    proportion of its brightness, so with the lean taken out the cells lie
+    within ``line_band`` noise SDs of zero. Trust falls from full at
+    ``line_min_share`` of the cells there to none at half that share.
     With ``hypernegative_dominant`` only events the source dominates are
     judged, so another dye's error, which makes its events read positive for
     the source, does not count against the source's coefficient.
@@ -79,6 +162,20 @@ Phase two
     that row, phase one's back-solved row, or rejects it). Because the
     regressors are the phase-one-compensated abundances, the in-span part of
     a re-measured row is the back-solved phase-one row plus noise;
+    With ``coexpression_gate`` a candidate row is first read against two
+    signs of a second marker on the dye's cells taken for an error. A
+    spectrum error puts the same proportion of false signal on every cell,
+    so in the channel of a dye the row's change is made of, the cells lie
+    on one line through zero; a marker expressed at its own level on each
+    cell does not, and where fewer than ``line_min_share`` of the cells
+    lie on the line (``line_through_events``) that dye's part of the
+    change is taken out of the candidate. The change read is the whole
+    one, from the reference row the run started with and in amounts of the
+    reference rows, so that parts too small to be read in one step cannot
+    add up over steps unread; a dye's part is read from
+    ``coexpression_min_amount`` of the row's own signal. A real error along a dye that is
+    always on the same cells at its own level is given up with it: these
+    cells cannot tell the two apart.
     ``phase_two_adopt='backsolved'`` adopts phase one's own row when the
     candidate passes. When the re-measured row fails a gate that says
     nothing against the row itself (``rescue_reasons``: leakage,
@@ -104,8 +201,29 @@ Phase two
     leaves the off-target signal as it was is not taken. The
     optional residual gate
     compares the OLS residual of the fluorophore's positive events before
-    and after the change; it is blind to the in-span part of a change by
-    construction.
+    and after the change; with the whole panel in the design it is blind to
+    the in-span part of a change by construction. With
+    ``residual_gate='restricted'`` each of the row's own events is unmixed
+    with the background, the row and only the dyes present on that event:
+    among so few rows an error the whole panel would absorb is left in the
+    residual, and a dye some of the events carry is not left in it as noise.
+    A dye is present on an event when it is above its boundary both as the
+    event is unmixed now and as it is unmixed with the candidate in the
+    panel, so the false signal a wrong row gives its neighbours, which a
+    right candidate removes, does not count as a dye and take the error up,
+    and a false signal the candidate itself creates is left in the residual
+    against it. Without an AF background (beads), the mean of the unstained
+    sample's events stands in as the background row, or the particles' own
+    signal would be booked to whichever row takes it up best. The events are split into ``restricted_folds`` parts; each
+    part is scored with the candidate fitted on the others, so every event
+    is scored by a row it had no say in and the row is fitted on nearly all
+    of the events. Each event gives the change of its squared residual from
+    the present row to the candidate, and the candidate passes only if the
+    mean change is negative by at least ``restricted_min_z`` of its own
+    standard errors: a fall beyond what the events' noise gives by chance,
+    whatever its size. A candidate not fitted on these events (phase one's
+    own row, the parent-fraction row) is scored on all of them as it is,
+    and a row with too few events to score is not blocked.
 Plausibility bounds
     A detector of a row may change by at most ``plausibility_ratio`` x its
     value in the reference row (the spectra the run, or ``smooth_fix``'s
@@ -120,9 +238,13 @@ Plausibility bounds
     phase two rejects a row with more than ``plausibility_reject`` of its
     change (norm) out of bounds ('implausible') and resets the detectors
     out of bounds of the row it adopts to the reference value
-    (``plausibility_reset``; else to the bound). The box bounds back-solved
-    rows, not single pair coefficients or whole phase-one steps: bounding
-    those holds back real corrections.
+    (``plausibility_reset``; else to the bound). With ``tandem_parent_free``
+    a tandem's coefficient into its parent is outside phase one's bounds, as
+    the parent-fraction candidate is outside phase two's: breakdown adds the
+    parent's whole spectrum, signal where the tandem had none included, and
+    bounding it holds the coefficient back before the candidate can use it.
+    The box bounds back-solved rows, not single pair coefficients or whole
+    phase-one steps: bounding those holds back real corrections.
 Shared directions (off by default)
     ``shared_direction``: when mutually unrelated sources (cosine below
     ``shared_cosine``) carry coefficients of the same sign into one channel,
@@ -137,6 +259,13 @@ AF penalty (off by default)
     AF-like (squared cosine to the nearest AF spectrum) than the dye itself
     by more than ``af_penalty_margin``, to nothing ``af_penalty_width``
     further on, so an AF-like dye may still move in AF-like directions.
+AF exclusion (off by default)
+    ``af_exclude`` (a number of directions; 0 off): the change a row is
+    judged and adopted with keeps no part along the leading directions of
+    the AF spectra the events were unmixed with. AF left on a dye's cells
+    (the cells that carry a marker need not have the AF the library was
+    built on) reads as an error of the dye's row along those directions;
+    a real error that happens to lie along them is given up with it.
 Fluorophores kept fixed
     ``fixed_fluorophores`` names rows that are never corrected: a fixed
     fluorophore is no pair's source in phase one (no evidence is gathered
@@ -173,6 +302,9 @@ Conventions
       row of an event unmixed without AF).
 
 v1 simplifications
+    * The restricted residual gate counts every detector (no restriction to
+      the detectors the dye emits into) and takes a candidate whole or not
+      at all (no search over step sizes).
     * The design's background row (conditioning, leakage, the variant
       prior) is a single AF mean row even when samples run together use
       different AF libraries; samples without AF add none.
@@ -210,8 +342,9 @@ KERNEL_AVAILABLE = _kernel is not None
 
 _EPS = np.finfo(float).eps
 AF_NAME = 'AF'
-RESIDUAL_GATES = ('off', 'no_increase', 'decrease')
-HYPERNEGATIVE_RULES = ('after', 'new')
+RESIDUAL_GATES = ('off', 'no_increase', 'decrease', 'restricted')
+LINE_STARTS = ('off', 'refused')
+HYPERNEGATIVE_RULES = ('after', 'new', 'weight')
 PHASE_TWO_ROWS = ('all', 'flagged')
 PHASE_TWO_ADOPT = ('remeasured', 'backsolved')
 PHASE_TWO_FALLBACK = ('remeasured', 'backsolved', 'reject')
@@ -223,7 +356,7 @@ PHASE_TWO_RESCUE = ('off', 'backsolved')
 SMOOTH_MODES = ('damped', 'consensus')
 LEAKAGE_CHANNELS = ('all', 'negative')
 # generator keys of seed_streams, one stream per purpose and fluorophore
-_STREAM_EVIDENCE, _STREAM_LASSO, _STREAM_SLOPES, _STREAM_DOWNSAMPLE, _STREAM_SMOOTH = 1, 2, 3, 4, 5
+_STREAM_EVIDENCE, _STREAM_LASSO, _STREAM_SLOPES, _STREAM_DOWNSAMPLE, _STREAM_SMOOTH, _STREAM_LINE = 1, 2, 3, 4, 5, 6
 
 
 # ---------------------------------------------------------------------------
@@ -243,8 +376,12 @@ class FixSettings:
     offered.
 
     The defaults were chosen on bead-to-cell spectral errors with known cell
-    references and checked on real panels. ``glasso_warm`` and
-    ``hypernegative_dominant`` are on; the other stop and stall rules,
+    references and checked on real panels. The hypernegative check as a
+    weight, the proportion check and the co-expression gate are on: on
+    mixtures of cell controls with known spectra they stop a second marker
+    on a dye's cells being taken for an error of its spectrum, and on fully
+    stained panels they leave fewer cells pushed below zero. ``glasso_warm``
+    and ``hypernegative_dominant`` are on; the other stop and stall rules,
     ``seed_streams`` and the non-joint fallbacks other than 'remeasured' are
     off (no gain in accuracy, or a loss; 'applied' can stop after one partly
     trusted step, below the flag threshold). The plausibility box (ratio 1,
@@ -300,8 +437,17 @@ class FixSettings:
     max_hypernegative_frac: float = 0.05
     min_hypernegative_events: int = 200
     hypernegative_scope: str = 'pair'       # or 'exclusive': leave out events other candidates move
-    hypernegative_rule: str = 'after'       # see HYPERNEGATIVE_RULES
+    hypernegative_rule: str = 'weight'      # see HYPERNEGATIVE_RULES
     hypernegative_dominant: bool = True     # judge only the source's own (dominated) positive events
+    hypernegative_k: float = 2.0            # 'weight': an event is hypernegative this many noise SDs below zero
+    hypernegative_low: float = 2.0          # 'weight': full trust up to this excess (standard errors, or floors)
+    hypernegative_high: float = 5.0         # 'weight': no trust from this excess
+    hypernegative_floor: float = 0.005      # 'weight': the least share of events one unit of excess stands for
+    fitted_noise: bool = True               # per-event noise from the controls' spread in two terms
+    fitted_boundaries: bool = True          # ... and the per-event positive and negative boundaries from it too
+    proportion_check: bool = True           # phase one: a lean the source's cells do not share loses its trust
+    coexpression_gate: bool = True          # phase two: a second marker on the dye's cells is not taken into its row
+    coexpression_min_amount: float = 0.003  # ... a dye's part of the row's whole change is read from this size (as convergence_threshold)
     leakage_prior: bool = True
     span_fraction: float = 0.6
     source_events_low: int = 200            # clearly positive source events beyond the unstained rate: no trust below
@@ -318,6 +464,12 @@ class FixSettings:
     max_truncated_events: int = 20_000
     negative_bound_events: int = 50_000     # events of a channel's negative population behind its upper bound
     max_mask_passes: int = 3
+    line_start: str = 'refused'             # see LINE_STARTS: a pair the masked fit refuses starts from the line its events lie on
+    line_backoff: tuple = ()                # parts of a line-started slope tried in turn when the hypernegative check takes all its trust
+    line_band: float = 2.0                  # line start: an event within this many noise SDs of a line lies on it
+    line_min_share: float = 0.4             # line start: share of the source's events that must lie on the line
+    line_zero_ratio: float = 0.25           # line start: share lying at zero, at most this x the share on the line
+    line_min_slope: float = 0.02            # line start: smallest slope that is given a start
     mask_tolerance: float = 0.05
     glasso_check: bool = True               # scale pair trust by agreement with the joint lasso
     glasso_warm: bool = True                # ... fitted after the pair slopes, its first mask removing them
@@ -340,6 +492,7 @@ class FixSettings:
     af_penalty: bool = False                # damp a source's step that is more AF-like than the dye itself
     af_penalty_margin: float = 0.3          # ... no damping up to the dye's own AF likeness + margin
     af_penalty_width: float = 0.3           # ... no trust beyond that + width
+    af_exclude: int = 0                     # 0: off; else a row's change keeps no part along this many AF directions
     source_dominant: bool = True
     spread_addback: bool = False
     max_coefficient: float = 0.5
@@ -365,6 +518,11 @@ class FixSettings:
     leakage_channels: str = 'negative'      # see LEAKAGE_CHANNELS: the channels the leakage gate sums over
     tandem_candidate: bool = True           # a tandem row: the parent-fraction row when the others fail
     tandem_min_coefficient: float = 0.01    # ... with a tandem -> parent coefficient of at least this
+    tandem_parent_free: bool = True         # phase one: a tandem's coefficient into its parent is outside the plausibility bounds
+    tandem_majority: float = 0.0            # 0: off; else a tandem's coefficient into its parent is the line this share of its cells lie on
+    tandem_majority_width: float = 0.05     # ... with their parent over tandem ratio no wider than this about the line (its SD)
+    tandem_majority_clear: float = 2.0      # ... and the line at least this many of those SDs from zero
+    tandem_majority_parent_first: bool = False  # a tandem whose line was taken: the parent-fraction row before the others
     step: float = 1.0
     intercept: bool = True
     min_explained: float = 0.8
@@ -383,8 +541,10 @@ class FixSettings:
     huber_k: float = 1.345
     huber_max_iter: int = 100
     huber_tol: float = 1e-4
-    residual_gate: str = 'off'              # phase two: 'no_increase' or 'decrease' of the residual
-    residual_margin: float = 0.0            # relative tolerance of the residual gate
+    residual_gate: str = 'restricted'       # see RESIDUAL_GATES: phase two's test on the residual of a row's events
+    residual_margin: float = 0.0            # relative tolerance of the 'no_increase' and 'decrease' gates
+    restricted_folds: int = 5               # 'restricted': parts the row's events are split into; each is scored by a fit on the rest
+    restricted_min_z: float = 3.0           # 'restricted': fall of the held-out residual a candidate needs, in its standard errors
     use_kernel: bool = True                 # compiled pair slopes when built
     n_threads: int = 0                      # kernel threads; 0 = all cores
     keep_history: bool = False
@@ -552,6 +712,33 @@ def af_likeness(change: np.ndarray, af_spectra: np.ndarray) -> float:
     return float(np.max(cos ** 2))
 
 
+def af_directions(af_spectra: np.ndarray, n: int) -> np.ndarray:
+    """
+    The ``n`` leading directions of the AF library (orthonormal rows x
+    detectors, from the singular vectors of its unit-length spectra; the
+    first is close to the library mean). No rows without AF or for n = 0.
+    """
+    lib = np.asarray(af_spectra, dtype=np.float64)
+    if n <= 0 or lib.size == 0:
+        return np.empty((0, lib.shape[1] if lib.ndim == 2 else 0))
+    unit = lib / np.maximum(np.linalg.norm(lib, axis=1, keepdims=True), _EPS)
+    return np.linalg.svd(unit, full_matrices=False)[2][:n]
+
+
+def without_directions(row: np.ndarray, current: np.ndarray, directions: np.ndarray) -> np.ndarray:
+    """
+    ``row`` with the part of its change from ``current`` along
+    ``directions`` (orthonormal rows) taken out, non-negative and
+    peak-normalised.
+    """
+    if len(directions) == 0:
+        return row
+    change = np.asarray(row, dtype=np.float64) - current
+    out = np.maximum(current + change - (change @ directions.T) @ directions, 0.0)
+    peak = out.max()
+    return out / peak if peak > 0 else row
+
+
 # ---------------------------------------------------------------------------
 # Plausibility bounds
 # ---------------------------------------------------------------------------
@@ -592,7 +779,7 @@ def clip_to_plausible(row: np.ndarray, reference: np.ndarray, allow: np.ndarray,
 
 def _plausible_project(spill: np.ndarray, spectra: np.ndarray, reference: np.ndarray, allow: np.ndarray,
                        passes: int = 3, rows: np.ndarray | None = None,
-                       basis: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+                       basis: np.ndarray | None = None, free: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """
     ``spill`` with each row's off-diagonal coefficients adjusted, by least
     squares over the other rows' spectra, so that its back-solved row moves
@@ -602,7 +789,10 @@ def _plausible_project(spill: np.ndarray, spectra: np.ndarray, reference: np.nda
     spillover and, per row, the share of its change from the reference that
     was out of bounds before the first pass (0 for rows inside). ``rows``
     (bool) limits the rows adjusted and ``basis`` (bool) the rows whose
-    coefficients may be adjusted (default all).
+    coefficients may be adjusted (default all). ``free`` ({row: column})
+    names one coefficient per row that is outside the bounds: its part of
+    the back-solved row is not judged and the coefficient is not adjusted
+    (a tandem's coefficient into its parent).
     """
     out = spill.copy()
     n = out.shape[0]
@@ -610,12 +800,16 @@ def _plausible_project(spill: np.ndarray, spectra: np.ndarray, reference: np.nda
     rows = np.ones(n, dtype=bool) if rows is None else np.asarray(rows, dtype=bool)
     basis_ok = np.ones(n, dtype=bool) if basis is None else np.asarray(basis, dtype=bool)
     for f in np.flatnonzero(rows):
-        others = np.flatnonzero(basis_ok & (np.arange(n) != f))
+        loose = (free or {}).get(int(f))
+        others = np.flatnonzero(basis_ok & (np.arange(n) != f) & (np.arange(n) != (-1 if loose is None else loose)))
         if others.size == 0:
             continue
         cols = spectra[others].T                            # D x (others)
         for k in range(passes):
-            row = np.maximum(out[f] @ spectra, 0.0)
+            judged = out[f].copy()
+            if loose is not None:
+                judged[loose] = 0.0
+            row = np.maximum(judged @ spectra, 0.0)
             peak = row.max()
             if not peak > 0:
                 break
@@ -684,18 +878,23 @@ def align_spread(spread: np.ndarray | None, n: int) -> np.ndarray:
 
 
 def spread_thresholds(unmixed: np.ndarray, thresholds: np.ndarray, spread: np.ndarray | None,
-                      kappa: float, side: str = 'upper') -> np.ndarray:
+                      kappa: float, side: str = 'upper', square: np.ndarray | None = None) -> np.ndarray:
     """
     Per-event boundaries (``get.spread.thresholds()``): the flat threshold
     widened by ``kappa * sqrt(sum_a SS[a, f] * max(x_a, 0))``, added for the
-    upper side and subtracted for the lower. Flat when ``spread`` is None or
-    zero.
+    upper side and subtracted for the lower. With ``square`` (source x
+    target), the spread each dye adds per unit of its brightness squared is
+    under the root as well. Flat when ``spread`` is None or zero.
     """
     n = unmixed.shape[0]
-    if spread is None or not np.any(spread):
+    if spread is None or not (np.any(spread) or (square is not None and np.any(square))):
         return np.broadcast_to(thresholds, (n, len(thresholds))).copy()
     sign = 1.0 if side == 'upper' else -1.0
-    return thresholds[None, :] + sign * kappa * np.sqrt(np.maximum(unmixed, 0.0) @ spread)
+    bright = np.maximum(unmixed, 0.0)
+    added = bright @ spread
+    if square is not None:
+        added = added + (bright * bright) @ square
+    return thresholds[None, :] + sign * kappa * np.sqrt(added)
 
 
 def variant_leakage_prior(spectra_fluor: np.ndarray, deltas: list, extra_rows: np.ndarray | None = None,
@@ -799,6 +998,86 @@ def negative_bound(x: np.ndarray, t_event: np.ndarray, tail: float, rng, max_eve
     if lower.size < 5:
         return -np.inf
     return float(2.0 * mode - np.quantile(lower, min(max(2.0 * tail, 0.0), 1.0)))
+
+
+def line_through_events(x: np.ndarray, y: np.ndarray, sd: np.ndarray, band: float) -> tuple[float, float, float]:
+    """
+    The line through the origin that a source's events lie on in one target
+    channel, found without deciding which events are negative for the
+    target: its slope is the half-sample mode of ``y / x``, the ratio most
+    events share. ``x`` (positive) and ``y`` are the events' source and
+    target values from the centre of the source-negative events, ``sd`` each
+    event's noise SD in the target.
+
+    Returns ``(slope, line_share, zero_share)``: the shares of the events
+    within ``band`` SDs of the line and of zero. A spectral error puts most
+    events on the line and few at zero; a marker on some of the cells leaves
+    a group at zero.
+    """
+    slope = half_sample_mode(y / x)
+    if not np.isfinite(slope):
+        return np.nan, 0.0, 0.0
+    reach = band * sd
+    return float(slope), float(np.mean(np.abs(y - slope * x) <= reach)), float(np.mean(np.abs(y) <= reach))
+
+
+def majority_line(x: np.ndarray, y: np.ndarray, sd: np.ndarray, band: float) -> tuple[float, float, float]:
+    """
+    The line through the origin that most of a tandem's events lie on in
+    its parent's channel, with a width read from the events themselves:
+    how much breakdown differs from cell to cell is not in the control, so
+    the expected noise alone is too narrow. ``x`` (positive) and ``y`` are
+    the events' tandem and parent values, ``sd`` each event's noise SD in
+    the parent.
+
+    Returns ``(slope, width, share)``: the half-sample mode of ``y / x``;
+    the SD of that ratio among the events about the mode (the length of
+    the shortest interval holding half of the ratios, over the 1.349 SDs
+    such an interval spans in a normal distribution); and the share of
+    the events within ``band`` SDs of the line, an event's SD being the
+    larger of its noise and ``width`` times its brightness.
+    """
+    ratio = np.sort(y / x)
+    slope = half_sample_mode(ratio)
+    if not np.isfinite(slope) or ratio.size < 4:
+        return np.nan, np.nan, 0.0
+    half = int(np.ceil(ratio.size / 2))
+    width = float(np.min(ratio[half - 1:] - ratio[:ratio.size - half + 1])) / (2.0 * float(norm.ppf(0.75)))
+    reach = band * np.maximum(sd, width * x)
+    return float(slope), width, float(np.mean(np.abs(y - slope * x) <= reach))
+
+
+def tail_weight(z: np.ndarray, start: float, k: float, low: float, high: float, floor: float) -> tuple[float, float]:
+    """
+    (weight, share) for events' values over their own noise SDs (``z``):
+    the share more than ``k`` SDs below zero, and a weight of 1 while that
+    share exceeds its reference by no more than ``low`` units, 0 from
+    ``high`` units. The reference is ``start`` (the share before any
+    coefficient was taken out) or the share a normal distribution gives
+    for the events not above zero (twice the share below zero, as negative
+    events lie evenly about it; at most the normal share itself, however
+    far the events are pushed), whichever is greater. A unit is the
+    binomial standard error of the reference for this many events, or
+    ``floor``, whichever is greater.
+    """
+    if z.size == 0:
+        return 1.0, 0.0
+    share = float(np.mean(z < -k))
+    reference = max(start, min(1.0, 2.0 * float(np.mean(z < 0.0))) * float(norm.cdf(-k)))
+    unit = max(float(np.sqrt(max(reference * (1.0 - reference), 1.0 / z.size) / z.size)), floor)
+    return 1.0 - float(smoothstep((share - reference) / unit, low, high)), share
+
+
+def pair_sd(x: np.ndarray, floor: float, line: float, square: float) -> np.ndarray:
+    """
+    The noise SD expected in a target channel for events of a source at
+    brightness ``x``: the target's own negative variance (``floor``), the
+    variance the source adds per unit of brightness (``line``: photon
+    noise) and per unit of brightness squared (``square``: differences in
+    the source's own spectrum from cell to cell).
+    """
+    x = np.maximum(np.asarray(x, dtype=np.float64), 0.0)
+    return np.sqrt(np.maximum(floor + line * x + square * x * x, _EPS))
 
 
 def smoothstep(value, low: float, high: float):
@@ -1587,6 +1866,11 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError(f'Unknown leakage channels "{s.leakage_channels}".')
     if s.tandem_min_coefficient < 0:
         raise ValueError('The tandem coefficient floor must be >= 0.')
+    if not s.coexpression_min_amount > 0:
+        raise ValueError('The co-expression gate reads parts above a size greater than 0.')
+    if not 0 <= s.tandem_majority <= 1 or not s.tandem_majority_width > 0 or s.tandem_majority_clear < 0:
+        raise ValueError('The tandem majority share must be within 0 to 1, its width above 0 and its '
+                         'distance from zero not negative.')
     if not (0.0 <= s.phase_two_present_frac <= 1.0 and 0.0 <= s.phase_two_present_corr <= 1.0
             and s.phase_two_present_mean >= 0.0 and 0.0 <= s.rescue_min_weight <= 1.0):
         raise ValueError('The present-dye shares and the rescue weight must lie between 0 and 1.')
@@ -1606,10 +1890,21 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('Smooth updates need at least one round and 0 < fraction <= 1.')
     if s.hypernegative_scope not in ('pair', 'exclusive'):
         raise ValueError(f'Unknown hypernegative scope "{s.hypernegative_scope}".')
+    if not (s.hypernegative_k > 0 and 0 <= s.hypernegative_low < s.hypernegative_high
+            and s.hypernegative_floor > 0):
+        raise ValueError('The hypernegative weight needs k > 0, 0 <= low < high and floor > 0.')
     if s.hypernegative_rule not in HYPERNEGATIVE_RULES:
         raise ValueError(f'Unknown hypernegative rule "{s.hypernegative_rule}".')
     if s.residual_gate not in RESIDUAL_GATES:
         raise ValueError(f'Unknown residual gate "{s.residual_gate}".')
+    if int(s.restricted_folds) < 2 or s.restricted_min_z < 0:
+        raise ValueError('The restricted residual gate needs at least 2 folds and z >= 0.')
+    if s.line_start not in LINE_STARTS:
+        raise ValueError(f'Unknown line start "{s.line_start}".')
+    if any(not 0.0 < part < 1.0 for part in s.line_backoff):
+        raise ValueError('The parts of a line-started slope to fall back on lie between 0 and 1.')
+    if s.line_band <= 0 or not 0.0 < s.line_min_share <= 1.0 or s.line_zero_ratio < 0 or s.line_min_slope < 0:
+        raise ValueError('The line start needs a band > 0, 0 < share <= 1, a zero ratio >= 0 and a slope >= 0.')
     if not (0 <= s.source_events_low < s.source_events_high):
         raise ValueError('The source event range needs 0 <= low < high.')
     if not (0.0 < s.negative_tail < 0.5):
@@ -1623,10 +1918,12 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('The shared-direction check needs 0 < cosine < 1, slope >= 0 and power >= 0.')
     if s.af_penalty_width <= 0:
         raise ValueError('The AF penalty needs a positive width.')
+    if s.af_exclude < 0:
+        raise ValueError('The AF exclusion needs a number of directions of 0 (off) or more.')
 
 
 def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, spread: np.ndarray | None,
-                    s: FixSettings, rng, n_events: int | None = None) -> dict:
+                    s: FixSettings, rng, n_events: int | None = None, square: np.ndarray | None = None) -> dict:
     """
     Clearly positive events of every source fluorophore and the weight they
     earn.
@@ -1651,8 +1948,8 @@ def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, sprea
     n_fluor = u.shape[1]
     n_events = len(u) if n_events is None else int(n_events)
     rngs = rng if isinstance(rng, (list, tuple)) else [rng] * n_fluor
-    tm = spread_thresholds(u, thresholds, spread, s.spread_kappa)
-    tm0 = spread_thresholds(u0, thresholds, spread, s.spread_kappa)
+    tm = spread_thresholds(u, thresholds, spread, s.spread_kappa, square=square)
+    tm0 = spread_thresholds(u0, thresholds, spread, s.spread_kappa, square=square)
     dyn = _dynamic_range(u, thresholds)
     bound = np.array([negative_bound(u[:, f], tm[:, f], s.negative_tail, rngs[f], s.negative_bound_events)
                       for f in range(n_fluor)])
@@ -1676,7 +1973,8 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                  background: Background, settings: FixSettings | None = None, spread: np.ndarray | None = None,
                  variant_deltas: list | None = None, true_spectra: np.ndarray | None = None,
                  detector_names: list | None = None, progress=None,
-                 reference_spectra: np.ndarray | None = None, tandems: list | None = None) -> FixResult:
+                 reference_spectra: np.ndarray | None = None, tandems: list | None = None,
+                 pair_noise: dict | None = None, majority_taken: set | None = None) -> FixResult:
     """
     Correct in-span reference-spectrum error from fully stained events.
 
@@ -1699,6 +1997,9 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
     tandems        : ``(row, parent_row)`` pairs over the rows of ``spectra``
                      (``tandem_pairs``): tandem fluorophores whose parent is
                      in the panel, for the parent-fraction candidate.
+    majority_taken : names of the tandems whose majority line has been
+                     taken (``tandem_majority``); added to here, and handed
+                     from round to round by ``smooth_fix``.
 
     See the module docstring for the method. Returns a FixResult whose
     ``spectra`` keep every row that failed a gate.
@@ -1747,6 +2048,13 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
     if spread is not None:
         spread = np.asarray(spread, dtype=np.float64)
         spread_fl = align_spread(spread[np.ix_(fl, fl)] if spread.shape[0] == len(names) else spread, n_fluor)
+    # the variance a source adds to a target per unit of its brightness and per unit of brightness squared
+    noise_line = align_spread(spread_fl if pair_noise is None else pair_noise['line'], n_fluor)
+    noise_square = align_spread(None if pair_noise is None else pair_noise['square'], n_fluor)
+    # the spread behind the per-event positive and negative boundaries
+    bound_line, bound_square = spread_fl, None
+    if s.fitted_boundaries and pair_noise is not None:
+        bound_line, bound_square = noise_line, noise_square
 
     bg = background
     if bg.basis.shape[1] != spectra.shape[1]:
@@ -1765,6 +2073,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
     plausible = s.plausibility_ratio > 0
     allow = plausible_change(reference, s.plausibility_ratio, s.plausibility_floor) if plausible else None
     ref_cosine = cosine_similarity(reference) if s.shared_direction else None
+    af_out = af_directions(bg.af_spectra, s.af_exclude)
     dye_af = None
     if s.af_penalty:
         dye_af = np.array([af_likeness(reference[i], bg.af_spectra) for i in range(n_fluor)])
@@ -1793,11 +2102,17 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
 
     if s.downsample and s.downsample < n_events:
         thr_rough = s.unstained_margin * np.quantile(unstained_fit['abundance'], s.unstained_threshold, axis=0)
-        tm_rough = spread_thresholds(stained_fit['abundance'], thr_rough, spread_fl, s.spread_kappa)
+        tm_rough = spread_thresholds(stained_fit['abundance'], thr_rough, bound_line, s.spread_kappa, square=bound_square)
         keep = stratified_sample(stained_fit['abundance'], tm_rough, int(s.downsample),
                                  s.downsample_background_frac, s.downsample_min_stratum,
                                  rng if not s.seed_streams else np.random.default_rng([s.seed, _STREAM_DOWNSAMPLE]))
         stained_fit = {k: v[keep] for k, v in stained_fit.items()}
+
+    parent_of = {}
+    for row, parent in (tandems or ()):
+        row, parent = int(row), int(parent)
+        if row in fl and parent in fl and row != parent:
+            parent_of[fl.index(row)] = fl.index(parent)
 
     # ---- phase one --------------------------------------------------------
     eye = np.eye(n_fluor)
@@ -1805,6 +2120,8 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
     spill = eye.copy()
     trust = eye.copy()
     slope_warm = np.zeros((n_fluor, n_fluor))
+    tail_base = {}                                          # 'weight': each pair's share before any coefficient
+    majority_taken = set() if majority_taken is None else majority_taken
     convergence_log = []
     history = [] if s.keep_history else None
     delta_history = [np.nan, np.nan, np.nan]
@@ -1825,9 +2142,10 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
         u0 = unstained_fit['abundance'] @ comp
         thresholds, neg_thresholds = _thresholds(u0, s)
         neg_var = _mad(u0) ** 2
-        tm = spread_thresholds(u, thresholds, spread_fl, s.spread_kappa)
-        ntm = spread_thresholds(u, neg_thresholds, spread_fl, s.spread_kappa, side='lower')
-        evidence = source_evidence(u, u0, thresholds, spread_fl, s, streams(_STREAM_EVIDENCE, n_fluor), n_events)
+        tm = spread_thresholds(u, thresholds, bound_line, s.spread_kappa, square=bound_square)
+        ntm = spread_thresholds(u, neg_thresholds, bound_line, s.spread_kappa, side='lower', square=bound_square)
+        evidence = source_evidence(u, u0, thresholds, bound_line, s, streams(_STREAM_EVIDENCE, n_fluor), n_events,
+                                   square=bound_square)
         t_clear = evidence['t_clear']
         dominant = evidence['dominant']
 
@@ -1862,6 +2180,55 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                                       neg_var[chans], None if dominant is None else dominant == src,
                                       slope_warm[src, chans],
                                       slope_rngs[src] if s.seed_streams else slope_rngs, s, ntm_t[chans].T)
+            line_of = {}
+            if est is not None and s.line_start == 'refused':
+                refused = [ci for ci in range(len(chans)) if not np.isfinite(est['slope_anchored'][ci])
+                           or not est['coverage'][ci] >= s.min_negative_frac]
+                own = u[:, src] > t_clear[:, src]
+                if dominant is not None:
+                    own &= dominant == src
+                bulk = np.flatnonzero(u[:, src] <= t_clear[:, src])
+                if refused and own.sum() >= s.min_negative_events and bulk.size >= s.min_bin_negative:
+                    bulk = bulk[::max(1, bulk.size // int(s.max_truncated_events))]
+                    x_own = u[own, src] - float(np.median(u[bulk, src]))
+                    if np.all(x_own > 0):
+                        for ci in refused:
+                            ch = chans[ci]
+                            sd = pair_sd(x_own, neg_var[ch], noise_line[src, ch], noise_square[src, ch])
+                            line_of[ci] = line_through_events(x_own, u[own, ch] - half_sample_mode(u[bulk, ch]),
+                                                              sd, s.line_band)
+                started = sorted(ci for ci, (slope_line, on_line, at_zero) in line_of.items()
+                                 if s.line_min_slope <= abs(slope_line) <= s.max_coefficient
+                                 and on_line >= s.line_min_share and at_zero <= s.line_zero_ratio * on_line)
+                if started:
+                    sub = [chans[ci] for ci in started]
+                    again = envelope_slopes(u[:, src], u_t[sub].T, t_clear[:, src], tm_t[sub].T, spread_var[started],
+                                            neg_var[sub], None if dominant is None else dominant == src,
+                                            np.array([line_of[ci][0] for ci in started]),
+                                            np.random.default_rng([s.seed, _STREAM_LINE, src, it]), s, ntm_t[sub].T)
+                    if again is not None:
+                        for key in ('slope', 'slope_anchored', 'se', 'slope_alt', 'disagreement', 'coverage', 'n',
+                                    'span', 'noise', 'se_fit'):
+                            est[key][started] = again[key]
+                    else:
+                        started = []
+                line_of = {ci: line + (ci in started,) for ci, line in line_of.items()}
+            majority = None
+            if est is not None and s.tandem_majority > 0 and parent_of.get(src) in chans:
+                own = u[:, src] > t_clear[:, src]
+                if dominant is not None:
+                    own &= dominant == src
+                bulk = np.flatnonzero(u[:, src] <= t_clear[:, src])
+                if own.sum() >= s.min_negative_events and bulk.size >= s.min_bin_negative:
+                    bulk = bulk[::max(1, bulk.size // int(s.max_truncated_events))]
+                    x_own = u[own, src] - float(np.median(u[bulk, src]))
+                    if np.all(x_own > 0):
+                        ch = parent_of[src]
+                        sd = pair_sd(x_own, neg_var[ch], noise_line[src, ch], noise_square[src, ch])
+                        slope_m, width_m, share_m = majority_line(x_own, u[own, ch] - half_sample_mode(u[bulk, ch]),
+                                                                  sd, s.line_band)
+                        if share_m >= s.tandem_majority and width_m <= s.tandem_majority_width:
+                            majority = (chans.index(ch), slope_m, width_m, share_m)
             rows_of[src] = []
             for ci, ch in enumerate(chans):
                 w = 0.0
@@ -1871,7 +2238,14 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                        'slope_glasso': np.nan if joint is None else float(joint[src, ch]),
                        'glasso_agreement': np.nan, 'source_weight': w_src, 'hypernegative_base': np.nan,
                        'hypernegative_after': np.nan, 'hypernegative_new': np.nan,
-                       'shared_sources': 1, 'shared_factor': 1.0, 'trust': 0.0}
+                       'shared_sources': 1, 'shared_factor': 1.0, 'trust': 0.0,
+                       'line_slope': np.nan, 'line_share': np.nan, 'zero_share': np.nan, 'line_start': False,
+                       'line_part': 1.0, 'hypernegative_part': 1.0, 'proportion_share': np.nan,
+                       'majority': False, 'majority_slope': np.nan, 'majority_width': np.nan,
+                       'majority_share': np.nan}
+                if ci in line_of:
+                    row.update(line_slope=line_of[ci][0], line_share=line_of[ci][1], zero_share=line_of[ci][2],
+                               line_start=line_of[ci][3])
                 slope_use = np.nan
                 if est is not None:
                     slope_use = est['slope_anchored'][ci]
@@ -1898,7 +2272,24 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 else:
                     not_eligible = ''
                 row['not_eligible'] = not_eligible
-                if not not_eligible:
+                if majority is not None and majority[0] == ci:
+                    # most of the tandem's cells share one proportion of the parent: that proportion is the
+                    # coefficient, and the tests that count the cells without it are not applied to the pair
+                    row.update(majority=True, majority_slope=majority[1], majority_width=majority[2],
+                               majority_share=majority[3])
+                    clear = s.line_min_slope <= abs(majority[1]) <= s.max_coefficient \
+                        and (fnames[src] in majority_taken
+                             or abs(majority[1]) >= s.tandem_majority_clear * majority[2])
+                else:
+                    clear = False
+                if clear:
+                    w = w_src
+                    marker[src, ch] = anchored[src, ch] = majority[1]
+                    majority_taken.add(fnames[src])
+                    row.update(slope_anchored=majority[1], not_eligible='')
+                elif fnames[src] in majority_taken and parent_of.get(src) == ch:
+                    row['not_eligible'] = 'majority.settled'
+                elif not not_eligible:
                     prior_var = slope_use ** 2 if prior is None else prior['variance'][src, ch]
                     if not np.isfinite(prior_var) or prior_var <= 0:
                         prior_var = slope_use ** 2
@@ -1951,6 +2342,15 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 # an event another fluorophore dominates reads positive for the source only through
                 # that fluorophore's error, and removing the source's slope pushes it below zero
                 source_pos &= dominant == src
+            if s.proportion_check and abs(marker[src, ch]) >= s.line_min_slope \
+                    and source_pos.sum() >= s.min_hypernegative_events:
+                # an error leans every one of the source's cells by the same proportion
+                x = u[source_pos, src]
+                off = np.abs(u[source_pos, ch] - marker[src, ch] * x)
+                on_line = float(np.mean(off <= s.line_band * pair_sd(x, neg_var[ch], noise_line[src, ch],
+                                                                      noise_square[src, ch])))
+                trust[src, ch] *= float(smoothstep(on_line, 0.5 * s.line_min_share, s.line_min_share))
+                pair_log[r].update(proportion_share=on_line, trust=float(trust[src, ch]))
             if s.hypernegative_scope == 'exclusive':
                 others = [sr for sr, c, _r in candidates if c == ch and sr != src]
                 if others:
@@ -1958,12 +2358,52 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     source_pos &= shift <= abs(neg_thresholds[ch])
             if source_pos.sum() < s.min_hypernegative_events:
                 continue
+            if s.hypernegative_rule == 'weight':
+                x = np.maximum(u[source_pos, src], 0.0)
+                sd = pair_sd(x, neg_var[ch], noise_line[src, ch], noise_square[src, ch])
+                z, lean = u[source_pos, ch] / sd, marker[src, ch] * x / sd
+                base = tail_base.setdefault((src, ch), float(np.mean(z < -s.hypernegative_k)))
+
+                def weigh(part, z=z, lean=lean, base=base):
+                    return tail_weight(z - part * lean, base, s.hypernegative_k, s.hypernegative_low,
+                                       s.hypernegative_high, s.hypernegative_floor)
+
+                part, (share, after) = 1.0, weigh(1.0)
+                if share < 1.0:
+                    # the largest part of the coefficient that keeps full trust
+                    part, top = 0.0, 1.0
+                    for _ in range(12):
+                        middle = 0.5 * (part + top)
+                        if weigh(middle)[0] >= 1.0:
+                            part = middle
+                        else:
+                            top = middle
+                    share, after = (1.0, weigh(part)[1]) if part > 0 else (0.0, after)
+                    marker[src, ch] *= part
+                trust[src, ch] *= share
+                pair_log[r].update(hypernegative_base=base, hypernegative_after=after,
+                                   hypernegative_new=max(after - base, 0.0), hypernegative_part=float(part),
+                                   trust=float(trust[src, ch]))
+                continue
             boundary = ntm[source_pos, ch]
             values = u[source_pos, ch]
             base = float(np.mean(values < boundary))
             after = float(np.mean(values - marker[src, ch] * u[source_pos, src] < boundary))
             judged = after if s.hypernegative_rule == 'after' else max(after - base, 0.0)
-            trust[src, ch] *= 1.0 - min(max(judged - s.min_hypernegative_frac, 0.0) / frac_range, 1.0)
+            share = 1.0 - min(max(judged - s.min_hypernegative_frac, 0.0) / frac_range, 1.0)
+            if share <= 0 and pair_log[r]['line_start']:
+                # the line is the slope of the events that follow it; where the rest lie below it the whole
+                # slope overshoots them, and the largest part of it that the check lets through is taken
+                for part in s.line_backoff:
+                    after_part = float(np.mean(values - part * marker[src, ch] * u[source_pos, src] < boundary))
+                    judged = after_part if s.hypernegative_rule == 'after' else max(after_part - base, 0.0)
+                    share_part = 1.0 - min(max(judged - s.min_hypernegative_frac, 0.0) / frac_range, 1.0)
+                    if share_part > 0:
+                        marker[src, ch] *= part
+                        after, share = after_part, share_part
+                        pair_log[r].update(line_part=float(part), slope_anchored=float(marker[src, ch]))
+                        break
+            trust[src, ch] *= share
             pair_log[r].update(hypernegative_base=base, hypernegative_after=after,
                                hypernegative_new=max(after - base, 0.0), trust=float(trust[src, ch]))
 
@@ -2052,7 +2492,8 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             # the part of a source's back-solved row outside its box is taken back out of its coefficients
             # (to the bound: resetting detectors here, mid-fit, holds back real corrections on their way)
             # (fixed rows are not adjusted; excluded channels take no coefficient)
-            nxt, moved_back = _plausible_project(nxt, spectra_fluor, reference, allow, rows=~fixed, basis=~excluded)
+            nxt, moved_back = _plausible_project(nxt, spectra_fluor, reference, allow, rows=~fixed, basis=~excluded,
+                                                 free=parent_of if s.tandem_parent_free else None)
             for src in np.flatnonzero(moved_back > 0):
                 source_log[src]['plausible_project'] = float(moved_back[src])
         spill = nxt
@@ -2077,7 +2518,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
     u0_final = unstained_fit['abundance'] @ comp
     thresholds_final, neg_thresholds_final = _thresholds(u0_final, s)
     u_full = stained_full['abundance'] @ comp
-    tm_full = spread_thresholds(u_full, thresholds_final, spread_fl, s.spread_kappa)
+    tm_full = spread_thresholds(u_full, thresholds_final, bound_line, s.spread_kappa, square=bound_square)
     dom_full = _dominance(u_full, thresholds_final, tm_full)
     dominant_counts = np.bincount(dom_full + 1, minlength=n_fluor + 1)
 
@@ -2092,18 +2533,14 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
     if s.update_spectra:
         u = stained_fit['abundance'] @ comp
         residual = stained_fit['residual']
-        tm = spread_thresholds(u, thresholds_final, spread_fl, s.spread_kappa)
+        tm = spread_thresholds(u, thresholds_final, bound_line, s.spread_kappa, square=bound_square)
+        neg_var_final = _mad(u0_final) ** 2
         dominant = _dominance(u, thresholds_final, tm)
         background_idx = np.flatnonzero(dominant < 0)
         background_raw = residual[background_idx] if background_idx.size else None
         cond_curr = condition_number(design)
         k_bg = bg.n_bg
         panel_rows = [k_bg + i for i in range(n_fluor) if not excluded[i]]
-        parent_of = {}
-        for row, parent in (tandems or ()):
-            row, parent = int(row), int(parent)
-            if row in fl and parent in fl and row != parent:
-                parent_of[fl.index(row)] = fl.index(parent)
         # a row phase one left alone has no in-span change to re-measure
         flagged = np.max(np.abs(spill - eye), axis=1) >= s.convergence_threshold
         for f in range(n_fluor):
@@ -2145,6 +2582,10 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             if reject is None and not_joint and s.phase_two_fallback == 'reject':
                 reject = 'not.joint'
             leak_before = leak_after = cond_after = resid_change = like = implausible = np.nan
+            restricted_change = restricted_z = np.nan
+            taken_out = []
+            gate_read = []                                  # (dye, amount of the change along it, share of cells on the line)
+            tandem_reason = ''
             trial = None
             rescued = None
             candidate = 'remeasured'
@@ -2156,10 +2597,80 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 share = np.mean(u[idx] > tm[idx], axis=0)
                 leak_rows = [k_bg + g for g in range(n_fluor) if not excluded[g] and (g == f or share[g] < 0.5)]
 
-            def judge(target, box=True, f=f, idx=idx, design=design, cond_curr=cond_curr, leak_rows=leak_rows):
+            def remeasured_on(events, f=f):
+                """The re-measured row of f from a part of its events, stepped and bounded as the candidate is."""
+                part = extract_raw_signature(
+                    residual[events], spectra_new, u[events], f, active, s.intercept, s.multivariate, s.ridge,
+                    s.n_levels, s.min_bin_events, s.min_negative_events, background_raw, det_names)
+                if part is None:
+                    return None
+                stepped = np.maximum(spectra_new[f] + s.step * (part['signature'] - spectra_new[f]), 0.0)
+                if stepped.max() <= 0:
+                    return None
+                row = without_directions(stepped / stepped.max(), spectra_new[f], af_out)
+                if taken_out:
+                    # the parts of the change the candidate itself was not allowed
+                    amounts = np.linalg.lstsq(reference.T, row - reference[f], rcond=None)[0]
+                    row = np.maximum(row - amounts[taken_out] @ reference[taken_out], 0.0)
+                    row = row / row.max() if row.max() > 0 else spectra_new[f].copy()
+                return clip_to_plausible(row, reference[f], allow[f], s.plausibility_reset)[0] if plausible else row
+
+            def held_out_change(row_for, with_candidate, f=f, idx=idx):
+                """
+                How the residual of f's events changes when f's row becomes the candidate, each event
+                unmixed with the background, f and the dyes present on that event only: above their
+                boundary both now and unmixed with the panel holding the candidate (``with_candidate``,
+                the design). With
+                ``row_for`` (the candidate fitted on a set of events) each fold of the events is scored by
+                the fit on the other folds; without, the candidate ``trial`` row is scored on every event.
+                Returns (relative change of the residual sum of squares, mean per-event change in its
+                standard errors); NaNs when the events are too few to score.
+                """
+                if idx.size < 2 * s.min_negative_events:
+                    return np.nan, np.nan
+                present = (u[idx] > tm[idx]) & (unmix_ols(residual[idx], with_candidate)[:, k_bg:] > tm[idx])
+                present[:, f] = False
+                present[:, excluded] = False
+                patterns, pattern_of = np.unique(present, axis=0, return_inverse=True)
+                pattern_of = np.ravel(pattern_of)
+                ground = bg.basis
+                if k_bg == 0:
+                    ground = unstained_fit['residual'].mean(axis=0, keepdims=True)
+
+                def squared_residual(places, row):
+                    out = np.empty(len(places))
+                    for k in np.unique(pattern_of[places]):
+                        mine = pattern_of[places] == k
+                        rows = np.vstack([ground, row[np.newaxis, :], spectra_new[patterns[k]]])
+                        raw = residual[idx[places[mine]]]
+                        left = raw - unmix_ols(raw, rows) @ rows
+                        out[mine] = np.einsum('ij,ij->i', left, left)
+                    return out
+
+                places = np.arange(idx.size)
+                folds = np.array_split(np.random.default_rng(s.seed + (f + 1) * 2003).permutation(places),
+                                       int(s.restricted_folds)) if callable(row_for) else [places]
+                was, change = [], []
+                for k, scored in enumerate(folds):
+                    row = row_for if not callable(row_for) else row_for(
+                        idx[np.sort(np.concatenate([part for j, part in enumerate(folds) if j != k]))])
+                    if row is None:
+                        return np.nan, np.nan
+                    was.append(squared_residual(scored, spectra_new[f]))
+                    change.append(squared_residual(scored, row) - was[-1])
+                was, change = np.concatenate(was), np.concatenate(change)
+                spread = float(np.std(change, ddof=1))
+                if not (was.sum() > 0 and spread > 0):
+                    return np.nan, np.nan
+                return float(change.sum() / was.sum()), float(change.mean() / (spread / np.sqrt(change.size)))
+
+            def judge(target, box=True, row_for=None, f=f, idx=idx, design=design, cond_curr=cond_curr,
+                      leak_rows=leak_rows):
                 """The row gates on a candidate row for f: the plausibility box and the AF gate (``box``),
-                conditioning, leakage and the residual gate. Returns (reject, trial, like, implausible,
-                cond_after, leak_before, leak_after, resid_change)."""
+                conditioning, leakage and the residual gate (``row_for``: the candidate fitted on a part of
+                the row's events, for the restricted gate; default the candidate as it is). Returns (reject,
+                trial, like, implausible, cond_after, leak_before, leak_after, resid_change)."""
+                nonlocal restricted_change, restricted_z
                 reject = None
                 trial = None
                 like = implausible = cond_after = leak_before = leak_after = resid_change = np.nan
@@ -2167,7 +2678,34 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 if stepped.max() <= 0:
                     return 'no.fit', trial, like, implausible, cond_after, leak_before, leak_after, resid_change
                 trial = spectra_new.copy()
-                trial[f] = stepped / stepped.max()
+                trial[f] = without_directions(stepped / stepped.max(), spectra_new[f], af_out)
+                taken_out.clear()
+                gate_read.clear()
+                if s.coexpression_gate and idx.size >= s.min_negative_events:
+                    now = unmix_ols(residual[idx], design)[:, k_bg:]
+                    x_own = np.maximum(now[:, f], 0.0)
+                    sd_own = pair_sd(x_own[:, np.newaxis], neg_var_final[np.newaxis, :], noise_line[f][np.newaxis, :],
+                                     noise_square[f][np.newaxis, :])
+                    amounts = np.linalg.lstsq(reference.T, trial[f] - reference[f], rcond=None)[0]
+                    bright = x_own > 0
+                    for g in np.flatnonzero(np.abs(amounts) >= s.coexpression_min_amount):
+                        if g == f or excluded[g] or bright.sum() < s.min_negative_events \
+                                or np.mean(now[:, g] > tm[idx, g]) < s.phase_two_present_frac:
+                            continue
+                        if fnames[f] in majority_taken and parent_of.get(f) == g:
+                            # the parent's part of a tandem whose majority line was taken stays in the row
+                            on_line = majority_line(x_own[bright], now[bright, g], sd_own[bright, g], s.line_band)[2]
+                            passed = True
+                        else:
+                            on_line = line_through_events(x_own[bright], now[bright, g], sd_own[bright, g],
+                                                          s.line_band)[1]
+                            passed = on_line >= s.line_min_share
+                        gate_read.append((int(g), float(amounts[g]), on_line))
+                        if not passed:
+                            taken_out.append(int(g))
+                    if taken_out:
+                        left = np.maximum(trial[f] - amounts[taken_out] @ reference[taken_out], 0.0)
+                        trial[f] = left / left.max() if left.max() > 0 else spectra_new[f].copy()
                 if plausible and box:
                     # each detector keeps within the plausibility box of the reference row
                     trial[f], implausible = clip_to_plausible(trial[f], reference[f], allow[f], s.plausibility_reset)
@@ -2187,23 +2725,56 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 positive = np.flatnonzero(u[:, f] > tm[:, f])
                 resid_change = residual_change(residual[positive], design, design_trial,
                                                np.random.default_rng(leak_seed + 1))
+                restricted_change = restricted_z = np.nan
+                if s.residual_gate == 'restricted':
+                    restricted_change, restricted_z = held_out_change(row_for if row_for is not None else trial[f],
+                                                                      design_trial)
                 if cond_after > s.max_condition_increase * cond_curr:
                     reject = 'conditioning'
                 elif np.isfinite(leak_before) and np.isfinite(leak_after) and \
                         leak_after >= (1.0 + s.leakage_margin) * leak_before:
                     reject = 'leakage'
+                elif np.isfinite(restricted_z) and restricted_z > -s.restricted_min_z:
+                    reject = 'residual'
                 elif np.isfinite(resid_change) and (
                         (s.residual_gate == 'no_increase' and resid_change > s.residual_margin)
                         or (s.residual_gate == 'decrease' and resid_change > -s.residual_margin)):
                     reject = 'residual'
                 return reject, trial, like, implausible, cond_after, leak_before, leak_after, resid_change
 
-            if reject is None:
+            # a tandem whose majority line was taken is wrong by an amount of its parent's spectrum: with
+            # ``tandem_majority_parent_first`` the parent-fraction row is judged before the others, which
+            # are tried only if it fails, so the rest of the row is not measured again from the events
+            tandem_coef = float(spill[f, parent_of[f]]) if f in parent_of else np.nan
+            parent_open = (s.tandem_candidate and f in parent_of and not fixed[f] and flagged[f]
+                           and abs(tandem_coef) >= s.tandem_min_coefficient)
+            parent_first = parent_open and s.tandem_majority_parent_first and fnames[f] in majority_taken
+
+            def parent_fraction(f=f, tandem_coef=tandem_coef):
+                """judge's verdict on f's starting row with its parent fraction changed by phase one's
+                coefficient; None when that row is further than ``max_angle`` from the present one."""
+                target = spectra_fluor[f] + tandem_coef * spectra_fluor[parent_of[f]]
+                if target.max() > 0 and float(row_angle(spectra_new[f:f + 1], target[None, :])[0]) <= s.max_angle:
+                    return judge(target / target.max(), box=False)
+                return None
+
+            parent_taken = False
+            if parent_first:
+                judged = parent_fraction()
+                if judged is not None:
+                    tandem_reason = judged[0] or 'accepted'
+                    if judged[0] is None:
+                        parent_taken = True
+                        rescued = reject
+                        candidate = 'parent'
+                        reject, trial, like, implausible, cond_after, leak_before, leak_after, resid_change = judged
+            if reject is None and not parent_taken:
                 # 'backsolved' keeps phase two as the judge but adopts phase one's own row
                 use_backsolved = s.phase_two_adopt == 'backsolved' or (
                     not_joint and s.phase_two_fallback == 'backsolved')
                 target = backsolved[f] if use_backsolved else cand['signature']
-                reject, trial, like, implausible, cond_after, leak_before, leak_after, resid_change = judge(target)
+                reject, trial, like, implausible, cond_after, leak_before, leak_after, resid_change = judge(
+                    target, row_for=None if use_backsolved else remeasured_on)
             # the back-solved row as a second candidate when the re-measured one failed a gate that says
             # nothing against the row itself and phase one's evidence for the row is strong
             if (reject is not None and s.phase_two_rescue == 'backsolved' and reject in s.rescue_reasons
@@ -2218,12 +2789,10 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             # a tandem row whose other candidates failed: the start row with only its parent fraction changed
             # by phase one's tandem -> parent coefficient (breakdown, or a reference with more breakdown than
             # the sample); the parent direction is the expected one, so the plausibility box does not apply
-            tandem_coef = float(spill[f, parent_of[f]]) if f in parent_of else np.nan
-            if (reject is not None and s.tandem_candidate and f in parent_of and not fixed[f] and flagged[f]
-                    and abs(tandem_coef) >= s.tandem_min_coefficient):
-                target = spectra_fluor[f] + tandem_coef * spectra_fluor[parent_of[f]]
-                if target.max() > 0 and float(row_angle(spectra_new[f:f + 1], target[None, :])[0]) <= s.max_angle:
-                    judged = judge(target / target.max(), box=False)
+            if reject is not None and parent_open and not parent_first:
+                judged = parent_fraction()
+                if judged is not None:
+                    tandem_reason = judged[0] or 'accepted'
                     if judged[0] is None:
                         rescued = reject
                         candidate = 'parent'
@@ -2235,7 +2804,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             entry = {'index': f, 'fluorophore': fnames[f], 'n_events': int(idx.size), 'rescued_from': rescued,
                      'candidate': candidate if reject is None else '',
                      'tandem_parent': fnames[parent_of[f]] if f in parent_of else '',
-                     'tandem_coefficient': tandem_coef}
+                     'tandem_coefficient': tandem_coef, 'tandem_reason': tandem_reason}
             st = cand['stats'] if cand is not None else {}
             for key in ('n_bins', 'n_active', 'joint', 'x_span', 'explained', 'explained_total', 'resid_rel', 'intercept_rel',
                         'bg_align', 'clamp_frac', 'anchor_rel', 'vif_target', 'vif_max', 'deg_change',
@@ -2243,7 +2812,12 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 entry[key] = st.get(key, np.nan)
             entry['vif_partner'] = fnames[st['vif_partner']] if st.get('vif_partner', -1) >= 0 else ''
             entry.update(af_likeness=like, implausible_frac=implausible, leak_before=leak_before, leak_after=leak_after,
-                         condition_after=cond_after, resid_change=resid_change, accepted=reject is None,
+                         condition_after=cond_after, resid_change=resid_change,
+                         restricted_change=restricted_change, restricted_z=restricted_z,
+                         coexpressed=' | '.join(fnames[g] for g in taken_out),
+                         coexpression_read=' | '.join(f'{fnames[g]} {amount:+.4f} {share:.3f}'
+                                                      for g, amount, share in gate_read),
+                         accepted=reject is None,
                          reason='accepted' if reject is None else reject)
             signature_log.append(entry)
 
@@ -2358,6 +2932,8 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
     log, result = [], None
     consensus = s.smooth_mode == 'consensus'
     round_rows, round_accepted = [], []
+    unbounded = set()                       # rows adopted as a parent-fraction row, which the bounds do not apply to
+    majority_taken = set()                  # tandems whose majority line a round has taken
     for r in range(int(rounds)):
         say(f'Round {r + 1} of {rounds}')
         keep = np.arange(n_stained) if n_keep >= n_stained else np.sort(rng.choice(n_stained, n_keep, replace=False))
@@ -2366,7 +2942,7 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
         s_round = FixSettings(**{**asdict(s), 'seed': s.seed + r})
         result = fix_my_unmix(start if consensus else current, fluor_names, unstained, stained, background, s_round,
                               progress=lambda t, r=r: say(f'Round {r + 1}: {t}'),
-                              **{'reference_spectra': start, **kwargs})
+                              **{'reference_spectra': start, 'majority_taken': majority_taken, **kwargs})
         moved = row_angle(current, result.spectra)
         if consensus:
             round_rows.append(result.spectra.copy())
@@ -2375,9 +2951,15 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
             # only the rows this round changed take a step, so the others stay exactly as they were
             step = np.any(result.spectra != current, axis=1)
             current[step] = _normalise_rows(current[step] + (result.spectra[step] - current[step]) / (r + 1))
+            unbounded.update(e['index'] for e in result.signature_log if e.get('candidate') == 'parent')
+            # a parent-fraction row from a tandem's majority line is taken whole
+            whole = [e['index'] for e in result.signature_log
+                     if e.get('candidate') == 'parent' and e['fluorophore'] in majority_taken and step[e['index']]]
+            current[whole] = _normalise_rows(result.spectra[whole])
             if allow is not None:
                 for f in np.flatnonzero(step):
-                    current[f] = clip_to_plausible(current[f], reference[f], allow[f], s.plausibility_reset)[0]
+                    if f not in unbounded:
+                        current[f] = clip_to_plausible(current[f], reference[f], allow[f], s.plausibility_reset)[0]
         log.append({'round': r + 1, 'n_events': int(len(keep)), 'stop_reason': result.settings['stop_reason'],
                     'iterations': len(result.convergence_log),
                     'accepted': [result.fluor_names[i] for i in np.flatnonzero(result.accepted)],

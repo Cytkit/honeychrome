@@ -66,6 +66,7 @@ import numpy as np
 
 from honeychrome.controller_components import fix_my_unmix as fm
 from honeychrome.controller_components import unmix_method
+from honeychrome.controller_components.spread_model import variance_terms
 
 logger = logging.getLogger(__name__)
 
@@ -401,6 +402,58 @@ def _project(snap: dict, path: str, raw: np.ndarray, spectra_fl: np.ndarray | No
     return fm.project_events(raw, spectra_fl, lib['precomputed'], lib['spectra'])
 
 
+def control_pair_noise(snap: dict, max_events: int = 20_000, min_events: int = 400) -> dict | None:
+    """
+    {'line', 'square'} (source x target over the panel's fluorophores): the
+    spread of each single-stain control in two terms (``variance_terms``),
+    read on the control's events unmixed as the samples are (cell controls
+    with per-cell AF from the first group's AF library, beads by least
+    squares), so that it is the noise the correction's own events carry.
+    A control's events are those within about two decades of its bright end
+    (own abundance above 2% of its 99th percentile), at most ``max_events``;
+    a fluorophore without a control of ``min_events`` such events keeps
+    zeros. None without controls.
+    """
+    from honeychrome.controller_components.spread_model import load_events
+
+    spread_snap = snap.get('spread_snapshot') or {}
+    controls = spread_snap.get('controls') or []
+    fl = list(snap['fl'])
+    spectra_fl = snap['spectra'][fl]
+    key = next((snap['af_of'].get(entry['unstained']) for entry in snap['groups'].values()
+                if snap['af_of'].get(entry['unstained']) is not None), None)
+    library = snap['libraries'].get(key) if key is not None else None
+    line, square = np.zeros((len(fl), len(fl))), np.zeros((len(fl), len(fl)))
+    rng = np.random.default_rng(int(snap.get('seed', 0)))
+    fitted = 0
+    for rec in controls:
+        if rec['fluor_idx'] not in fl:
+            continue
+        i = fl.index(rec['fluor_idx'])
+        try:
+            raw = np.asarray(load_events(spread_snap['experiment_dir'], rec['path'], spread_snap['base_gate'],
+                                         spread_snap['layout'], spread_snap['gating'])[0], dtype=np.float64)
+        except Exception as exc:
+            logger.warning('Spectral correction: control %s not loaded for its noise (%s)', rec['label'], exc)
+            continue
+        if len(raw) < min_events:
+            continue
+        if rec['is_cell'] and library is not None:
+            unmixed = fm.project_events(raw, spectra_fl, library['precomputed'], library['spectra'])['abundance']
+        else:
+            unmixed = fm.project_events(raw, spectra_fl)['abundance']
+        own = unmixed[:, i]
+        bright = np.flatnonzero(own > 0.02 * np.quantile(own, 0.99))
+        if bright.size > max_events:
+            bright = np.sort(rng.choice(bright, max_events, replace=False))
+        if bright.size < min_events:
+            continue
+        line[i], square[i] = variance_terms(own[bright], unmixed[bright])
+        line[i, i] = square[i, i] = 0.0
+        fitted += 1
+    return {'line': line, 'square': square} if fitted else None
+
+
 def run_group(snap: dict, group: str, progress, loader=None) -> dict:
     """Fix My Unmix on one group: its samples concatenated, its unstained sample's thresholds."""
     from honeychrome.controller_components.spread_model import load_events
@@ -457,6 +510,12 @@ def run_group(snap: dict, group: str, progress, loader=None) -> dict:
     run_kw = dict(spread=spread, variant_deltas=deltas, detector_names=list(snap['layout']['detectors']),
                   tandems=snap.get('tandems'),
                   progress=say)
+    if s.fitted_noise:
+        if snap.get('pair_noise') is None:
+            say('Fitting the noise of each control')
+            snap['pair_noise'] = control_pair_noise(snap)
+        if snap['pair_noise'] is not None:
+            run_kw['pair_noise'] = snap['pair_noise']
     started = time.perf_counter()
     if smooth:
         project = _smooth_projector(snap, entry['unstained'], u_raw, keys, raws, offsets_of, background,

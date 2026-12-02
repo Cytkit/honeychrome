@@ -689,8 +689,9 @@ def test_plausibility_box_keeps_a_real_correction():
 
 def test_plausibility_box_limits_coexpression_booked_into_empty_detectors():
     truth, names, unstained, stained = coexpressed_experiment()
-    # the default leakage rule alone already blocks these changes; a looser one isolates the box
-    loose = dict(max_iter=6, leakage_margin=0.05)
+    # the default leakage rule, proportion check and co-expression gate each block these changes already;
+    # without them the box is on its own
+    loose = dict(max_iter=6, leakage_margin=0.05, proportion_check=False, coexpression_gate=False)
     base = run(truth, names, unstained, stained, fmc.FixSettings(plausibility_ratio=0.0, **loose), truth=truth)
     boxed = run(truth, names, unstained, stained, fmc.FixSettings(**loose), truth=truth)
     for dye in ('Dye 0', 'Dye 6'):
@@ -704,8 +705,10 @@ def test_plausibility_box_limits_coexpression_booked_into_empty_detectors():
 
 def test_shared_direction_shrinks_coexpression():
     truth, names, unstained, stained = coexpressed_experiment()
-    # the default leakage rule alone already blocks these changes; a looser one isolates the shrinkage
-    off = dict(max_iter=6, plausibility_ratio=0.0, leakage_margin=0.05)
+    # the default leakage rule, proportion check and co-expression gate each block these changes already;
+    # without them the shrinkage is on its own
+    off = dict(max_iter=6, plausibility_ratio=0.0, leakage_margin=0.05, proportion_check=False,
+               coexpression_gate=False)
     base = run(truth, names, unstained, stained, fmc.FixSettings(**off), truth=truth)
     shared = run(truth, names, unstained, stained, fmc.FixSettings(shared_direction=True, **off), truth=truth)
     b = {r['fluorophore']: r['deg_after'] for r in base.recovery}
@@ -787,12 +790,14 @@ def test_settled_and_disagreement_settings_are_validated(bad):
 
 def test_lower_boundary_keeps_its_own_quantile():
     # with the lower boundary at the unstained 5th percentile, about 5% of a correctly unmixed population lies
-    # below it, the hypernegative check takes the trust of the true coefficient, and the error stays
+    # below it, the hypernegative check by fixed shares takes the trust of the true coefficient, and the error
+    # stays (the weight does not read the lower boundary)
     truth, wrong, names, unstained, stained, _ab = experiment()
     rec = {}
     for lower in (0.99, 0.95):
         res = run(wrong, names, unstained, stained, fmc.FixSettings(unstained_threshold=0.95,
-                                                                    lower_unstained_threshold=lower), truth=truth)
+                                                                    lower_unstained_threshold=lower,
+                                                                    hypernegative_rule='after'), truth=truth)
         rec[lower] = {r['fluorophore']: r for r in res.recovery}['Dye 4']
     assert rec[0.99]['deg_after'] < 0.2 * rec[0.99]['deg_start']
     assert rec[0.95]['deg_after'] > 0.5 * rec[0.95]['deg_start']
@@ -916,3 +921,111 @@ def test_leakage_and_tandem_settings_are_validated(bad):
     truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
     with pytest.raises(ValueError):
         run(wrong, names, unstained, stained, fmc.FixSettings(**bad))
+
+
+# ---------------------------------------------------------------------------
+# Line start, restricted residual gate and the free tandem coefficient
+# ---------------------------------------------------------------------------
+
+def test_line_through_events_tells_an_error_from_a_marker_on_some_cells():
+    rng = np.random.default_rng(5)
+    n = 4000
+    x = rng.lognormal(np.log(20_000), 0.8, n)
+    sd = np.full(n, 300.0)
+    slope, on_line, at_zero = fmc.line_through_events(x, 0.2 * x + rng.normal(0.0, 300.0, n), sd, 2.0)
+    assert abs(slope - 0.2) < 0.01 and on_line > 0.9 and at_zero < 0.05
+    marker = np.where(rng.random(n) < 0.4, rng.lognormal(np.log(8000), 0.8, n), 0.0)
+    slope, on_line, at_zero = fmc.line_through_events(x, marker + rng.normal(0.0, 300.0, n), sd, 2.0)
+    assert abs(slope) < 0.01 and at_zero > 0.5
+
+
+def test_majority_line_reads_its_width_from_the_cells_and_refuses_a_marker():
+    rng = np.random.default_rng(11)
+    n = 3000
+    x = rng.lognormal(np.log(150_000), 0.5, n)
+    sd = np.full(n, 1500.0)
+    intact = rng.random(n) < 0.06                           # cells whose tandem has not broken down
+    y = np.where(intact, 0.0, rng.normal(0.29, 0.024, n)) * x + rng.normal(0.0, 1500.0, n)
+    slope, width, share = fmc.majority_line(x, y, sd, 2.0)
+    assert abs(slope - 0.29) < 0.02 and 0.015 < width < 0.04 and 0.85 < share < 0.96
+    # the expected noise alone puts far fewer of the same cells on the line
+    assert fmc.line_through_events(x, y, sd, 2.0)[1] < 0.6
+    marker = rng.lognormal(np.log(40_000), 0.8, n) + rng.normal(0.0, 1500.0, n)
+    assert fmc.majority_line(x, marker, sd, 2.0)[1] > 0.05
+
+
+def test_a_free_coefficient_is_outside_the_plausibility_projection():
+    spectra, _names = panel()
+    allow = fmc.plausible_change(spectra, 1.0, 0.01)
+    spill = np.eye(len(spectra))
+    spill[0, 3] = 0.2                                       # the same excess the projection takes back out
+    out, share = fmc._plausible_project(spill, spectra, spectra, allow, free={0: 3})
+    assert share[0] == 0 and np.allclose(out, spill)
+
+
+def test_restricted_residual_gate_passes_a_real_correction_and_logs_its_change():
+    truth, wrong, names, unstained, stained, _ab = experiment()
+    res = run(wrong, names, unstained, stained, fmc.FixSettings(residual_gate='restricted'), truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    entry = next(r for r in res.signature_log if r['fluorophore'] == 'Dye 4')
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    assert entry['restricted_change'] < 0 and entry['restricted_z'] < -3.0
+
+
+@pytest.mark.parametrize('bad', [dict(line_start='always'), dict(line_band=0.0), dict(line_min_share=0.0),
+                                 dict(restricted_folds=1), dict(restricted_min_z=-1.0), dict(line_backoff=(0.5, 1.5)),
+                                 dict(af_exclude=-1), dict(tandem_majority=1.5), dict(tandem_majority_width=0.0),
+                                 dict(coexpression_min_amount=0.0), dict(tandem_majority_clear=-1.0)])
+def test_line_and_restricted_settings_are_validated(bad):
+    truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
+    with pytest.raises(ValueError):
+        run(wrong, names, unstained, stained, fmc.FixSettings(**bad))
+
+
+def test_tail_weight_allows_the_share_spread_gives_and_falls_with_an_overcorrection():
+    z = np.random.default_rng(3).standard_normal(4000)
+    start = float(np.mean(z < -2.0))
+    assert fmc.tail_weight(z, start, 2.0, 2.0, 5.0, 0.005)[0] == 1.0
+    assert fmc.tail_weight(z - 0.05, start, 2.0, 2.0, 5.0, 0.005)[0] == 1.0
+    weight, share = fmc.tail_weight(z - 1.0, start, 2.0, 2.0, 5.0, 0.005)
+    assert weight == 0.0 and share > 0.1
+    # every cell reading positive before (an error) leaves the right coefficient its normal share
+    assert fmc.tail_weight(z, 0.0, 2.0, 2.0, 5.0, 0.005)[0] == 1.0
+    assert fmc.tail_weight(z - 1.0, 0.0, 2.0, 2.0, 5.0, 0.005)[0] == 0.0
+    # cells positive for the channel do not hide the negative ones' tail
+    mixed = np.concatenate([z, 8.0 + z])
+    assert fmc.tail_weight(mixed - 1.0, float(np.mean(mixed < -2.0)), 2.0, 2.0, 5.0, 0.005)[0] == 0.0
+    # few events allow a larger excess
+    assert fmc.tail_weight(z[:100] - 0.3, start, 2.0, 2.0, 5.0, 0.005)[0] > \
+        fmc.tail_weight(z - 0.3, start, 2.0, 2.0, 5.0, 0.005)[0]
+
+
+def test_weight_rule_and_coexpression_gate_keep_a_real_correction():
+    truth, wrong, names, unstained, stained, _ab = experiment()
+    res = run(wrong, names, unstained, stained,
+              fmc.FixSettings(hypernegative_rule='weight', coexpression_gate=True), truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    entry = next(r for r in res.signature_log if r['fluorophore'] == 'Dye 4')
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    assert entry['coexpressed'] == ''
+
+
+@pytest.mark.parametrize('bad', [dict(hypernegative_rule='soft'), dict(hypernegative_k=0.0),
+                                 dict(hypernegative_low=5.0), dict(hypernegative_floor=0.0)])
+def test_hypernegative_weight_settings_are_validated(bad):
+    truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
+    with pytest.raises(ValueError):
+        run(wrong, names, unstained, stained, fmc.FixSettings(**bad))
+
+
+def test_pair_sd_adds_the_line_and_the_square_of_brightness():
+    sd = fmc.pair_sd(np.array([-5.0, 0.0, 10.0, 100.0]), 4.0, 0.5, 0.01)
+    assert np.allclose(sd, np.sqrt([4.0, 4.0, 4.0 + 5.0 + 1.0, 4.0 + 50.0 + 100.0]))
+
+
+def test_proportion_check_keeps_a_lean_every_cell_shares():
+    truth, wrong, names, unstained, stained, _ab = experiment()
+    res = run(wrong, names, unstained, stained,
+              fmc.FixSettings(hypernegative_rule='weight', coexpression_gate=True, proportion_check=True), truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
