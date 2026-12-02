@@ -221,12 +221,19 @@ def control_label_from_tubename(tubename: str) -> tuple[str, str]:
     """Control label and antigen auto-generate reads from a tube name: the text
     before any bracket or trailing "cells"/"beads", without a plate-position
     prefix such as "A1 ", as the canonical fluorophore when one is recognised
-    (else that text) and the canonical marker (else '')."""
+    (else that text) and the canonical marker (else ''). Names whose parts are
+    joined by hyphens ("AU1-A647") are matched when the stricter match finds
+    nothing."""
     match = re.findall(r'^(.*?)(?=\s*[\(\[]|\s+(?:cells?|beads?)\s*$)', tubename, re.IGNORECASE)
     raw_label = match[0].strip() if match else tubename
     raw_label = re.sub(r'^[A-H]\d{1,2}\s+', '', raw_label).strip()
-    label = match_fluorophore(raw_label, get_fluorophore_db()) or raw_label
-    antigen = match_marker(raw_label, get_marker_db()) or ''
+    fluorophore_db, marker_db = get_fluorophore_db(), get_marker_db()
+    label = (match_fluorophore(raw_label, fluorophore_db)
+             or match_fluorophore(raw_label, fluorophore_db, hyphen_separated=True)
+             or raw_label)
+    antigen = (match_marker(raw_label, marker_db)
+               or match_marker(raw_label, marker_db, hyphen_separated=True)
+               or '')
     return label, antigen
 
 
