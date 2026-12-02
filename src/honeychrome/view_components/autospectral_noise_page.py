@@ -17,6 +17,11 @@ Sections
    model (no AF) when it has no AF profile; the comparison plots keep their
    own gate menus.
 
+Before the fit, when the unstained cell sample of the single-stain cell
+controls has no AF profiles, Model Noise has the Autofluorescence page
+extract them (AutofluorescencePage.extract_for): the controls are unmixed
+with that sample's AF when the spread is fitted on them.
+
 After the fit, Model Noise fits the spillover spread again on the
 single-stain controls as the noise model itself unmixes them, until it
 settles (spread_model.settle_spread), and stores it with the model. M2pg
@@ -307,6 +312,11 @@ class NoisePage(QWidget):
         self._spread_token = None
         self._spread_job = None
         self._spread_done = ''
+        # the Autofluorescence page, and what Model Noise had it extract since the button was pressed
+        self._af_page = None
+        self._af_tried = set()
+        self._af_extracted = []
+        self._af_continuing = False
         self._cmp_note = ''
         # (unstained choice, bead choice) of the fit running now
         self._fit_choice = (gu.AUTO, 'auto')
@@ -749,9 +759,55 @@ class NoisePage(QWidget):
     # Model Noise
     # ------------------------------------------------------------------
 
+    def set_af_page(self, page):
+        """The Autofluorescence page, whose extraction Model Noise uses for the controls' unstained sample."""
+        self._af_page = page
+        page.backgroundExtractionFinished.connect(self._on_af_extracted)
+
+    def _start_af_extraction(self) -> bool:
+        """
+        AF profiles for the unstained cell sample of the single-stain cell
+        controls when it has none, extracted as the Autofluorescence page's
+        Extract button does (stored, and assigned to that sample, there).
+        Each sample is tried once per press of Model Noise. True when an
+        extraction was started: the fit follows when it has finished.
+        """
+        if self._af_page is None:
+            return False
+        names = self.controller.experiment.samples.get('all_samples', {})
+        for path in spread_model.unstained_negatives_without_af(self.controller):
+            if path in self._af_tried:
+                continue
+            self._af_tried.add(path)
+            if self._af_page.extract_for(path):
+                self._fit_btn.setEnabled(False)
+                self._fit_status.setText(f'Extracting AF profiles from {names.get(path, path)}, the unstained sample '
+                                         'of the single-stain controls...')
+                return True
+        return False
+
+    def _on_af_extracted(self, profile_name: str):
+        self._fit_btn.setEnabled(True)
+        if profile_name:
+            self._af_extracted.append(profile_name)
+        if wait_if_busy(self.controller, ('AutoSpectral Model Noise', id(self)), self._continue_fit,
+                        self._fit_status.setText):
+            return
+        self._continue_fit()
+
+    def _continue_fit(self):
+        self._af_continuing = True
+        self._run_fit()
+
     def _run_fit(self):
         if self._fit_thread is not None or self._spread_thread is not None:
             self._fit_status.setText('Already fitting — please wait.')
+            return
+        if not self._af_continuing:
+            self._af_tried.clear()
+            self._af_extracted.clear()
+        self._af_continuing = False
+        if self._start_af_extraction():
             return
         bead = self._bead_combo.currentData() or 'auto'
         settings = gu.NoiseSetupSettings(bead_mode='none' if bead == NONE_KEY else bead)
@@ -809,6 +865,9 @@ class NoisePage(QWidget):
                                      'positivity prior, not the noise model.')
         else:
             done = f'Done. Noise model fitted {source}; the experiment is now unmixed with it.{cells}'
+            if self._af_extracted:
+                done += (' AF profiles were first extracted from the single-stain controls\' unstained sample ('
+                         + ', '.join(f'"{name}"' for name in self._af_extracted) + ').')
             self._fit_status.setText(done)
             if self._start_spread_fit(done):
                 return

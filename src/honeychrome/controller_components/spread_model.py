@@ -28,6 +28,9 @@ refit_spread(snapshot, unmix, base, progress, loader)
     Second pass: the spread read again on the controls as the experiment's
     own method unmixes them. Returns a matrix of the same form as 'spread'.
 
+unstained_negatives_without_af(controller)
+    The cell controls' unstained samples that have no AF profiles yet.
+
 control_refit_job(controller)
     Main-thread snapshot for settle_spread: the controls, the AF library
     each cell control is unmixed with, the unmixing state and the
@@ -239,8 +242,12 @@ def refit_spread(snapshot: dict, unmix, base: np.ndarray, progress, loader=None,
     weighting has touched, so it describes a noise the unmixed values no
     longer have. Here each control's row is the straight line of
     ``variance_terms`` through its bright events (own abundance above 2% of
-    its 99th percentile, at most ``max_events`` drawn at random): the form
-    every user of the spread takes. Rows of fluorophores without a control
+    its 99th percentile, at most ``max_events``): the form every user of the
+    spread takes. Which events are read depends on the control and ``seed``
+    alone, not on the other controls or on the unmixed values: each control
+    has a fixed random order of its events and the first ``max_events``
+    bright ones in that order are taken, so that repeated calls with a
+    changing ``unmix`` read the same events as far as they stay bright. Rows of fluorophores without a control
     of ``min_events`` such events keep ``base`` (the first pass's matrix).
     With ``with_scatter`` the call is ``unmix(record, raw_fluorescence,
     scatter)``, the scatter of the same events.
@@ -248,7 +255,6 @@ def refit_spread(snapshot: dict, unmix, base: np.ndarray, progress, loader=None,
     """
     loader = loader or load_events
     spread = np.array(base, dtype=np.float64, copy=True)
-    rng = np.random.default_rng(seed)
     controls = snapshot['controls']
     fitted = 0
     for n, rec in enumerate(controls):
@@ -261,19 +267,21 @@ def refit_spread(snapshot: dict, unmix, base: np.ndarray, progress, loader=None,
         except Exception as exc:
             logger.warning(f'Spread: control {rec["label"]} not loaded ({exc})')
             continue
+        rng = np.random.default_rng([seed, int(rec['fluor_idx'])])
         if len(raw) > 4 * max_events:
             keep = np.sort(rng.choice(len(raw), 4 * max_events, replace=False))
             raw = raw[keep]
             scatter = None if scatter is None else scatter[keep]
         if len(raw) < min_events:
             continue
+        priority = rng.random(len(raw))
         unmixed = unmix(rec, raw, scatter) if with_scatter else unmix(rec, raw)
         if unmixed is None:
             continue
         own = unmixed[:, rec['fluor_idx']]
         bright = np.flatnonzero(own > 0.02 * np.quantile(own, 0.99))
         if bright.size > max_events:
-            bright = np.sort(rng.choice(bright, max_events, replace=False))
+            bright = np.sort(bright[np.argsort(priority[bright])[:max_events]])
         if bright.size < min_events:
             continue
         row = variance_terms(own[bright], unmixed[bright], square=False)[0]
@@ -493,6 +501,30 @@ def compute_spread_entry(snapshot: dict, progress, loader=None, projection_sets:
 # Spread settled on the cell controls as the noise model unmixes them
 # ---------------------------------------------------------------------------
 
+def unstained_negatives_without_af(controller) -> list:
+    """
+    The unstained cell samples that the spectral model gives its cell
+    controls as negatives and that no AF profile has been extracted from
+    (sample keys, in the spectral model's order). Main thread.
+    """
+    from honeychrome.controller_components.af_auto_assign import reference_sources
+    from honeychrome.controller_components.gls_unmix import unstained_cell_samples
+
+    process, samples = controller.experiment.process, controller.experiment.samples
+    all_samples = samples.get('all_samples') or {}
+    by_name = {name: key for key, name in all_samples.items()}
+    unstained = {str(p) for p, _name in unstained_cell_samples(samples)}
+    sources = reference_sources(process.get('af_profiles') or {}, all_samples)
+    out = []
+    for control in process.get('spectral_model', []):
+        if str(control.get('particle_type', 'cells')).lower() != 'cells':
+            continue
+        negative = by_name.get(control.get('universal_negative_name') or '')
+        if negative in unstained and negative not in sources and negative not in out:
+            out.append(negative)
+    return out
+
+
 def control_refit_job(controller) -> dict | None:
     """
     What settle_spread needs, read on the main thread. None when the
@@ -511,7 +543,7 @@ def control_refit_job(controller) -> dict | None:
     """
     from honeychrome.controller_components import af_posterior, unmix_method
     from honeychrome.controller_components.af_auto_assign import reference_sources
-    from honeychrome.controller_components.gls_unmix import fluor_names_and_spectra, unstained_cell_samples
+    from honeychrome.controller_components.gls_unmix import fluor_names_and_spectra
     from honeychrome.controller_components.particle_type import (
         is_bead_sample, scatter_ceilings, scatter_channel_pair,
     )
@@ -539,14 +571,11 @@ def control_refit_job(controller) -> dict | None:
         af = resolve_af_for_profiles(controller, profile_names)
         if af is not None and af.precomputed and af.precomputed.get('envelope') is not None:
             libraries[source] = af
-    unstained_cells = {str(p) for p, _name in unstained_cell_samples(samples)}
-    af_of, rule, to_match, to_extract = {}, {}, [], []
+    af_of, rule, to_match, to_extract = {}, {}, [], unstained_negatives_without_af(controller)
     for rec in snapshot['controls']:
         if not rec['is_cell']:
             continue
         negative = rec.get('neg_path')
-        if negative in unstained_cells and negative not in sources and negative not in to_extract:
-            to_extract.append(negative)
         if negative in libraries:
             af_of[rec['path']], rule[rec['path']] = negative, AF_FROM_NEGATIVE
         elif len(sources) == 1 and libraries:

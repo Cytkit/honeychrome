@@ -888,10 +888,15 @@ class AfComparisonPlotWidget(QWidget):
 class AutofluorescencePage(QWidget):
     """AutoSpectral tab page: AF extraction, stored profiles, assignment and comparison."""
 
+    # after extract_for(): the stored profile's name, '' when the extraction failed
+    backgroundExtractionFinished = Signal(str)
+
     def __init__(self, bus=None, controller=None, active_fn=None, parent=None):
         super().__init__(parent)
         self.bus = bus
         self.controller = controller
+        # the unstained sample extract_for() is extracting from, else None
+        self._background_sample = None
         # active_fn(page) -> bool: whether the page is on screen.
         self._active_fn = active_fn
         # Plotted traces of the selected profile, one per spectrum row.
@@ -1474,8 +1479,32 @@ class AutofluorescencePage(QWidget):
             self._sample_combo.setCurrentIndex(preselect)
         self._sample_combo.blockSignals(False)
 
+    def extract_for(self, sample_path: str) -> bool:
+        """
+        Extract AF profiles from an unstained sample exactly as the Extract
+        button does (the settings on this page, the profile stored and
+        assigned to the sample), for a caller that needs them: Model Noise,
+        for the unstained sample of the single-stain cell controls. Returns
+        whether the extraction started; ``backgroundExtractionFinished``
+        follows when it has.
+        """
+        if self._background_sample is not None or not self._extract_btn.isEnabled():
+            return False
+        before = self._train_thread
+        self._background_sample = str(sample_path)
+        self._run_extraction()
+        if self._train_thread is before:
+            self._background_sample = None
+            return False
+        return True
+
+    def _background_done(self, profile_name: str):
+        if self._background_sample is not None:
+            self._background_sample = None
+            self.backgroundExtractionFinished.emit(profile_name)
+
     def _run_extraction(self):
-        sample_path = self._sample_combo.currentData()
+        sample_path = self._background_sample or self._sample_combo.currentData()
         if sample_path is None:
             self._extract_status.setText('Please select an unstained sample.')
             return
@@ -1495,6 +1524,10 @@ class AutofluorescencePage(QWidget):
             if name_to_path.get(c.get('sample_name', '')) in unstained_paths
         ]
 
+        if offending and self._background_sample is not None:
+            self._extract_status.setText('AF profiles were not extracted: an unstained sample is used as a control '
+                                         'in the spectral model (' + ', '.join(offending) + ').')
+            return
         if offending:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(
@@ -1666,12 +1699,14 @@ class AutofluorescencePage(QWidget):
             self.bus.statusMessage.emit(
                 f'AutoSpectral: "{profile_name}" stored ({n_af} spectra).'
             )
+        self._background_done(profile_name)
 
     def _on_extraction_error(self, msg: str):
         self._train_token.release()
         self._extract_btn.setEnabled(True)
         self._extract_status.setText(f'Error: {msg}')
         logger.error(f'AutoSpectral extraction error: {msg}')
+        self._background_done('')
 
     # ======================================================================
     # Section 2 — profile list and spectral plot
@@ -2838,6 +2873,7 @@ class AutoSpectralTab(QWidget):
         self._pages = SideTabWidget()
         self.af_page = AutofluorescencePage(bus, controller, active_fn=self.page_is_active, parent=self)
         self.noise_page = NoisePage(bus, controller, active_fn=self.page_is_active, parent=self)
+        self.noise_page.set_af_page(self.af_page)
         self.variants_page = SpectralVariantsPage(bus, controller, active_fn=self.page_is_active,
                                                   parent=self)
         self.correction_page = SpectralCorrectionPage(bus, controller, active_fn=self.page_is_active, parent=self)
