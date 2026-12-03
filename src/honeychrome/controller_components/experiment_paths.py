@@ -18,6 +18,10 @@ folders besides the sample folders:
     spectral cleaning and spectral variants. Nothing here is ever removed
     automatically.
 
+``audit/``
+    The experiment's audit trail (see ``audit.py``). Append-only; never
+    pruned, cleared or migrated.
+
 Only the folders in ``REBUILDABLE`` are ever pruned or cleared. Everything
 else found in ``cache/`` (from experiments made before the split, or written
 by an older version) is moved to the same place under ``state/`` when the
@@ -36,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 CACHE_FOLDER = 'cache'
 STATE_FOLDER = 'state'
+AUDIT_FOLDER = 'audit'
 
 # Folders under cache/ whose files are remade when missing, as relative paths.
 REBUILDABLE = (
@@ -56,6 +61,11 @@ def cache_dir(experiment_dir, *parts) -> Path:
 def state_dir(experiment_dir, *parts) -> Path:
     """``<experiment>/state/<parts>``: files that are part of the user's work."""
     return Path(experiment_dir, STATE_FOLDER, *parts)
+
+
+def audit_dir(experiment_dir, *parts) -> Path:
+    """``<experiment>/audit/<parts>``: the audit trail."""
+    return Path(experiment_dir, AUDIT_FOLDER, *parts)
 
 
 def _rebuildable_parents() -> set[str]:
