@@ -41,6 +41,7 @@ def fitted():
 
 
 def test_search_matches_exact_neighbours(fitted):
+    pytest.importorskip('hnswlib')
     from sklearn.neighbors import NearestNeighbors
     pool = np.asarray(fitted._raw_data)
     query = _data(500, 1)
@@ -56,6 +57,7 @@ def test_search_matches_exact_neighbours(fitted):
 
 
 def test_transform_with_hnswlib_places_events_like_pynndescent(fitted):
+    pytest.importorskip('hnswlib')
     query = _data(1_000, 2)
     before = fitted.transform(query)
     pnd = fitted._knn_search_index
