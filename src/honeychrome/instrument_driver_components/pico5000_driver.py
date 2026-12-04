@@ -64,8 +64,10 @@ POST_TRIGGER = TOTAL_WINDOW - PRE_TRIGGER
 status = {}
 chandle = ctypes.c_int16()
 
-HYSTERESIS_MV = 40  # FIX 5: 2 % of the +/-1 V span, as PicoScope 7; given in mV so it doesn't grow on the +/-10 V range
-READY_TIMEOUT_S = 5.0  # FIX 6: longest wait for a capture before giving up (the lock is held meanwhile)
+# HYSTERESIS_MV = 40  # FIX 5: 2 % of the +/-1 V span, as PicoScope 7; given in mV so it doesn't grow on the +/-10 V range
+hyst_proportion = 0.3 # of threshold
+pw_time = 3_000 # us
+READY_TIMEOUT_S = 0.25  # FIX 6: longest wait for a capture before giving up (the lock is held meanwhile)
 
 # PS5000A_THRESHOLD_DIRECTION values (ps5000aApi.h)
 RISING, FALLING, RISING_LOWER, FALLING_LOWER = 2, 3, 7, 8
@@ -271,7 +273,8 @@ class Pico5000_Device:
 
             # FIX 5: hysteresis in mV on this channel's range (0.04 * max_adc was 40 mV on B's +/-1 V
             # but 400 mV on A's +/-10 V, four times the 100 mV threshold)
-            hysteresis_adc = max(1, int(HYSTERESIS_MV / channel_range * self.max_adc.value))
+            # hysteresis_adc = max(1, int(HYSTERESIS_MV / channel_range * self.max_adc.value))
+            hysteresis_adc = int(hyst_proportion * self.threshold / channel_range * self.max_adc.value)
 
             # Both thresholds at the same level: upper is used by the trigger, lower by the PWQ
             props = ps.PS5000A_TRIGGER_CHANNEL_PROPERTIES_V2(thresholdUpper=threshold_adc, thresholdUpperHysteresis=hysteresis_adc, thresholdLower=threshold_adc, thresholdLowerHysteresis=hysteresis_adc, channel=trigger_channel)
@@ -324,7 +327,7 @@ class Pico5000_Device:
                 assert_pico_ok(status["setPWQualifierDirections"])
 
                 # Width is counted in sample intervals of the current timebase
-                min_pulse_width_samples = int(round(3_000 / timeIntervalns.value))  # 3 us
+                min_pulse_width_samples = int(round(pw_time / timeIntervalns.value))  # 3 us
                 status["setPWQualifierProperties"] = ps.ps5000aSetPulseWidthQualifierProperties(chandle, min_pulse_width_samples, min_pulse_width_samples, 2)  # PW_TYPE_GREATER_THAN
                 assert_pico_ok(status["setPWQualifierProperties"])
 

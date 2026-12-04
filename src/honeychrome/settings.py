@@ -47,7 +47,7 @@ sample_pump_clocks_per_cycle = 2000
 peak_detection_channel = 'FSC'
 peak_detection_channel_retrieved = str(instrument_settings.value("peak_detection_channel", peak_detection_channel))  # there can only be one peak detection channel
 threshold = 100 # mV
-baseline_time = 10e-6  # time in s, sets decay rate of exponentially moving average
+baseline_time = 15e-6  # time in s, sets decay rate of exponentially moving average
 window_extension_time_pre = 10e-6  # time in s, sets time before threshold crossing to start integration and stop averaging signal
 window_extension_time_post = 10e-6  # time in s, sets time before threshold crossing to start integration and stop averaging signal
 
