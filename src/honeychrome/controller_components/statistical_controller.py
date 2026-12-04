@@ -12,7 +12,6 @@ from honeychrome.controller_components.functions import timer, calc_hist1d
 from honeychrome.controller_components.per_sample_gating_functions import SampleGating
 from honeychrome.controller_components.sample_loader import (snapshot_unmix_state, load_unmixed,
                                                              seeded_subsample_indices)
-from honeychrome.view_components.busy_cursor import with_busy_cursor
 
 import logging
 logger = logging.getLogger(__name__)
@@ -63,7 +62,6 @@ class StatisticsCalculator(QObject):
         self.unmix_snapshot = (snapshot_unmix_state(controller, include_qc=False)
                                if controller.transfer_matrix is not None else None)
 
-    @with_busy_cursor
     def run(self):
         """Calculate every comparison; ``finished`` is emitted on every path, failures included."""
         try:

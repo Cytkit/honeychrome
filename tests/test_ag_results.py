@@ -433,9 +433,10 @@ def test_write_marker_export_writes_the_marker_table_one_sample_at_a_time(tmp_pa
         expected = ar.marker_export(summaries, samples, {'C': 'CD4'}, {'a': 'ctrl'})
         n = ar.write_marker_export(path, summaries, samples, {'C': 'CD4'}, {'a': 'ctrl'})
         assert n == len(expected) == (5 if with_neg else 4)
-        assert path.read_text() == expected.to_csv(index=False)
+        # bytes: to_csv ends lines with the system's line separator, which read_text would translate
+        assert path.read_bytes() == expected.to_csv(index=False).encode()
     assert ar.write_marker_export(path, {}, ['x']) == 0
-    assert path.read_text() == pd.DataFrame().to_csv(index=False)
+    assert path.read_bytes() == pd.DataFrame().to_csv(index=False).encode()
 
 
 # ---------------------------------------------------------------------------
