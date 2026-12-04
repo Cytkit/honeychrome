@@ -3,6 +3,7 @@ import numpy as np
 from picosdk.ps5000a import ps5000a as ps
 from picosdk.functions import assert_pico_ok, PICO_STATUS_LOOKUP
 import threading
+import time
 
 pico_lock = threading.Lock()
 
@@ -63,6 +64,12 @@ POST_TRIGGER = TOTAL_WINDOW - PRE_TRIGGER
 status = {}
 chandle = ctypes.c_int16()
 
+HYSTERESIS_MV = 40  # FIX 5: 2 % of the +/-1 V span, as PicoScope 7; given in mV so it doesn't grow on the +/-10 V range
+READY_TIMEOUT_S = 5.0  # FIX 6: longest wait for a capture before giving up (the lock is held meanwhile)
+
+# PS5000A_THRESHOLD_DIRECTION values (ps5000aApi.h)
+RISING, FALLING, RISING_LOWER, FALLING_LOWER = 2, 3, 7, 8
+
 # inject test signal with AWG
 def generate_test_signal():
     AWG_SIZE = 16384
@@ -104,7 +111,7 @@ def generate_test_signal():
     # Convert frequency to Delta Phase (Helper logic)
     # Note: 5442B AWG update rate is 200 MHz
     awg_update_rate = 200_000_000
-    frequency = 1.0 / (TOTAL_PERIOD_US * 1e-2)
+    frequency = 1.0 / (TOTAL_PERIOD_US * 1e-6)  # FIX 7: us -> s is 1e-6 (1e-2 made the buffer repeat every 12 s, peaks ~100 ms wide)
     delta_phase = int((frequency * AWG_SIZE * 4294967296.0) / awg_update_rate)
     return awg_buffer, delta_phase
 
@@ -240,22 +247,29 @@ class Pico5000_Device:
             is set to the same level.
         """
         with pico_lock:
-            # 2 % of full scale span (2 x max_adc) -> 40 mV on a +/-1 V range. Unit-independent.
-            hysteresis_adc = int(0.02 * 2 * self.max_adc.value)
-
             if self.peak_detection_channel == 'FSC':
+                channel_range = A_range
                 threshold_adc = int(((self.baseline + FSC_sense * self.threshold) / A_range) * self.max_adc.value)
                 trigger_channel = ps.PS5000A_CHANNEL["PS5000A_CHANNEL_A"]
                 positive_pulse = (FSC_sense != -1)
             else:
+                channel_range = B_range
                 threshold_adc = int(((self.baseline + self.threshold) / B_range) * self.max_adc.value)
                 trigger_channel = ps.PS5000A_CHANNEL["PS5000A_CHANNEL_B"]
                 positive_pulse = True
 
+            # FIX 5: hysteresis in mV on this channel's range (0.04 * max_adc was 40 mV on B's +/-1 V
+            # but 400 mV on A's +/-10 V, four times the 100 mV threshold)
+            hysteresis_adc = max(1, int(HYSTERESIS_MV / channel_range * self.max_adc.value))
+
             # Both thresholds at the same level: upper is used by the trigger, lower by the PWQ
             props = ps.PS5000A_TRIGGER_CHANNEL_PROPERTIES_V2(thresholdUpper=threshold_adc, thresholdUpperHysteresis=hysteresis_adc, thresholdLower=threshold_adc, thresholdLowerHysteresis=hysteresis_adc, channel=trigger_channel)
-            status["setTriggerChannelPropertiesV2"] = ps.ps5000aSetTriggerChannelPropertiesV2(chandle, ctypes.byref(props), 1, 0, auto_trig_timeout)
+            # FIX 3: the V2 call takes 4 arguments; the auto-trigger time passed as a 5th was ignored.
+            # It has its own call, in microseconds (auto_trig_timeout is in ms)
+            status["setTriggerChannelPropertiesV2"] = ps.ps5000aSetTriggerChannelPropertiesV2(chandle, ctypes.byref(props), 1, 0)
             assert_pico_ok(status["setTriggerChannelPropertiesV2"])
+            status["setAutoTrigger"] = ps.ps5000aSetAutoTriggerMicroSeconds(chandle, auto_trig_timeout * 1000)
+            assert_pico_ok(status["setAutoTrigger"])
 
             if init:
                 clear, add = 1, 2
@@ -269,24 +283,21 @@ class Pico5000_Device:
                 assert_pico_ok(status["getTimebase2"])
                 logger.info(f'[Pico5000Driver] timeIntervalns = {timeIntervalns.value}')
 
-                # Trigger = channel event AND pulse-width qualifier (both conditions in one AND group)
-                # conditions = (ps.PS5000A_CONDITION * 2)(ps.PS5000A_CONDITION(trigger_channel, TRUE), ps.PS5000A_CONDITION(ps.PS5000A_CHANNEL["PS5000A_PULSE_WIDTH_SOURCE"], TRUE))
-                # conditions = (ps.PS5000A_CONDITION * 2)(ps.PS5000A_CONDITION(ps.PS5000A_CHANNEL["PS5000A_PULSE_WIDTH_SOURCE"], ps.PS5000A_TRIGGER_STATE["PS5000A_CONDITION_TRUE"]))
-                # conditions = (ps.PS5000A_CONDITION * 2)(ps.PS5000A_CONDITION(trigger_channel, ps.PS5000A_TRIGGER_STATE["PS5000A_CONDITION_FALSE"]), ps.PS5000A_CONDITION(ps.PS5000A_CHANNEL["PS5000A_PULSE_WIDTH_SOURCE"], ps.PS5000A_TRIGGER_STATE["PS5000A_CONDITION_TRUE"]))
-                # status["setTriggerChannelConditionsV2"] = ps.ps5000aSetTriggerChannelConditionsV2(chandle, conditions, 2, clear | add)
-                # assert_pico_ok(status["setTriggerChannelConditionsV2"])
-
-                pwq_true = ps.PS5000A_CONDITION(ps.PS5000A_CHANNEL["PS5000A_PULSE_WIDTH_SOURCE"], ps.PS5000A_TRIGGER_STATE["PS5000A_CONDITION_TRUE"])
-                status["setTriggerChannelConditionsV2"] = ps.ps5000aSetTriggerChannelConditionsV2(chandle, ctypes.byref(pwq_true), 1, clear | add)
+                # FIX 2: trigger = channel event AND pulse-width qualifier, both in one AND group.
+                # The qualifier alone fires part-way through pulses, and on pulses shorter than the limit
+                # (seen on a 5244A: 2.5 us pulses fired a "> 3 us" trigger every time)
+                conditions = (ps.PS5000A_CONDITION * 2)(ps.PS5000A_CONDITION(trigger_channel, TRUE), ps.PS5000A_CONDITION(ps.PS5000A_CHANNEL["PS5000A_PULSE_WIDTH_SOURCE"], TRUE))
+                status["setTriggerChannelConditionsV2"] = ps.ps5000aSetTriggerChannelConditionsV2(chandle, conditions, 2, clear | add)
                 assert_pico_ok(status["setTriggerChannelConditionsV2"])
-
 
                 # Positive pulse: counter starts on RISING (lower threshold), fires on FALLING (upper)
                 # Negative pulse: counter starts on FALLING (lower threshold), fires on RISING (upper)
+                # FIX 1: 8,7 / 7,8 were FALLING_LOWER/RISING_LOWER, so both edges used the lower threshold
+                # and RunBlock answered PICO_TRIGGER_ERROR. The trigger must use the upper one
                 if positive_pulse:
-                    trig_dir, pwq_dir = 8,7 #TD["PS5000A_FALLING"], TD["PS5000A_RISING_LOWER"]
+                    trig_dir, pwq_dir = FALLING, RISING_LOWER
                 else:
-                    trig_dir, pwq_dir = 7,8 #TD["PS5000A_RISING"], TD["PS5000A_FALLING_LOWER"]
+                    trig_dir, pwq_dir = RISING, FALLING_LOWER
 
                 trigger_direction = ps.PS5000A_DIRECTION(trigger_channel, trig_dir, LEVEL)
                 status["setTriggerChannelDirections"] = ps.ps5000aSetTriggerChannelDirectionsV2(chandle, ctypes.byref(trigger_direction), 1)
@@ -432,8 +443,8 @@ class Pico5000_Device:
                             new_baseline = (baseline - nearly_floor_uint16) * adc_scale_uv/1000
 
                         if abs(old_baseline - new_baseline) > 5:
+                            self.baseline = new_baseline  # FIX 4: set the baseline first; the trigger was one baseline behind
                             self.set_pico_trigger()
-                            self.baseline = new_baseline
 
                         message['trigger_set'] = self.baseline
 
@@ -460,15 +471,25 @@ class Pico5000_Device:
     def read_out_traces(self):
         with pico_lock:
             # Start capturing MAX_SEGMENTS
-            ps.ps5000aRunBlock(chandle, PRE_TRIGGER, POST_TRIGGER, TIMEBASE, None, 0, None, None)
+            # FIX 6: check RunBlock (a trigger the scope refuses shows up here, as PICO_TRIGGER_ERROR) and
+            # don't wait for ever: the loop holds pico_lock, so set_state() was locked out too
+            status["runBlock"] = ps.ps5000aRunBlock(chandle, PRE_TRIGGER, POST_TRIGGER, TIMEBASE, None, 0, None, None)
+            assert_pico_ok(status["runBlock"])
 
             ready = ctypes.c_int16(0)
+            give_up = time.monotonic() + READY_TIMEOUT_S
             while ready.value == 0:
                 ps.ps5000aIsReady(chandle, ctypes.byref(ready))
+                if ready.value == 0:
+                    if time.monotonic() > give_up:
+                        ps.ps5000aStop(chandle)
+                        raise TimeoutError(f'[Pico5000Driver] no capture within {READY_TIMEOUT_S} s (no qualifying pulses?)')
+                    time.sleep(0.001)
 
             # Bulk Transfer
             overflow = (ctypes.c_int16 * MAX_SEGMENTS)()
-            ps.ps5000aGetValuesBulk(chandle, ctypes.byref(ctypes.c_int32(TOTAL_WINDOW)), 0, MAX_SEGMENTS - 1, 1, 0, ctypes.byref(overflow))
+            status["getValuesBulk"] = ps.ps5000aGetValuesBulk(chandle, ctypes.byref(ctypes.c_uint32(TOTAL_WINDOW)), 0, MAX_SEGMENTS - 1, 1, 0, ctypes.byref(overflow))
+            assert_pico_ok(status["getValuesBulk"])
 
             # Get traces
             # Convert to Numpy Arrays (float32)
