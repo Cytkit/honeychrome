@@ -759,14 +759,19 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
                 'af_idx': np.where(idx > 0, idx - 1, -1)}
     envelope = None if af is None or not af.precomputed else af.precomputed.get('envelope')
     if method in NOISE_METHODS:
-        fixed_af = af_bend = None
+        fixed_af = af_bend = fused = None
         if af is not None and getattr(af, 'posterior', None) is not None:
-            from honeychrome.controller_components.autospectral_functions import apply_af_unmixing
-            r1 = apply_af_unmixing(raw_fl, af.precomputed, np.asarray(af.spectra, dtype=np.float64),
-                                   af_posterior=af.posterior, log_ssc=log_ssc, shape_bend=False)
-            fixed_af = (np.asarray(r1['af_idx'], dtype=np.int64) - 1, np.asarray(r1['af_scale'], dtype=np.float64))
             if method == M2PG:
                 af_bend = getattr(af.posterior, 'bend', None)
+            if gu.posterior_kernel_available():
+                # the kernel chooses each event's AF and its noise-aware abundance in the same pass
+                fused = af.posterior
+            else:
+                from honeychrome.controller_components.autospectral_functions import apply_af_unmixing
+                r1 = apply_af_unmixing(raw_fl, af.precomputed, np.asarray(af.spectra, dtype=np.float64),
+                                       af_posterior=af.posterior, log_ssc=log_ssc, shape_bend=False)
+                fixed_af = (np.asarray(r1['af_idx'], dtype=np.int64) - 1,
+                            np.asarray(r1['af_scale'], dtype=np.float64))
         noise = state.noise
         model = noise.clamped_model if method == CLAMPED else noise.model_for(state.is_bead(sample_key))
         null_var = spread_no_af = None
@@ -781,7 +786,8 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
         res = gu.unmix_m2pg(raw_fl, spectra, model, None if af is None else af.spectra, envelope,
                             null_var_no_af=null_var, spread=spread_no_af,
                             prior_lambda=state.prior_lambda, ceiling=state.ceiling, n_threads=state.n_threads,
-                            fixed_af=fixed_af, af_bend=af_bend,
+                            fixed_af=fixed_af, af_bend=af_bend, af_posterior=fused,
+                            log_ssc=log_ssc if fused is not None else None,
                             variant_terms=state.variant_terms if method == M2PG else None)
         res.pop('without_terms', None)
         return res

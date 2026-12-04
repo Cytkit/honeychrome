@@ -1436,11 +1436,35 @@ def kernel_available() -> bool:
     return bool(GLS_M2P_KERNEL_AVAILABLE)
 
 
+def posterior_kernel_available() -> bool:
+    """Whether the compiled kernel chooses the AF and its noise-aware abundance itself (unmix_m2pg's af_posterior)."""
+    if not kernel_available():
+        return False
+    from gls_m2p_kernel_wrapper import POSTERIOR_AVAILABLE
+    return bool(POSTERIOR_AVAILABLE)
+
+
+def _posterior_arg(post) -> dict:
+    """The kernel's form of an af_posterior.AFPosterior: the prior's values and its detector noise."""
+    p = post.prior
+    return {'intercept': p.intercept, 'slope': p.slope, 'tau2': p.tau2, 'delta': p.delta,
+            'tau2_broad': p.tau2_broad, 'pi_broad': p.pi_broad, 'choice_shrinkage': p.choice_shrinkage,
+            'k_typical': p.k_typical, 'log_ssc_median': p.log_ssc_median,
+            'sigma0_sq': post.sigma0_sq, 'g': post.g, 'c': post.c}
+
+
+def _bend_arg(bend) -> dict:
+    """The kernel's form of an af_shape_bend.AFBend."""
+    return {'shapes': bend.shapes, 'log_k': bend.log_k, 'sigma2': bend.sigma2, 'from_k': bend.from_k,
+            'full_k': bend.full_k}
+
+
 def unmix_m2pg(raw_fl: np.ndarray, spectra: np.ndarray, noise: nm.NoiseModel, af_spectra: np.ndarray | None = None,
                envelope: dict | None = None, null_var_no_af: np.ndarray | None = None,
                spread: np.ndarray | None = None, prior_lambda: float = DEFAULT_PRIOR_LAMBDA,
                ceiling: float | None = None, n_threads: int = 0, use_kernel: bool = True,
-               fixed_af: tuple | None = None, af_bend=None, variant_terms=None) -> dict:
+               fixed_af: tuple | None = None, af_bend=None, variant_terms=None, af_posterior=None,
+               log_ssc: np.ndarray | None = None) -> dict:
     """
     M2pg on raw fluorescence events (see the module docstring). With
     ``af_spectra`` (two or more rows) each event takes one AF row, scored
@@ -1455,6 +1479,13 @@ def unmix_m2pg(raw_fl: np.ndarray, spectra: np.ndarray, noise: nm.NoiseModel, af
     or without AF, adds a second pass: each dye's spectral variant term at
     the first pass's abundances, stacked with the AF shape bend; the first
     pass is then returned as well (``without_terms``).
+    ``af_posterior`` (an ``af_posterior.AFPosterior``), in place of
+    ``fixed_af``, has the compiled kernel choose each event's AF row and its
+    noise-aware abundance in the same pass (``log_ssc`` (n,) each event's
+    log SSC, None for the prior's median), as ``apply_af_unmixing`` with the
+    posterior and then ``fixed_af`` would; ``af_bend`` then follows each
+    event's abundance. It needs a kernel that supports it
+    (``posterior_kernel_available``).
     Returns ``unmixed`` (n, F, uncompensated), ``af_idx`` (0-based, -1
     without AF) and ``af_scale``.
     """
@@ -1467,7 +1498,24 @@ def unmix_m2pg(raw_fl: np.ndarray, spectra: np.ndarray, noise: nm.NoiseModel, af
     else:
         af_spectra, envelope, tau_spread = None, None, spread
     if not has_af:
-        fixed_af = None
+        fixed_af = af_posterior = None
+    first = None
+    if af_posterior is not None:
+        if fixed_af is not None:
+            raise ValueError('unmix_m2pg: af_posterior and fixed_af are alternatives')
+        if not (use_kernel and posterior_kernel_available()):
+            raise ValueError('unmix_m2pg: af_posterior needs the compiled kernel with the noise-aware AF')
+        from gls_m2p_kernel_wrapper import unmix_m2p_kernel
+        bend_on = af_bend is not None and af_bend.active and af_bend.shapes.shape[1] == raw_fl.shape[1]
+        out = unmix_m2p_kernel(
+            raw_fl, spectra, af_spectra, envelope, noise.sigma0_sq, noise.g, noise.c, tau_spread=tau_spread,
+            prior_lambda=prior_lambda, n_iter=N_ITER, ceiling=ceiling or 0.0, n_threads=n_threads,
+            af_posterior=_posterior_arg(af_posterior), log_ssc=log_ssc,
+            posterior_bend=_bend_arg(af_bend) if bend_on else None)
+        first = {'unmixed': out['unmixed'], 'af_idx': out['af_idx'], 'af_scale': out['af_scale']}
+        if variant_terms is None or not len(variant_terms):
+            return first
+        fixed_af = (first['af_idx'], first['af_scale'])
     bend = None
     if fixed_af is not None:
         fixed_idx = np.ascontiguousarray(fixed_af[0], dtype=np.int64)
@@ -1510,7 +1558,7 @@ def unmix_m2pg(raw_fl: np.ndarray, spectra: np.ndarray, noise: nm.NoiseModel, af
         return _m2p_refit(raw_fl, spectra, start, af_spectra, noise, tau, float(prior_lambda), N_ITER, ceiling,
                           fixed_af=fixed_af is not None, bend=shape_terms)
 
-    result = solve(bend)
+    result = first if first is not None else solve(bend)
     if variant_terms is None or not len(variant_terms) or (has_af and fixed_af is None):
         return result
     shapes, t2 = variant_terms.event_variances(result['unmixed'])
@@ -1535,12 +1583,26 @@ def assemble_unmixed(raw_event_data: np.ndarray, transfer_matrix: np.ndarray, se
 
     unmixed_settings = settings['unmixed']
     fl_ids_unmixed = np.array(unmixed_settings['fluorescence_channel_ids'])
-    unmixed = raw_event_data @ transfer_matrix
+
+    def put(dest, values):
+        # unmixed[:, dest] = values, written as slices over runs of consecutive columns (indexed column
+        # writes are far slower on tall arrays)
+        breaks = np.flatnonzero(np.diff(dest) != 1) + 1
+        for lo, hi in zip(np.r_[0, breaks], np.r_[breaks, len(dest)]):
+            unmixed[:, dest[lo]:dest[hi - 1] + 1] = values[:, lo:hi]
+
+    # Only the columns not replaced below go through the transfer matrix.
+    n_out = transfer_matrix.shape[1]
+    other = np.setdiff1d(np.arange(n_out), fl_ids_unmixed)
+    unmixed = np.empty((len(raw_event_data), n_out), dtype=np.result_type(raw_event_data, transfer_matrix))
+    if len(other):
+        put(other, raw_event_data @ transfer_matrix[:, other])
     fl = result['unmixed']
     if spillover is not None:
         from honeychrome.controller_components.unmix_method import compensation_matrix
         fl = (compensation_matrix(spillover) @ fl.T).T
-    unmixed[:, fl_ids_unmixed] = fl
+    if len(fl_ids_unmixed):
+        put(fl_ids_unmixed, fl)
     pnn = unmixed_settings.get('event_channels_pnn') or []
     af_idx = np.asarray(result['af_idx'])
     index = np.where(af_idx >= 0, af_idx + 1, 0)
