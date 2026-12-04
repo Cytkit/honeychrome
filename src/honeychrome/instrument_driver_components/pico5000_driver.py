@@ -70,6 +70,17 @@ READY_TIMEOUT_S = 5.0  # FIX 6: longest wait for a capture before giving up (the
 # PS5000A_THRESHOLD_DIRECTION values (ps5000aApi.h)
 RISING, FALLING, RISING_LOWER, FALLING_LOWER = 2, 3, 7, 8
 
+# FIX 8: picosdk declares PS5000A_CONDITION as (int32 source, int16 condition): 6 bytes. In ps5000aApi.h both
+# fields are enums, so the driver reads 8-byte elements. One condition still works (the 2 missing bytes happen
+# to be zero), but in an array every element after the first is misaligned: "channel AND PULSE_WIDTH_SOURCE"
+# then arrives as source 0x11000 and the driver answers PICO_INVALID_CHANNEL (seen on a 5442B, Windows and Linux).
+class PS5000A_CONDITION(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("source", ctypes.c_int32), ("condition", ctypes.c_int32)]
+
+
+assert ctypes.sizeof(PS5000A_CONDITION) == 8
+
 # inject test signal with AWG
 def generate_test_signal():
     AWG_SIZE = 16384
@@ -286,7 +297,7 @@ class Pico5000_Device:
                 # FIX 2: trigger = channel event AND pulse-width qualifier, both in one AND group.
                 # The qualifier alone fires part-way through pulses, and on pulses shorter than the limit
                 # (seen on a 5244A: 2.5 us pulses fired a "> 3 us" trigger every time)
-                conditions = (ps.PS5000A_CONDITION * 2)(ps.PS5000A_CONDITION(trigger_channel, TRUE), ps.PS5000A_CONDITION(ps.PS5000A_CHANNEL["PS5000A_PULSE_WIDTH_SOURCE"], TRUE))
+                conditions = (PS5000A_CONDITION * 2)(PS5000A_CONDITION(trigger_channel, TRUE), PS5000A_CONDITION(ps.PS5000A_CHANNEL["PS5000A_PULSE_WIDTH_SOURCE"], TRUE))  # FIX 8: 8-byte elements
                 status["setTriggerChannelConditionsV2"] = ps.ps5000aSetTriggerChannelConditionsV2(chandle, conditions, 2, clear | add)
                 assert_pico_ok(status["setTriggerChannelConditionsV2"])
 
@@ -304,7 +315,7 @@ class Pico5000_Device:
                 assert_pico_ok(status["setTriggerChannelDirections"])
 
                 # --- Pulse width qualifier ---
-                pwq_condition = ps.PS5000A_CONDITION(trigger_channel, TRUE)
+                pwq_condition = PS5000A_CONDITION(trigger_channel, TRUE)  # FIX 8
                 status["setPWQualifierConditions"] = ps.ps5000aSetPulseWidthQualifierConditions(chandle, ctypes.byref(pwq_condition), 1, clear | add)
                 assert_pico_ok(status["setPWQualifierConditions"])
 
