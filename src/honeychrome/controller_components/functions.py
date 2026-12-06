@@ -6,7 +6,7 @@ from flowio.exceptions import FCSParsingError
 from flowkit import GatingStrategy, Sample, QuadrantDivider, Dimension, gates
 from PySide6.QtCore import QSettings
 from queue import Empty
-from time import perf_counter
+from time import perf_counter, sleep
 from functools import wraps
 from pathlib import Path
 from honeychrome.controller_components.transform import Transform
@@ -312,6 +312,23 @@ def empty_queue_nowait(q):
         except Empty:
             break
     return items_removed
+
+def empty_queue_until_stable(q, quiet_rounds=3, settle=0.05, max_rounds=100, log=None):
+    total = 0
+    quiet = 0
+    rounds = 0
+    while quiet < quiet_rounds and rounds < max_rounds:
+        rounds += 1
+        n = empty_queue_nowait(q)
+        total += n
+        if log:
+            log.debug(f"drain round {rounds}: removed {n}, quiet={quiet}")
+        if n == 0:
+            quiet += 1
+            sleep(settle)
+        else:
+            quiet = 0
+    return total
 
 def add_recent_file(path):
     path = str(path)
@@ -1634,7 +1651,7 @@ def scale_hist2d(heatmap, density_cutoff):
     global_max_value = heatmap.max()
     inside_max_value = heatmap[1:-1,1:-1].max()
 
-    if inside_max_value < global_max_value:
+    if inside_max_value and inside_max_value < global_max_value:
         # heatmap[0,:] *= inside_max_value
         # heatmap[-1,:] *= inside_max_value
         # heatmap[1:-1,0] *= inside_max_value
@@ -1772,3 +1789,23 @@ def build_antigen_map(pnn, spectral_model):
         for control in (spectral_model or [])
     }
     return {name: label_to_antigen.get(name, '') for name in (pnn or [])}
+
+
+# from scipy import signal
+# sos_butter = signal.butter(8, 0.5, fs=2.5, output='sos')
+# def smoothing_filter(trace):
+#     trace = signal.sosfiltfilt(sos_butter, trace, axis=-1)
+#     return trace
+
+# sos_ellip = signal.ellip(8, 1, 40, 0.5, fs=2.5, output='sos')
+# w, h = signal.sosfreqz(sos_ellip, worN=[0], fs=2.5)
+# scale = 1/abs(h[0])**2
+# def smoothing_filter(trace):
+#     trace = signal.sosfiltfilt(sos_ellip, trace, axis=-1)) * scale
+#     return trace
+
+from scipy.ndimage import gaussian_filter1d
+# sigma controls the width of the Gaussian kernel
+# truncate (default 4.0) controls kernel size; lower = faster but less accurate
+def smoothing_filter(trace):
+    return gaussian_filter1d(trace, sigma=2.0, axis=-1, truncate=4.0)

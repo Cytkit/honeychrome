@@ -3,26 +3,53 @@ These are the default settings for the honeychrome software
 '''
 from PySide6.QtCore import QSettings
 
+# retrieve from QSettings
+q_settings = QSettings("honeychrome", "app_configuration")
+# instrument settings
+instrument_settings = QSettings("honeychrome", "instrument_configuration")
+
 ### instrument settings
 devices_boot_order = [
   'cytkit',
   'pico5000',
   'dummy_device'
 ]
-transfer_target_repeat_time = 0.05 #s
+transfer_target_repeat_time = 0.005 #s
 n_channels_trace = 16
 adc_rate = 2.5  # [MHz]
 max_event_time = 120  # [us]
+n_time_points_in_event = int(adc_rate * max_event_time)
 deltaT = 1/adc_rate # [us]
-adc_scale_mv = 30 # the adc level for 1 mV
+adc_scale_uv = 183.11 # microvolts per unit adc scale (default for Cytkit)
+
+# instrument automation settings
+automatically_adjust_trigger_over_baseline = True
+standby_time = 600_000 # ms to automatically put instrument to standby (switch off laser and pumps)
+pressure_set_point = -20 # Pa
+temperature_set_point = 30 # degC
+sample_pump_steps_per_microlitre = 109 # measured value: at speed 20000*0.1Hz, took 54.5s to pump 1mL = 109 steps/uL
+sample_flow_rate = 30 # microlitres per minute
+
+sample_pump_priming_speed = 15000 # steps/10s
+sample_pump_priming_time = 12 # s note approx 100 uL dead vol
+sample_pump_unpriming_speed = 15000 # steps/10s
+sample_pump_unpriming_time = 12 # s
+sample_pump_flush_speed = 15000 # steps/10s
+sample_pump_flush_time = 30. # s
+sample_pump_backflush_speed = 15000 # steps/10s
+sample_pump_backflush_time = 30. # s
+sample_pump_settle_time = 2. # s
+sample_pump_acquisition_rate = 30 # uL/min
+sample_pump_steps_per_cycle = 1
+sample_pump_clocks_per_cycle = 2000
 
 ### peak detection settings
-trigger_channel = 'FSC'
-FSC_sense = -1
+peak_detection_channel = 'FSC'
+peak_detection_channel_retrieved = str(instrument_settings.value("peak_detection_channel", peak_detection_channel))  # there can only be one peak detection channel
 threshold = 100 # mV
 baseline_time = 15e-6  # time in s, sets decay rate of exponentially moving average
-window_extension_time_pre = 15e-6  # time in s, sets time before threshold crossing to start integration and stop averaging signal
-window_extension_time_post = 15e-6  # time in s, sets time before threshold crossing to start integration and stop averaging signal
+window_extension_time_pre = 10e-6  # time in s, sets time before threshold crossing to start integration and stop averaging signal
+window_extension_time_post = 10e-6  # time in s, sets time before threshold crossing to start integration and stop averaging signal
 
 baseline_length = int(baseline_time * adc_rate * 1e6)
 baseline_decay_rate = 1 / baseline_length
@@ -30,16 +57,21 @@ window_extension_length_pre = int(window_extension_time_pre * adc_rate * 1e6)
 window_extension_length_post = int(window_extension_time_post * adc_rate * 1e6)
 timeout_length = int(max_event_time * adc_rate)
 
+gain_range = 255
+dac_bias_default = 155
+dac_ref_default = 1023
+
+capture_enabled_default = True
+capture_pre_trigger_default = n_time_points_in_event//2
+capture_post_trigger_default = n_time_points_in_event//2
+trigger_default_hysteresis = 200
+
 ### define traces cache
 max_events_in_traces_cache = 100_000
-n_time_points_in_event = int(adc_rate * max_event_time)
 bytes_per_value = 2
 traces_cache_dtype = 'uint16'
 trace_n_points = n_channels_trace * n_time_points_in_event
 traces_cache_size = max_events_in_traces_cache * trace_n_points  # e.g. 160_000_000 for 100_000 events, 16 channels, 20 us --> 50 time points, 2 bytes per value
-nearly_floor_uint16 = 65536*0.1
-nearly_ceiling_uint16 = 65536*0.9
-half_uint16 = 65536*0.5
 
 ### folder in home directory where experiments will be stored
 experiments_folder = 'Experiments'
@@ -55,10 +87,15 @@ library_file = 'spectral_controls_library.db'
 ### define default channels for trace analyser and experiment model - these should match the channels in the instrument
 max_events_in_cache = 10_000_000
 max_events_in_cache_dummy_instrument = 1_000_000
-adc_channels = ['FSC', 'SSC', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14']
+adc_channels = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14', 'FSC', 'SSC']
 area_channels = ['FSC', 'SSC', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14'] # make sure there is equal number to n_channels_trace in instrument config
 height_channels = ['FSC']
-width_channels = [trigger_channel]
+width_channels = ['FSC']
+height_channel_retrieved = str(instrument_settings.value("height_channel", height_channels))  # there can be more than one height channel, but currently only allowing one
+width_channel_retrieved = str(instrument_settings.value("width_channel", width_channels[0]))  # there can be more than one width channel, but currently only allowing one
+height_channels = [height_channel_retrieved]
+width_channels = [width_channel_retrieved]
+
 scatter_channels = ['FSC', 'SSC']
 fluorescence_channels = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14']
 event_channels_pnn = ['Time', 'event_id'] + [c + '-A' for c in area_channels] + [c + '-H' for c in height_channels] + [c + '-W' for c in width_channels]
@@ -66,8 +103,8 @@ n_channels_per_event = len(event_channels_pnn)
 use_dummy_instrument = True
 
 ### settings for controller and gui
-default_gains_immuno = {'B1':1., 'B2':1., 'B3':1., 'B4':1., 'B5':1., 'B6':1., 'B7':1., 'B8':1., 'B9':1., 'B10':1., 'B11':1., 'B12':1., 'B13':1., 'B14':1.}
-default_gains_xfp = {'B1':1., 'B2':1., 'B3':1., 'B4':1., 'B5':1., 'B6':1., 'B7':1., 'B8':1., 'B9':1., 'B10':1., 'B11':1., 'B12':1., 'B13':1., 'B14':1.}
+default_gains_immuno = {channel: 155 for channel in fluorescence_channels}
+default_gains_xfp = {channel: 130 for channel in fluorescence_channels}
 cytometry_plot_width_target = 350 # pixels
 cytometry_plot_width_export = 70 # mm
 tile_size_nxn_grid = 100 # pixels
@@ -105,6 +142,25 @@ line_colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b',
           '#393b79', '#637939', '#8c6d31', '#843c39', '#7b4173', '#5254a3', '#6b6ecf', '#9c9ede', '#31a354', '#b5cf6b',
           '#e7ba52', '#ce6dbd', '#de9ed6', '#e7969c', '#7b4173']
 
+scatter_line_colours = ["#0000FF" , "#00FF00"]
+
+spectral_array_colors = [
+    "#00FFFF",  # 500 nm - cyan
+    "#00F5C8",  # 527 nm - cyan-green
+    "#00E68C",  # 554 nm - green
+    "#00D64D",  # 581 nm - green
+    "#4DD600",  # 608 nm - yellow-green
+    "#A6E600",  # 635 nm - yellow-green
+    "#E6D600",  # 662 nm - yellow
+    "#F2A000",  # 689 nm - orange
+    "#FF0000",  # 715 nm - pure red
+    "#E60033",  # 742 nm - deep red
+    "#CC0066",  # 769 nm - deeper red, purple tint
+    "#B30099",  # 796 nm - purplish red
+    "#9900CC",  # 823 nm - purple-red
+    "#8000FF",  # 850 nm - violet/purple
+]
+
 spectral_positive_gate_percent = 5 # take the top few percent of events
 spectral_negative_gate_percent = 25 # take the bottom few percent of events
 
@@ -130,10 +186,10 @@ spectral_model_column_labels = {
 # wants the internal (same-sample) negative for a cell control.
 INTERNAL_NEGATIVE_SENTINEL = "[Internal Negative]"
 
-### put together channel_dict for controller + trace analyst
-channel_dict = {'adc_channels': adc_channels, 'trigger_channel': trigger_channel, 'area_channels': area_channels,
-                'height_channels': height_channels, 'width_channels': width_channels, 'scatter_channels': scatter_channels,
-                'fluorescence_channels': fluorescence_channels, 'event_channels_pnn': event_channels_pnn, 'n_channels_per_event':n_channels_per_event}
+# ### put together channel_dict for controller + trace analyst
+# channel_dict = {'adc_channels': adc_channels, 'trigger_channel': trigger_channel, 'area_channels': area_channels,
+#                 'height_channels': height_channels, 'width_channels': width_channels, 'scatter_channels': scatter_channels,
+#                 'fluorescence_channels': fluorescence_channels, 'event_channels_pnn': event_channels_pnn, 'n_channels_per_event':n_channels_per_event}
 
 ### settings for trace analyser
 analyser_target_repeat_time = 0.25 # seconds
@@ -163,6 +219,7 @@ default_time_max_bins = 2048
 magnitude_ceiling = 2**18 # according to convention
 magnitude_ceilings = ['2**18 = 262144', '2**22 = 4194304', '2**24 = 16777216'] # 2**16 = 65536, 2**18 = 262144, 2**22 = 4194304, 2**24 = 16777216
 magnitude_ceilings_int = [262144, 4194304, 16777216]
+# channel_pnr = [262144 if n in scatter_channel_ids else 4194304 for n, channel in enumerate(event_channels_pnn)]
 
 linear_a = 100
 logicle_w = 0.5
@@ -264,8 +321,7 @@ cytometry_default = {
     'plots': None
 }
 
-# retrieve from QSettings
-q_settings = QSettings("honeychrome", "app_configuration")
+
 hist2dtype_retrieved = str(q_settings.value("hist2dtype", hist2dtype))
 colourmap_name_retrieved = str(q_settings.value("colourmap", colormap_name))
 graphics_export_format_retrieved = str(q_settings.value("graphics_export_format", graphics_export_format))
@@ -276,19 +332,6 @@ max_display_events = q_settings.value("max_display_events", max_display_events, 
 unmixing_cache_gb_retrieved = q_settings.value("unmixing_cache_gb", unmixing_cache_gb, type=int)
 hist_bins_retrieved = q_settings.value("histogram_resolution", hist_bins, type=int)
 density_cutoff_retrieved = q_settings.value("density_cutoff", density_cutoff, type=int)
-
-trigger_channel_retrieved = str(q_settings.value("trigger_channel", trigger_channel))  # there can only be one trigger channel
-width_channel_retrieved = str(q_settings.value("width_channel", width_channels[0]))  # there can be more than one width channel, but currently only allowing one
-height_channel_retrieved = str(q_settings.value("height_channel", height_channels))  # there can be more than one height channel, but currently only allowing one
-use_dummy_instrument_retrieved = q_settings.value("use_dummy_instrument", use_dummy_instrument, type=bool)
-
-# The events cache is shared memory allocated at startup, and on Windows its full size is
-# reserved against RAM plus page file whether or not it is used. The dummy instrument only
-# demonstrates acquisition, so it gets a cache of 1 million events (160 MB) instead of
-# 10 million (1.6 GB). The instrument setting takes effect at the next start, and every
-# process reads the same value, so they all agree on the cache size.
-if use_dummy_instrument_retrieved:
-    max_events_in_cache = max_events_in_cache_dummy_instrument
 
 spectral_positive_gate_percent_retrieved = q_settings.value("spectral_positive_gate_percent", spectral_positive_gate_percent, type=int)
 spectral_negative_gate_percent_retrieved = q_settings.value("spectral_negative_gate_percent", spectral_negative_gate_percent, type=int)
@@ -301,3 +344,93 @@ auto_clean_controls_retrieved = q_settings.value("auto_clean_controls", auto_cle
 report_include_raw_retrieved = q_settings.value("report_include_raw", report_include_raw, type=bool)
 report_include_unmixed_retrieved = q_settings.value("report_include_unmixed", report_include_unmixed, type=bool)
 report_include_process_retrieved = q_settings.value("report_include_process", report_include_process, type=bool)
+
+use_dummy_instrument_retrieved = instrument_settings.value("use_dummy_instrument", use_dummy_instrument, type=bool)
+# The events cache is shared memory allocated at startup, and on Windows its full size is
+# reserved against RAM plus page file whether or not it is used. The dummy instrument only
+# demonstrates acquisition, so it gets a cache of 1 million events (160 MB) instead of
+# 10 million (1.6 GB). The instrument setting takes effect at the next start, and every
+# process reads the same value, so they all agree on the cache size.
+if use_dummy_instrument_retrieved:
+    max_events_in_cache = max_events_in_cache_dummy_instrument
+
+automatically_adjust_trigger_over_baseline_retrieved = instrument_settings.value('automatically_adjust_trigger_over_baseline', automatically_adjust_trigger_over_baseline, type=bool)
+pressure_set_point_retrieved = instrument_settings.value('pressure_set_point', pressure_set_point, type=int)
+temperature_set_point_retrieved = instrument_settings.value('temperature_set_point', temperature_set_point, type=int)
+sample_pump_steps_per_microlitre_retrieved = instrument_settings.value('sample_pump_steps_per_microlitre', sample_pump_steps_per_microlitre, type=int)
+sample_flow_rate_retrieved = instrument_settings.value('sample_flow_rate', sample_flow_rate, type=int)
+
+sample_pump_priming_speed_retrieved = instrument_settings.value('sample_pump_priming_speed', sample_pump_priming_speed, type=int)
+sample_pump_priming_time_retrieved = instrument_settings.value('sample_pump_priming_time', sample_pump_priming_time, type=float)
+sample_pump_unpriming_speed_retrieved = instrument_settings.value('sample_pump_unpriming_speed', sample_pump_unpriming_speed, type=int)
+sample_pump_unpriming_time_retrieved = instrument_settings.value('sample_pump_unpriming_time', sample_pump_unpriming_time, type=float)
+sample_pump_settle_time_retrieved = instrument_settings.value('sample_pump_settle_time', sample_pump_settle_time, type=float)
+sample_pump_flush_speed_retrieved = instrument_settings.value('sample_pump_flush_speed', sample_pump_flush_speed, type=int)
+sample_pump_flush_time_retrieved = instrument_settings.value('sample_pump_flush_time', sample_pump_flush_time, type=float)
+sample_pump_backflush_speed_retrieved = instrument_settings.value('sample_pump_backflush_speed', sample_pump_backflush_speed, type=int)
+sample_pump_backflush_time_retrieved = instrument_settings.value('sample_pump_backflush_time', sample_pump_backflush_time, type=float)
+sample_pump_acquisition_rate_retrieved = instrument_settings.value('sample_pump_acquisition_speed', sample_pump_acquisition_rate, type=float)
+
+instrument_settings.beginGroup("dac_channels")
+dac_bias_retrieved = {}
+dac_ref_retrieved = {}
+for row, name in enumerate(adc_channels):
+    instrument_settings.beginGroup(name)
+    dac_bias_retrieved[name] = instrument_settings.value("bias", dac_bias_default if name not in ['FSC', 'SSC'] else 0, type=int)
+    dac_ref_retrieved[name] = instrument_settings.value("ref", dac_ref_default, type=int)
+    instrument_settings.endGroup()
+
+instrument_settings.beginGroup('All Channels')
+dac_bias_retrieved['All Channels'] = instrument_settings.value("bias", dac_bias_default, type=int)
+instrument_settings.endGroup()
+
+instrument_settings.endGroup()
+
+instrument_settings.beginGroup("adc_channels")
+adc_enabled_retrieved = {}
+adc_inverted_retrieved = {}
+adc_offset_retrieved = {}
+for row, name in enumerate(adc_channels):
+    instrument_settings.beginGroup(name)
+    adc_enabled_retrieved[name] = instrument_settings.value("enabled", True, type=bool)
+    adc_inverted_retrieved[name] = instrument_settings.value("inverted", False if name=='SSC' else True, type=bool)
+    adc_offset_retrieved[name] = instrument_settings.value("offset", 0, type=int)
+    instrument_settings.endGroup()
+instrument_settings.endGroup()
+
+instrument_settings.beginGroup("trigger_channels")
+trigger_enabled_retrieved = {}
+trigger_mask_retrieved = {}
+trigger_edge_retrieved = {}
+trigger_level_retrieved = {}
+trigger_hyst_retrieved = {}
+trigger_delay_retrieved = {}
+trigger_h_off_retrieved = {}
+trigger_skew_retrieved = {}
+for row, name in enumerate(adc_channels):
+    instrument_settings.beginGroup(name)
+    trigger_enabled_retrieved[name] = instrument_settings.value("enabled", True if name=='FSC' else False, type=bool)
+    trigger_mask_retrieved[name] = instrument_settings.value("mask", True if name=='FSC' else False, type=bool)
+    trigger_edge_retrieved[name] = instrument_settings.value("edge", True if name=='FSC' else False, type=bool)
+    trigger_level_retrieved[name] = instrument_settings.value("level", threshold * 1000 / adc_scale_uv, type=int)
+    trigger_hyst_retrieved[name] = instrument_settings.value("hyst", trigger_default_hysteresis, type=int)
+    trigger_delay_retrieved[name] = instrument_settings.value("delay", 0, type=int)
+    trigger_h_off_retrieved[name] = instrument_settings.value("h_off", 0, type=int)
+    trigger_skew_retrieved[name] = instrument_settings.value("skew", 0, type=int)
+    instrument_settings.endGroup()
+instrument_settings.endGroup()
+
+
+instrument_settings.beginGroup("capture_channels")
+capture_enabled_retrieved = {}
+capture_pre_trigger_retrieved = {}
+capture_post_trigger_retrieved = {}
+for row, name in enumerate(adc_channels):
+    instrument_settings.beginGroup(name)
+    capture_enabled_retrieved[name] = instrument_settings.value("enabled", capture_enabled_default, type=bool)
+    capture_pre_trigger_retrieved[name] = instrument_settings.value("pre_trigger", capture_pre_trigger_default, type=int)
+    capture_post_trigger_retrieved[name] = instrument_settings.value("post_trigger", capture_post_trigger_default, type=int)
+    instrument_settings.endGroup()
+instrument_settings.endGroup()
+
+threshold_retrieved = instrument_settings.value("threshold", threshold, type=int)

@@ -18,6 +18,7 @@ os.environ["QT_LOGGING_RULES"] = "qt.core.qobject.connect=false" #suppress pyqtg
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMainWindow, QFileDialog, QWidget, QHBoxLayout, QSplitter, QTabWidget, QStatusBar, QVBoxLayout, QLabel, QProgressBar, QScrollArea, QPushButton, QMenu, QGroupBox, QSpinBox, QMessageBox, QCheckBox
 from PySide6.QtCore import Qt, QSettings, QByteArray, QPoint, Slot, QTimer, QThread, Signal as QtSignal
+from PySide6.QtWidgets import QApplication
 
 from honeychrome.view_components.gating_hierarchy_widget import GatingHierarchyWidget
 from honeychrome.view_components.heatmap_viewedit import HeatmapViewEditor
@@ -469,6 +470,7 @@ class MainWindow(QMainWindow):
         # widgets visibility state
         self._restore_visibility_state()
 
+        self.oscilloscope_widget = None
         if not self.controller.experiment_compatible_with_acquisition:
             action_new_sample.setEnabled(False)
             action_batch_add_samples.setEnabled(False)
@@ -477,6 +479,9 @@ class MainWindow(QMainWindow):
             action_oscilloscope.setEnabled(False)
             self.acquisition_widget.setVisible(False)
             self.gains_widget.setVisible(False)
+        else:
+            self.open_oscilloscope_widget() # todo remove this once baselines go to FPGA
+
 
         self.bus.openImportFCSWidget.connect(self.open_import_fcs_files_widget)
 
@@ -611,6 +616,9 @@ class MainWindow(QMainWindow):
         for child in self.findChildren(QWidget):
             child.deleteLater()
 
+        if self.oscilloscope_widget:
+            self.oscilloscope_widget.close()
+
         # Disconnect all signals
         try:
             self.blockSignals(True)
@@ -628,7 +636,7 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def instrument_config(self):
-        dialog = InstrumentConfigDialog(self)
+        dialog = InstrumentConfigDialog(self, self.bus)
         dialog.exec()
 
     def expt_settings(self):
@@ -636,12 +644,13 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def open_oscilloscope_widget(self):
-        widget = OscilloscopeWidget(self.controller, self.bus)
-        if widget.isHidden():
-            widget.show()
+        self.oscilloscope_widget = OscilloscopeWidget(self.controller, self.bus)
+        self.oscilloscope_widget.start_polling()
+        if self.oscilloscope_widget.isHidden():
+            self.oscilloscope_widget.show()
         else:
-            widget.raise_()  # Bring to top
-            widget.activateWindow()  # Give focus
+            self.oscilloscope_widget.raise_()  # Bring to top
+            self.oscilloscope_widget.activateWindow()  # Give focus
 
     def open_reference_library_widget(self):
         from honeychrome.view_components.reference_library_widget import ReferenceLibraryWidget
@@ -789,7 +798,6 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     import sys
-    from PySide6.QtWidgets import QApplication
     from honeychrome.controller import Controller
     from pathlib import Path
     from honeychrome.view_components.event_bus import EventBus

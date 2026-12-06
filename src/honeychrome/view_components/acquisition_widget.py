@@ -1,8 +1,10 @@
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QPushButton, QSlider, QSpinBox, QHBoxLayout,
                                QVBoxLayout, QDockWidget, QLabel, QToolBar, QSizePolicy, QFrame, QGraphicsOpacityEffect)
-from PySide6.QtCore import Qt, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import Qt, QPropertyAnimation, QEasingCurve, QTimer
 
+from honeychrome import settings
+from honeychrome.view_components.busy_cursor import with_busy_cursor
 from honeychrome.view_components.icon_loader import icon
 
 
@@ -27,15 +29,24 @@ class AcquisitionWidget(QWidget):
 
         acquisition_toolbar = QToolBar("Acquisition Toolbar")
         acquisition_toolbar.setMovable(False)
+        self.action_initialise = QAction(icon('plug-connected'), "Initialise", self)
         self.action_start_acquisition = QAction(icon('player-record', colour='red'), "Start Acquisition", self)
+        self.action_start_acquisition.setEnabled(False)
         self.action_stop_acquisition = QAction(icon('player-stop'), "Stop Acquisition", self)
         self.action_stop_acquisition.setEnabled(False)
         self.action_restart_acquisition = QAction(icon('repeat'), "Restart Acquisition", self)
         self.action_restart_acquisition.setEnabled(False)
         self.action_flush = QAction(icon('wash'), "Flush", self)
+        self.action_flush.setEnabled(False)
         self.action_backflush = QAction(icon('wiper-wash'), "Backflush", self)
+        self.action_backflush.setEnabled(False)
+        self.action_initialise.triggered.connect(self.initialise)
         self.action_start_acquisition.triggered.connect(self.start_acquisition)
         self.action_stop_acquisition.triggered.connect(self.stop_acquisition)
+        self.action_restart_acquisition.triggered.connect(self.restart_acquisition)
+        self.action_flush.triggered.connect(self.flush)
+        self.action_backflush.triggered.connect(self.backflush)
+        acquisition_toolbar.addAction(self.action_initialise)
         acquisition_toolbar.addAction(self.action_start_acquisition)
         acquisition_toolbar.addAction(self.action_stop_acquisition)
         acquisition_toolbar.addAction(self.action_restart_acquisition)
@@ -56,12 +67,15 @@ class AcquisitionWidget(QWidget):
         slider_layout = QHBoxLayout()
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(10, 100)
+        self.slider.setValue(settings.sample_flow_rate_retrieved)
         self.spinbox = QSpinBox()
         self.spinbox.setRange(10, 100)
+        self.spinbox.setValue(settings.sample_flow_rate_retrieved)
 
         # Sync slider and spinbox
         self.slider.valueChanged.connect(self.spinbox.setValue)
         self.spinbox.valueChanged.connect(self.slider.setValue)
+        self.slider.valueChanged.connect(self.bus.setSamplePumpFlowRate)
 
         slider_layout.addWidget(QLabel("Sample [uL/min]:"))
         slider_layout.addWidget(self.slider)
@@ -70,6 +84,30 @@ class AcquisitionWidget(QWidget):
 
         layout.addWidget(frame)
 
+        self.initialised = False
+
+        self.standby_timer = QTimer()
+        self.standby_timer.setSingleShot(True)
+        self.standby_timer.timeout.connect(self.initialise)
+
+    def initialise(self):
+        if self.bus is not None:
+            self.bus.initialiseInstrument.emit() # if already initialised, this puts it to standby
+
+        if self.initialised:
+            self.initialised = False
+            self.action_start_acquisition.setEnabled(False)
+            self.action_flush.setEnabled(False)
+            self.action_backflush.setEnabled(False)
+            self.standby_timer.stop()
+        else:
+            self.initialised = True
+            self.action_start_acquisition.setEnabled(True)
+            self.action_flush.setEnabled(True)
+            self.action_backflush.setEnabled(True)
+            self.standby_timer.start(settings.standby_time)
+
+    @with_busy_cursor
     def start_acquisition(self):
         self.action_start_acquisition.setEnabled(False)
         self.action_stop_acquisition.setIcon(icon('player-stop', colour='red'))
@@ -79,9 +117,8 @@ class AcquisitionWidget(QWidget):
         self.action_backflush.setEnabled(False)
         if self.bus is not None:
             self.bus.startAcquisition.emit()
-
-        # Start flashing
         self.start_flashing()
+        self.standby_timer.stop()
 
     def start_flashing(self):
         self.animation.setDuration(900)
@@ -92,6 +129,7 @@ class AcquisitionWidget(QWidget):
         self.animation.setLoopCount(-1)
         self.animation.start()
 
+    @with_busy_cursor
     def stop_acquisition(self):
         self.action_start_acquisition.setEnabled(True)
         self.action_stop_acquisition.setIcon(icon('player-stop'))
@@ -102,6 +140,23 @@ class AcquisitionWidget(QWidget):
         if self.bus is not None:
             self.bus.stopAcquisition.emit()
         self.animation.stop()
+        self.standby_timer.start(settings.standby_time)
+
+    def restart_acquisition(self):
+        if self.bus is not None:
+            self.bus.restartAcquisition.emit()
+
+    @with_busy_cursor
+    def flush(self):
+        if self.bus is not None:
+            self.bus.flushSip.emit()
+        self.standby_timer.start(settings.standby_time)
+
+    @with_busy_cursor
+    def backflush(self):
+        if self.bus is not None:
+            self.bus.backFlushSip.emit()
+        self.standby_timer.start(settings.standby_time)
 
 class MainWindow(QMainWindow):
     def __init__(self):

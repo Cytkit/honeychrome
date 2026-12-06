@@ -128,17 +128,20 @@ class View(QObject):
         # update oscilloscope
 
         # instrument control
+        self.bus.findConnectInstrument.connect(self.controller.find_and_connect_instrument)
+        self.bus.initialiseInstrument.connect(self.controller.initialise_instrument)
+        self.bus.setSamplePumpFlowRate.connect(self.controller.set_sample_pump_flow_rate)
+        self.bus.setSamplePumpStepsPerMicrolitre.connect(self.controller.set_sample_pump_steps_per_microlitre)
+        self.bus.configPeakDetection.connect(self.controller.config_peak_detection)
         self.bus.startAcquisition.connect(self.controller.start_acquisition)
         self.bus.stopAcquisition.connect(self.controller.stop_acquisition)
-        # clear / restart recording
-        # flush
-        # backflush
+        self.bus.restartAcquisition.connect(self.controller.restart_acquisition)
+        self.bus.flushSip.connect(self.controller.flush_sip)
+        self.bus.backFlushSip.connect(self.controller.backflush_sip)
         self.bus.gainChanged.connect(self.controller.on_gain_change)
 
-        # update instrument configuration
         # update experiment preferences
         self.bus.resetAxisReloadSample.connect(self.controller.reset_axes_reload_sample)
-
         self.bus.modeChangeRequested.connect(self.controller.set_mode)
         # self.bus.tab_change_requested.connect(self.controller.on_tab_change, Qt.DirectConnection) # consider this if plots are refreshed before data is available
         self.bus.newPlotRequested.connect(self.controller.create_new_plot)

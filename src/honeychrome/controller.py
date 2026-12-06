@@ -31,6 +31,8 @@ Sends and receives signals to GUI
 import warnings
 import hashlib
 from datetime import datetime
+from queue import Empty
+
 import numpy as np
 from pathlib import Path, PurePosixPath
 from PySide6.QtCore import QCoreApplication, QObject, QThread, Qt, Signal, Slot, QTimer
@@ -46,9 +48,11 @@ from honeychrome.experiment_model import ExperimentModel, check_fcs_matches_expe
 from honeychrome.controller_components.functions import apply_gates_in_place, gate_lookup_tables, apply_transfer_matrix, build_transfer_matrix, generate_transformations, update_transforms, initialise_hists, calc_hists, calc_stats, initialise_stats, assign_default_transforms, define_quad_gates, define_range_gate, define_polygon_gate, define_rectangle_gate, define_ellipse_gate, add_recent_file, empty_queue_nowait, define_process_plots, get_set_or_initialise_label_offset, sample_from_fcs, build_display_label_map, ensure_af_channels, sync_af_index_transform, resolve_base_gate, gate_channels, prune_gating_to_channels, prune_plots_to_channels
 from honeychrome.controller_components.fcs_preview import read_preview_metadata, load_fcs_preview
 from honeychrome.controller_components.gml_functions_mod_from_flowkit import from_gml, to_gml, gate_to_gml, gate_from_gml
+from honeychrome.controller_components.functions import apply_gates_in_place, apply_transfer_matrix, generate_transformations, update_transforms, initialise_hists, calc_hists, calc_stats, initialise_stats, assign_default_transforms, define_quad_gates, define_range_gate, define_polygon_gate, define_rectangle_gate, define_ellipse_gate, add_recent_file, empty_queue_nowait, define_process_plots, get_set_or_initialise_label_offset, sample_from_fcs, build_display_label_map, empty_queue_until_stable
+from honeychrome.controller_components.gml_functions_mod_from_flowkit import from_gml, to_gml
 from honeychrome.settings import traces_cache_size, traces_cache_dtype, adc_rate
 import honeychrome.settings as settings
-from honeychrome.settings import max_events_in_cache, n_channels_per_event, experiments_folder, live_data_process_repeat_time, settings_default, samples_default, channel_dict
+from honeychrome.settings import max_events_in_cache, n_channels_per_event, experiments_folder, live_data_process_repeat_time, settings_default, samples_default
 from honeychrome.view_components.busy_cursor import with_busy_cursor
 from honeychrome.controller_components.autospectral_functions import (
         get_af_spectra,
@@ -164,10 +168,12 @@ class Controller(QObject):
         self.data_for_cytometry_plots_unmixed = deepcopy(self.data_for_cytometry_plots)
         self.current_mode = 'raw'
         self.mode_switch_in_progress = False
+        self.sample_flow_rate = settings.sample_flow_rate_retrieved
 
-        # pipe connections
+        # pipe connections to instrument
         self.pipe_connection_instrument = pipe_connection_instrument
         self.pipe_connection_analyser = pipe_connection_analyser
+        self.device_name = None
 
         # Events cache
         self.shm_events = None
@@ -196,6 +202,7 @@ class Controller(QObject):
 
         # Oscilloscope traces queue
         self.oscilloscope_traces_queue = oscilloscope_traces_queue
+        self.peak_detection_threshold = None
 
         # signals: note controller actions are connected in view
         self.bus = None
@@ -876,7 +883,7 @@ class Controller(QObject):
 
     def initialise_ephemeral_data(self, scope=None):
         # called when an experiment is created or loaded (or spectral process is refreshed)
-        self.experiment_compatible_with_acquisition = channel_dict['event_channels_pnn'] == self.experiment.settings['raw']['event_channels_pnn'] #todo should refer to instrument/analyst/acq config rather than defaults
+        self.experiment_compatible_with_acquisition = settings.event_channels_pnn == self.experiment.settings['raw']['event_channels_pnn'] #todo should refer to instrument/analyst/acq config rather than defaults
         self.filter_raw_fluorescence_channels()
 
         if scope is None:
@@ -1768,7 +1775,7 @@ class Controller(QObject):
                 logger.debug('load_sample: raw_event_data shape %s', self.raw_event_data.shape)
 
             # apply spectral unmixing and compensation if defined
-            if self.experiment.process['unmixing_matrix'] is not None:
+            if self.experiment.process['unmixing_matrix'] is not None and self.raw_event_data is not None and self.raw_event_data.size > 0:
                 profiles_assigned = bool(
                     self.experiment.samples
                     .get('sample_af_profiles', {})
@@ -1833,16 +1840,85 @@ class Controller(QObject):
     def reapply_fine_tuning(self):
         self._reapply_fine_tuning_impl()
 
+
     @Slot()
-    def on_gain_change(self, ch_name, value):
-        logger.info(f"{ch_name} gain changed to {value}")
-
-
-    def connect_instrument(self):
-        self.pipe_connection_instrument.send({'command': 'connect'})
+    def find_and_connect_instrument(self):
+        self.pipe_connection_instrument.send({'command': 'find_and_connect'})
         response = self.pipe_connection_instrument.recv()
-        #TODO self.view.display_instrument_status(response)
+
         logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
+
+    @Slot()
+    def get_connected_device_name(self):
+        self.pipe_connection_instrument.send({'command': 'get_connected_device_name'})
+        response = self.pipe_connection_instrument.recv()
+        self.device_name = response['message']['device_name']
+
+        logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
+
+        return self.device_name
+
+    @Slot(int)
+    def set_sample_pump_flow_rate(self, value):
+        # self.pipe_connection_instrument.send({'command': 'set_sample_flow_rate', 'data': {'steps_per_microlitre': value}})
+        self.sample_flow_rate = float(value)
+        self.pipe_connection_instrument.send({'command': 'set_sample_flow_rate', 'data': {'sample_flow_rate': self.sample_flow_rate, 'steps_per_microlitre': settings.sample_pump_steps_per_microlitre_retrieved}})
+        response = self.pipe_connection_instrument.recv()
+
+        logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
+
+    @Slot(int)
+    def set_sample_pump_steps_per_microlitre(self, value):
+        self.pipe_connection_instrument.send({'command': 'set_sample_flow_rate', 'data': {'sample_flow_rate': self.sample_flow_rate, 'steps_per_microlitre': value}})
+        response = self.pipe_connection_instrument.recv()
+
+        logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
+
+    @Slot(dict)
+    def config_peak_detection(self, params):
+        # save peak detection channel and threshold
+        settings.instrument_settings.value("peak_detection_channel", params['peak_detection_channel'])
+        threshold_retrieved = settings.instrument_settings.value("threshold", params['threshold'], type=int)
+        self.peak_detection_threshold = threshold_retrieved
+
+        # send to analyser
+        self.pipe_connection_analyser.send({'command': 'configure', 'data': params})
+        response = self.pipe_connection_analyser.recv()
+        logger.info(response)
+
+        # send to instrument
+        self.pipe_connection_instrument.send({'command': 'set_instrument_state', 'data': {'trigger': params}})
+        response = self.pipe_connection_instrument.recv()
+        logger.info(response)
+
+    @Slot()
+    def initialise_instrument(self):
+        self.pipe_connection_instrument.send({'command': 'initialise'})
+        response = self.pipe_connection_instrument.recv()
+
+        logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
+
+    @Slot()
+    def is_instrument_initialised(self):
+        self.pipe_connection_instrument.send({'command': 'is_initialised'})
+        response = self.pipe_connection_instrument.recv()
+
+        logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
+
+        return response['message']['initialised']
+
 
     @Slot()
     def start_acquisition(self):
@@ -1863,42 +1939,38 @@ class Controller(QObject):
         self.load_sample(self.live_sample_path) # this sets off thread for update_hists_and_stats through initialise_data_for_cytometry_plots call
 
         # start acquisition on instrument
-        self.pipe_connection_instrument.send({'command': 'start'})
+        self.pipe_connection_instrument.send({'command': 'start_acquisition'})
         response = self.pipe_connection_instrument.recv()
         logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
 
         # start analyser (flush cache and start analysing incoming traces and producing events)
         self.pipe_connection_analyser.send({'command': 'start'})
         response = self.pipe_connection_analyser.recv()
         logger.info(response)
 
-        if self.bus:
-            self.bus.statusMessage.emit(f'Acquisition started')
-
-        logger.info('Controller: acquisition started')
 
     @Slot()
     def stop_acquisition(self):
         # stop instrument
-        self.pipe_connection_instrument.send({'command': 'stop'})
+        self.pipe_connection_instrument.send({'command': 'stop_acquisition'})
         response = self.pipe_connection_instrument.recv()
         logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
 
         # stop analyser
         self.pipe_connection_analyser.send({'command': 'stop'})
         response = self.pipe_connection_analyser.recv()
         logger.info(response)
 
-        if self.bus:
-            self.bus.statusMessage.emit(f'Acquisition stopped')
-
         # stop live update thread
         self.stop_live_data_processing.set()
+        logger.info('Controller: waiting until live data processing is complete')
         time.sleep(0.25)
-        while self.thread.is_alive():
-            logger.info('Controller: waiting until live data processing is complete')
-            time.sleep(0.25)
-        self.thread.join()
+        if self.thread:
+            self.thread.join()
 
         # save sample, load sample
         self.raw_event_data, _ = self.copy_live_data(extent='all')
@@ -1908,7 +1980,7 @@ class Controller(QObject):
             sample_name = Path(self.current_sample_path).stem
             self.current_sample = Sample(self.raw_event_data, sample_id=sample_name, channel_labels=self.experiment.settings['raw']['event_channels_pnn'])
             self.current_sample.metadata['tubename'] = sample_name
-            self.current_sample.metadata['flow_rate'] = str(61.234) #todo get this flow rate (float)
+            self.current_sample.metadata['flow_rate'] = str(self.sample_flow_rate)
             self.current_sample.export(self.experiment_dir / self.current_sample_path, source='raw', include_metadata=True)
             self.load_sample(self.current_sample_path)
         else:
@@ -1916,7 +1988,7 @@ class Controller(QObject):
                 self.bus.statusMessage.emit(f'No data acquired')
 
         # empty oscilloscope traces queue
-        removed = empty_queue_nowait(self.oscilloscope_traces_queue)
+        removed = empty_queue_until_stable(self.oscilloscope_traces_queue)
         logger.info(f"Controller: emptied oscilloscope traces queue ({removed} traces)")
 
         # update experiment file samples list
@@ -1925,14 +1997,67 @@ class Controller(QObject):
         if self.bus is not None:
             self.bus.sampleTreeUpdated.emit()
 
+    @Slot()
+    def restart_acquisition(self):
+        logger.info('Controller: restarting acquisition')
 
-
-    def update_instrument_settings(self):
-        self.pipe_connection_instrument.send({'command': 'set', 'data': 'TODO insert settings update here'})
-        response = self.pipe_connection_instrument.recv()
-
+        # stop analyser
+        self.pipe_connection_analyser.send({'command': 'stop'})
+        response = self.pipe_connection_analyser.recv()
         logger.info(response)
-        # TODO self.view.display_instrument_status(response)
+
+        # stop live update thread
+        self.stop_live_data_processing.set()
+        logger.info('Controller: waiting until live data processing is complete')
+        time.sleep(0.25)
+        if self.thread:
+            self.thread.join()
+        self.stop_live_data_processing.clear()
+
+        # start analyser
+        self.pipe_connection_analyser.send({'command': 'start'})
+        response = self.pipe_connection_analyser.recv()
+        logger.info(response)
+
+        # copy live data and reinitialise
+        self.raw_event_data, n_new_events = self.copy_live_data(extent='all')
+        self.clear_data_for_cytometry_plots()
+        self.initialise_data_for_cytometry_plots()
+
+    @Slot()
+    def flush_sip(self):
+        # send flush command and wait for response
+        self.pipe_connection_instrument.send({'command': 'flush_sip'})
+        response = self.pipe_connection_instrument.recv()
+        logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
+
+    @Slot()
+    def backflush_sip(self):
+        # send backflush command and wait for response
+        self.pipe_connection_instrument.send({'command': 'backflush_sip'})
+        response = self.pipe_connection_instrument.recv()
+        logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
+
+    @Slot(str, int)
+    def on_gain_change(self, ch_name, value):
+        # store value in instrument settings
+        s = settings.instrument_settings
+        s.beginGroup('dac_channels')
+        s.beginGroup(ch_name)
+        s.setValue("bias", value)
+        s.endGroup()
+        s.endGroup()
+
+        # send set_gain command and wait for response
+        self.pipe_connection_instrument.send({'command': 'set_gain', 'data': {ch_name: value}})
+        response = self.pipe_connection_instrument.recv()
+        logger.info(response)
+        if self.bus:
+            self.bus.statusMessage.emit(f'{response['source']} {response['status']}: {response['message']}')
 
     def quit_instrument_quit_analyser(self):
         self.pipe_connection_analyser.send({'command': 'quit'})  # quit analyser
@@ -2169,9 +2294,13 @@ class Controller(QObject):
             # for default transformations, set limits to observed data
             if self.current_sample_path != self.live_sample_path:
                 if transformations[channel].id == 'default':
-                    index = self.data_for_cytometry_plots['pnn'].index(channel)
-                    upper_limit = max(self.data_for_cytometry_plots['event_data'][:, index]) * 1.05
-                    transformations[channel].set_transform(limits=[0, upper_limit])
+                    if self.data_for_cytometry_plots['event_data'] is not None:
+                        index = self.data_for_cytometry_plots['pnn'].index(channel)
+                        if len(self.data_for_cytometry_plots['event_data'][:, index]) > 0:
+                            upper_limit = max(self.data_for_cytometry_plots['event_data'][:, index]) * 1.05
+                        else:
+                            upper_limit = settings['default_ceiling']
+                        transformations[channel].set_transform(limits=[0, upper_limit])
 
             self.data_for_cytometry_plots['transformations'][channel] = transformations[channel]
             self.recalc_after_axis_transform(channel)
@@ -2204,16 +2333,33 @@ class Controller(QObject):
 
             # copy live data
             self.raw_event_data, n_new_events = self.copy_live_data(extent='update')
+            if self.current_mode == 'raw':
+                self.data_for_cytometry_plots['event_data'] = self.raw_event_data
 
             # apply spectral unmixing and compensation if defined
-            if self.experiment.process['unmixing_matrix'] is not None:
+            elif self.current_mode != 'raw' and self.experiment.process['unmixing_matrix'] is not None:
                 self.unmixed_event_data = apply_transfer_matrix(self.transfer_matrix, self.raw_event_data)
+                self.data_for_cytometry_plots['event_data'] = self.unmixed_event_data
 
-            # one reference: a tab switch on the main thread can rebind it (None on a plugin tab)
-            data = self.data_for_cytometry_plots
-            if data is not None:
-                data['event_data'] = self.raw_event_data if data is self.data_for_cytometry_plots_raw else self.unmixed_event_data
-                self.calc_hists_and_stats()
+            # for Time transformation, set limits to observed data
+            if self.data_for_cytometry_plots and self.data_for_cytometry_plots['event_data'] is not None and len(self.data_for_cytometry_plots['event_data']):
+                transformation = self.data_for_cytometry_plots['transformations']['Time']
+                index = self.data_for_cytometry_plots['pnn'].index('Time')
+                upper_limit = self.data_for_cytometry_plots['event_data'][-1, index]
+                if upper_limit > transformation.limits[1]:
+                    transformation.set_transform(limits=[0, upper_limit * 2])
+
+                    # copy live data - this time everything, in order to be able to replot
+                    self.raw_event_data, n_new_events = self.copy_live_data(extent='all')
+                    if self.current_mode == 'raw':
+                        self.data_for_cytometry_plots['event_data'] = self.raw_event_data
+                    elif self.current_mode != 'raw' and self.experiment.process['unmixing_matrix'] is not None:
+                        self.unmixed_event_data = apply_transfer_matrix(self.transfer_matrix, self.raw_event_data)
+                        self.data_for_cytometry_plots['event_data'] = self.unmixed_event_data
+
+                    self.data_for_cytometry_plots['histograms'] = initialise_hists(self.data_for_cytometry_plots['plots'], self.data_for_cytometry_plots)
+
+            self.calc_hists_and_stats()
 
             # Calculate elapsed time and sleep precisely
             new_update_time = time.perf_counter()
@@ -2794,7 +2940,7 @@ if __name__ == '__main__':
     quit instrument
     '''
     # connect instrument
-    kc.connect_instrument()
+    kc.find_and_connect_instrument()
 
     # create blank sample
     kc.new_sample('A0 Label (Cells)', 'single_stain_controls') # this autosaves the empty sample and experiment again
