@@ -19,6 +19,7 @@ nearly_floor_uint16 = 65536*0.01
 nearly_ceiling_uint16 = 65536*0.99
 half_uint16 = 65536*0.5
 FSC_sense = -1
+FL_sense = -1
 
 # note timebases for ps5000aRunBlock command
 # 3→8 ns
@@ -49,9 +50,9 @@ MAX_SEGMENTS = int(1000 * transfer_target_repeat_time)  # Number of pulses to ca
 resolution = ps.PS5000A_DEVICE_RESOLUTION["PS5000A_DR_14BIT"]
 auto_trig_timeout = 10 #ms
 A_range = 10000
-B_range = 1000
+B_range = 5000
 A_range_text = '10V'
-B_range_text = '1V'
+B_range_text = '5V'
 deltaT = SAMPLE_INTERVAL_NS * 1e-9
 analysis_decimation = 64 # e.g. 1024 x 8ns --> 8 us, 64 --> 0.5 us
 deltaT_analysis = deltaT * analysis_decimation
@@ -267,9 +268,9 @@ class Pico5000_Device:
                 positive_pulse = (FSC_sense != -1)
             else:
                 channel_range = B_range
-                threshold_adc = int(((self.baseline + self.threshold) / B_range) * self.max_adc.value)
+                threshold_adc = int(((self.baseline + FL_sense * self.threshold) / B_range) * self.max_adc.value)
                 trigger_channel = ps.PS5000A_CHANNEL["PS5000A_CHANNEL_B"]
-                positive_pulse = True
+                positive_pulse = (FL_sense != -1)
 
             # FIX 5: hysteresis in mV on this channel's range (0.04 * max_adc was 40 mV on B's +/-1 V
             # but 400 mV on A's +/-10 V, four times the 100 mV threshold)
@@ -515,10 +516,14 @@ class Pico5000_Device:
             traces = np.zeros((N, n_channels_trace, n_time_points_in_event), dtype=np.uint16)
             for n in range(N):
                 if FSC_sense == -1:
-                    traces[n, index_channel_a, :] = FSC_sense * filter_and_decimate(traces_a[n]) + nearly_ceiling_uint16
+                    traces[n, index_channel_a, :] = nearly_ceiling_uint16 - filter_and_decimate(traces_a[n])
                 else:
                     traces[n, index_channel_a, :] = filter_and_decimate(traces_a[n]) + nearly_floor_uint16
-                traces[n, index_channel_b, :] = filter_and_decimate(traces_b[n]) + nearly_floor_uint16
+
+                if FL_sense == -1:
+                    traces[n, index_channel_b, :] = nearly_ceiling_uint16 - filter_and_decimate(traces_b[n])
+                else:
+                    traces[n, index_channel_b, :] = filter_and_decimate(traces_b[n]) + nearly_floor_uint16
 
             blob_of_traces_as_array = traces.reshape(-1)
             return blob_of_traces_as_array
