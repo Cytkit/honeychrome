@@ -1635,7 +1635,7 @@ class Controller(QObject):
                 self.current_sample = sample_from_fcs(self.experiment_dir / self.current_sample_path, self.bus)
 
             if self.current_sample_path == self.live_sample_path:
-                self.raw_event_data, n_events = self.copy_live_data(extent='update')
+                self.raw_event_data, n_events, _ = self.copy_live_data(extent='update')
             elif preview is None:
                 try:
                     self.raw_event_data = self.current_sample.get_events(
@@ -1861,7 +1861,7 @@ class Controller(QObject):
             self.thread.join()
 
         # save sample, load sample
-        self.raw_event_data, _ = self.copy_live_data(extent='all')
+        self.raw_event_data, _, _ = self.copy_live_data(extent='all')
         if self.raw_event_data is not None:
             self.current_sample_path = self.live_sample_path
             self.live_sample_path = None
@@ -1908,7 +1908,7 @@ class Controller(QObject):
         logger.info(response)
 
         # copy live data and reinitialise
-        self.raw_event_data, n_new_events = self.copy_live_data(extent='all')
+        self.raw_event_data, n_new_events, _ = self.copy_live_data(extent='all')
         self.clear_data_for_cytometry_plots()
         self.initialise_data_for_cytometry_plots()
 
@@ -1985,7 +1985,7 @@ class Controller(QObject):
             data = None
             logger.info(f'Controller: awaiting events (events cache head:{events_head}, tail:{events_tail})')
 
-        return data, n_new_events
+        return data, n_new_events, events_tail
 
     @with_busy_cursor
     @Slot(str)
@@ -2216,7 +2216,7 @@ class Controller(QObject):
                 break
 
             # copy live data
-            self.raw_event_data, n_new_events = self.copy_live_data(extent='update')
+            self.raw_event_data, n_new_events, events_tail = self.copy_live_data(extent='update')
             if self.current_mode == 'raw':
                 self.data_for_cytometry_plots['event_data'] = self.raw_event_data
 
@@ -2234,7 +2234,7 @@ class Controller(QObject):
                     transformation.set_transform(limits=[0, upper_limit * 2])
 
                     # copy live data - this time everything, in order to be able to replot
-                    self.raw_event_data, n_new_events = self.copy_live_data(extent='all')
+                    self.raw_event_data, n_new_events, events_tail = self.copy_live_data(extent='all')
                     if self.current_mode == 'raw':
                         self.data_for_cytometry_plots['event_data'] = self.raw_event_data
                     elif self.current_mode != 'raw' and self.experiment.process['unmixing_matrix'] is not None:
@@ -2252,7 +2252,7 @@ class Controller(QObject):
 
             live_events_per_second = int(n_new_events / elapsed)
             if self.bus:
-                self.bus.statusMessage.emit(f'Live acquisition rate {live_events_per_second} events/s')
+                self.bus.statusMessage.emit(f'Captured {events_tail} events; live acquisition rate {live_events_per_second} events/s')
             time.sleep(live_data_process_repeat_time)
 
     def calc_hists_and_stats(self, gates_to_calculate=None, indices_plots_to_calculate=None, status_message_signal=None):
