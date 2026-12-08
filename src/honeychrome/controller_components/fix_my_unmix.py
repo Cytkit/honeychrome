@@ -176,6 +176,9 @@ Phase two
     ``coexpression_min_amount`` of the row's own signal. A real error along a dye that is
     always on the same cells at its own level is given up with it: these
     cells cannot tell the two apart.
+    ``phase_two_adopt='combined'`` adopts phase one's own row plus the part
+    of the re-measured row that lies outside the span of the present rows
+    (``combined_part``), which the back-solved row cannot hold.
     ``phase_two_adopt='backsolved'`` adopts phase one's own row when the
     candidate passes. When the re-measured row fails a gate that says
     nothing against the row itself (``rescue_reasons``: leakage,
@@ -259,6 +262,20 @@ AF penalty (off by default)
     AF-like (squared cosine to the nearest AF spectrum) than the dye itself
     by more than ``af_penalty_margin``, to nothing ``af_penalty_width``
     further on, so an AF-like dye may still move in AF-like directions.
+AF trend
+    ``af_trend``: where the AF fit of a cell is imperfect, what it leaves
+    is read as a little of several fluorophores at once, more of it the
+    more autofluorescent the cell. Two fluorophores that both follow the
+    AF level this way rise together, and a marker carried by the more
+    autofluorescent cells then looks as if it leaned into the other. Each
+    fluorophore's trend with the event's AF amount (``af_scale``) is read
+    on the unstained sample, where no dye is present (``af_trend_slopes``),
+    and taken out of the stained and the unstained abundances before
+    phase one measures any pair, in every iteration. The source log gives
+    each fluorophore's trend (``af_trend``) and, measured only, the slope
+    of the AF amount against the fluorophore's brightness on its own
+    positive events (``af_lean``). One trend per fluorophore for the whole
+    run: events unmixed with different AF spectra are not told apart.
 AF exclusion (off by default)
     ``af_exclude`` (a number of directions; 0 off): the change a row is
     judged and adopted with keeps no part along the leading directions of
@@ -288,6 +305,13 @@ Smooth updates
     is at most ``consensus_max_spread`` of the move it makes: only
     corrections the rounds agree on are kept. The Spectral Correction page
     uses smooth updates unless ``smooth_updates`` is switched off.
+    With ``smooth_step='row'`` a damped step shrinks with the steps the row
+    itself has taken, so a row first accepted in a late round still takes
+    a whole step. ``relax_from`` and ``relax_settings`` change settings from
+    a given round on. By default the first five rounds run under every
+    gate of phase two; from round six the gates are lifted (``GATES_LIFTED``)
+    and every row adopts the combined row, so errors the gates held back
+    are taken once the rows the gates accept have settled.
 
 The pair slopes run in a compiled kernel (``bundled_plugins/
 fix_my_unmix_kernel.cpp``, built by ``build_fix_my_unmix_kernel.py``) when it
@@ -346,7 +370,8 @@ RESIDUAL_GATES = ('off', 'no_increase', 'decrease', 'restricted')
 LINE_STARTS = ('off', 'refused')
 HYPERNEGATIVE_RULES = ('after', 'new', 'weight')
 PHASE_TWO_ROWS = ('all', 'flagged')
-PHASE_TWO_ADOPT = ('remeasured', 'backsolved')
+PHASE_TWO_ADOPT = ('remeasured', 'backsolved', 'combined')
+COMBINED_PARTS = ('whole', 'replicated')
 PHASE_TWO_FALLBACK = ('remeasured', 'backsolved', 'reject')
 STOP_RULES = ('all', 'applied', 'trusted', 'settled')
 DISAGREEMENT_REFERENCES = ('envelope', 'anchored', 'envelope_corrected')
@@ -354,6 +379,15 @@ STALL_RULES = ('trend', 'patience')
 PHASE_TWO_ACTIVE = ('all', 'present')
 PHASE_TWO_RESCUE = ('off', 'backsolved')
 SMOOTH_MODES = ('damped', 'consensus')
+SMOOTH_STEPS = ('round', 'row')
+# settings under which phase two refuses no row and every row adopts the combined row (FixSettings.relax_settings)
+GATES_LIFTED = (
+    ('max_resid', 1e9), ('max_intercept', 1e9), ('max_clamp_frac', 1.0), ('max_angle', 180.0),
+    ('min_explained', -1e9), ('max_explained', 1e9), ('min_bg_align', -2.0), ('max_anchor', 1e9),
+    ('max_vif', 1e12), ('plausibility_ratio', 0.0), ('leakage_margin', 1e9), ('max_condition_increase', 1e9),
+    ('residual_gate', 'off'), ('coexpression_gate', False), ('phase_two_adopt', 'combined'),
+    ('combined_part', 'replicated'), ('phase_two_rows', 'all'),
+)
 LEAKAGE_CHANNELS = ('all', 'negative')
 # generator keys of seed_streams, one stream per purpose and fluorophore
 _STREAM_EVIDENCE, _STREAM_LASSO, _STREAM_SLOPES, _STREAM_DOWNSAMPLE, _STREAM_SMOOTH, _STREAM_LINE = 1, 2, 3, 4, 5, 6
@@ -448,7 +482,7 @@ class FixSettings:
     proportion_check: bool = True           # phase one: a lean the source's cells do not share loses its trust
     coexpression_gate: bool = True          # phase two: a second marker on the dye's cells is not taken into its row
     coexpression_min_amount: float = 0.003  # ... a dye's part of the row's whole change is read from this size (as convergence_threshold)
-    leakage_prior: bool = True
+    leakage_prior: bool = False
     span_fraction: float = 0.6
     source_events_low: int = 200            # clearly positive source events beyond the unstained rate: no trust below
     source_events_high: int = 400           # ... full trust above
@@ -493,6 +527,7 @@ class FixSettings:
     af_penalty_margin: float = 0.3          # ... no damping up to the dye's own AF likeness + margin
     af_penalty_width: float = 0.3           # ... no trust beyond that + width
     af_exclude: int = 0                     # 0: off; else a row's change keeps no part along this many AF directions
+    af_trend: bool = True                   # each fluorophore's trend with the AF amount, read on the unstained sample, taken out before phase one's pair fits
     source_dominant: bool = True
     spread_addback: bool = False
     max_coefficient: float = 0.5
@@ -507,6 +542,7 @@ class FixSettings:
     update_spectra: bool = True
     phase_two_rows: str = 'flagged'         # see PHASE_TWO_ROWS
     phase_two_adopt: str = 'remeasured'     # see PHASE_TWO_ADOPT
+    combined_part: str = 'replicated'       # see COMBINED_PARTS: how much of the re-measured row's part outside the span is added
     phase_two_fallback: str = 'remeasured'  # see PHASE_TWO_FALLBACK: a row too small for the joint fit
     phase_two_active: str = 'present'       # see PHASE_TWO_ACTIVE: the dyes fitted jointly with a signature
     phase_two_present_frac: float = 0.02    # present: above its boundary in this share of the population
@@ -551,9 +587,12 @@ class FixSettings:
     seed: int = 42
     seed_streams: bool = False              # one generator per purpose and fluorophore, not one shared
     smooth_updates: bool = True             # smooth_fix: rounds averaged, not one run adopted
-    smooth_rounds: int = 5
+    smooth_rounds: int = 10
     smooth_fraction: float = 0.5            # share of the stained events each round draws
     smooth_mode: str = 'damped'             # see SMOOTH_MODES: damped steps, or rounds from the start with consensus
+    smooth_step: str = 'row'                # see SMOOTH_STEPS: a damped step shrinks with the round, or with the steps the row has taken
+    relax_from: int = 6                     # 0: off; else the round of smooth_fix from which relax_settings apply
+    relax_settings: tuple = GATES_LIFTED    # settings (name, value) that replace the ones above from that round on
     consensus_min_rounds: float = 0.6       # consensus: share of the rounds that must accept a row
     consensus_max_spread: float = 0.5       # ... their mean angle to their mean row, as a share of its move
     fixed_fluorophores: tuple = ()          # rows never corrected; names not in the panel ignored
@@ -710,6 +749,26 @@ def af_likeness(change: np.ndarray, af_spectra: np.ndarray) -> float:
         return 0.0
     cos = (lib @ change) / np.maximum(np.linalg.norm(lib, axis=1) * norm_c, _EPS)
     return float(np.max(cos ** 2))
+
+
+def af_trend_slopes(abundance: np.ndarray, af_scale: np.ndarray, tail: float = 0.01) -> tuple[np.ndarray, float]:
+    """
+    (slope per fluorophore, centre): the least-squares slope of each
+    fluorophore's abundance against the events' AF amount about its median
+    (the centre), with both held within their ``tail`` and 1 - ``tail``
+    quantiles so that a few extreme events do not set it. Zero slopes when
+    the AF amount does not vary.
+    """
+    abundance = np.asarray(abundance, dtype=np.float64)
+    amount = np.asarray(af_scale, dtype=np.float64)
+    centre = float(np.median(amount))
+    x = np.clip(amount, *np.quantile(amount, [tail, 1.0 - tail])) - centre
+    y = np.clip(abundance, np.quantile(abundance, tail, axis=0), np.quantile(abundance, 1.0 - tail, axis=0))
+    y = y - np.median(y, axis=0)
+    spread = float(x @ x)
+    if not spread > 0:
+        return np.zeros(abundance.shape[1]), centre
+    return (x @ y) / spread, centre
 
 
 def af_directions(af_spectra: np.ndarray, n: int) -> np.ndarray:
@@ -1854,6 +1913,8 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError(f'Unknown phase-two row selection "{s.phase_two_rows}".')
     if s.phase_two_adopt not in PHASE_TWO_ADOPT:
         raise ValueError(f'Unknown phase-two adoption "{s.phase_two_adopt}".')
+    if s.combined_part not in COMBINED_PARTS:
+        raise ValueError(f'Unknown combined part "{s.combined_part}".')
     if s.phase_two_fallback not in PHASE_TWO_FALLBACK:
         raise ValueError(f'Unknown phase-two fallback "{s.phase_two_fallback}".')
     if s.phase_two_active not in PHASE_TWO_ACTIVE:
@@ -1862,6 +1923,13 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError(f'Unknown phase-two rescue "{s.phase_two_rescue}".')
     if s.smooth_mode not in SMOOTH_MODES:
         raise ValueError(f'Unknown smooth mode "{s.smooth_mode}".')
+    if s.smooth_step not in SMOOTH_STEPS:
+        raise ValueError(f'Unknown smooth step "{s.smooth_step}".')
+    if int(s.relax_from) < 0:
+        raise ValueError('The round the relaxed settings apply from must be 0 (off) or more.')
+    unknown = [key for key in dict(s.relax_settings) if key not in FixSettings.__dataclass_fields__]
+    if unknown:
+        raise ValueError(f'Unknown relaxed settings: {", ".join(unknown)}.')
     if s.leakage_channels not in LEAKAGE_CHANNELS:
         raise ValueError(f'Unknown leakage channels "{s.leakage_channels}".')
     if s.tandem_min_coefficient < 0:
@@ -2140,6 +2208,11 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
         say(f'Phase one: iteration {it}')
         u = stained_fit['abundance'] @ comp
         u0 = unstained_fit['abundance'] @ comp
+        af_slope = None
+        if s.af_trend and np.any(unstained_fit['af_scale'] > 0):
+            af_slope, af_centre = af_trend_slopes(u0, unstained_fit['af_scale'])
+            u = u - np.outer(stained_fit['af_scale'] - af_centre, af_slope)
+            u0 = u0 - np.outer(unstained_fit['af_scale'] - af_centre, af_slope)
         thresholds, neg_thresholds = _thresholds(u0, s)
         neg_var = _mad(u0) ** 2
         tm = spread_thresholds(u, thresholds, bound_line, s.spread_kappa, square=bound_square)
@@ -2173,6 +2246,14 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                                'excess_events': float(evidence['excess'][src]), 'source_weight': w_src,
                                'af_likeness': np.nan, 'af_penalty': np.nan, 'plausible_project': 0.0, 'af_gated': False,
                                'fixed': bool(fixed[src])})
+            if af_slope is not None:
+                source_log[-1]['af_trend'] = float(af_slope[src])
+                own = u[:, src] > t_clear[:, src]
+                if own.sum() >= s.min_negative_events:
+                    brightness = u[own, src] - u[own, src].mean()
+                    amount = stained_fit['af_scale'][own]
+                    source_log[-1]['af_lean'] = float(brightness @ (amount - amount.mean())
+                                                      / max(float(brightness @ brightness), _EPS))
             est = None
             if w_src > 0:
                 spread_var = np.zeros(len(chans)) if spread_fl is None else spread_fl[src, chans]
@@ -2758,6 +2839,40 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     return judge(target / target.max(), box=False)
                 return None
 
+            outside_weight = outside_size = np.nan
+
+            def outside_span(row, f=f):
+                """The part of a row's change from f's present row that no mixture of the background and the
+                panel's present rows can make: what the back-solved row cannot hold."""
+                change = row / row.max() - spectra_new[f]
+                return change - np.linalg.lstsq(design.T, change, rcond=None)[0] @ design
+
+            def combined_on(events, f=f):
+                """(row, weight): phase one's back-solved row of f plus the part of the row re-measured on
+                ``events`` that lies outside the span. With ``combined_part='replicated'`` that part is
+                scaled by the cosine between its two estimates from random halves of the events (0 when they
+                disagree in sign), so detector noise, which does not replicate, adds little."""
+                part = extract_raw_signature(
+                    residual[events], spectra_new, u[events], f, active, s.intercept, s.multivariate, s.ridge,
+                    s.n_levels, s.min_bin_events, s.min_negative_events, background_raw, det_names)
+                if part is None:
+                    return backsolved[f], 0.0
+                added, weight = outside_span(part['signature']), 1.0
+                if s.combined_part == 'replicated':
+                    order = np.random.default_rng(s.seed + (f + 1) * 3001).permutation(len(events))
+                    halves = []
+                    for chosen in (order[: len(order) // 2], order[len(order) // 2:]):
+                        half = extract_raw_signature(
+                            residual[events[np.sort(chosen)]], spectra_new, u[events[np.sort(chosen)]], f, active,
+                            s.intercept, s.multivariate, s.ridge, s.n_levels, s.min_bin_events,
+                            s.min_negative_events, background_raw, det_names)
+                        halves.append(None if half is None else outside_span(half['signature']))
+                    weight = 0.0
+                    if halves[0] is not None and halves[1] is not None:
+                        size = np.linalg.norm(halves[0]) * np.linalg.norm(halves[1])
+                        weight = float(np.clip(halves[0] @ halves[1] / size, 0.0, 1.0)) if size > 0 else 0.0
+                return backsolved[f] + weight * added, weight
+
             parent_taken = False
             if parent_first:
                 judged = parent_fraction()
@@ -2773,8 +2888,12 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 use_backsolved = s.phase_two_adopt == 'backsolved' or (
                     not_joint and s.phase_two_fallback == 'backsolved')
                 target = backsolved[f] if use_backsolved else cand['signature']
+                if s.phase_two_adopt == 'combined' and not use_backsolved:
+                    target, outside_weight = combined_on(idx)
+                    outside_size = float(np.linalg.norm(target - backsolved[f]))
+                    candidate = 'combined'
                 reject, trial, like, implausible, cond_after, leak_before, leak_after, resid_change = judge(
-                    target, row_for=None if use_backsolved else remeasured_on)
+                    target, row_for=None if use_backsolved or s.phase_two_adopt == 'combined' else remeasured_on)
             # the back-solved row as a second candidate when the re-measured one failed a gate that says
             # nothing against the row itself and phase one's evidence for the row is strong
             if (reject is not None and s.phase_two_rescue == 'backsolved' and reject in s.rescue_reasons
@@ -2814,6 +2933,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             entry.update(af_likeness=like, implausible_frac=implausible, leak_before=leak_before, leak_after=leak_after,
                          condition_after=cond_after, resid_change=resid_change,
                          restricted_change=restricted_change, restricted_z=restricted_z,
+                         outside_weight=outside_weight, outside_size=outside_size,
                          coexpressed=' | '.join(fnames[g] for g in taken_out),
                          coexpression_read=' | '.join(f'{fnames[g]} {amount:+.4f} {share:.3f}'
                                                       for g, amount, share in gate_read),
@@ -2934,12 +3054,16 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
     round_rows, round_accepted = [], []
     unbounded = set()                       # rows adopted as a parent-fraction row, which the bounds do not apply to
     majority_taken = set()                  # tandems whose majority line a round has taken
+    steps_taken = np.zeros(start.shape[0], dtype=int)
     for r in range(int(rounds)):
         say(f'Round {r + 1} of {rounds}')
         keep = np.arange(n_stained) if n_keep >= n_stained else np.sort(rng.choice(n_stained, n_keep, replace=False))
         # consensus: every round is an independent run from the start on its own events
         unstained, stained, background = project(start if consensus else current, keep)
         s_round = FixSettings(**{**asdict(s), 'seed': s.seed + r})
+        if s.relax_from and r + 1 >= int(s.relax_from):
+            for key, value in dict(s.relax_settings).items():
+                setattr(s_round, key, value)
         result = fix_my_unmix(start if consensus else current, fluor_names, unstained, stained, background, s_round,
                               progress=lambda t, r=r: say(f'Round {r + 1}: {t}'),
                               **{'reference_spectra': start, 'majority_taken': majority_taken, **kwargs})
@@ -2950,13 +3074,15 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
         else:
             # only the rows this round changed take a step, so the others stay exactly as they were
             step = np.any(result.spectra != current, axis=1)
-            current[step] = _normalise_rows(current[step] + (result.spectra[step] - current[step]) / (r + 1))
+            size = (1.0 / (steps_taken[step] + 1))[:, None] if s.smooth_step == 'row' else 1.0 / (r + 1)
+            current[step] = _normalise_rows(current[step] + (result.spectra[step] - current[step]) * size)
+            steps_taken[step] += 1
             unbounded.update(e['index'] for e in result.signature_log if e.get('candidate') == 'parent')
             # a parent-fraction row from a tandem's majority line is taken whole
             whole = [e['index'] for e in result.signature_log
                      if e.get('candidate') == 'parent' and e['fluorophore'] in majority_taken and step[e['index']]]
             current[whole] = _normalise_rows(result.spectra[whole])
-            if allow is not None:
+            if allow is not None and s_round.plausibility_ratio > 0:
                 for f in np.flatnonzero(step):
                     if f not in unbounded:
                         current[f] = clip_to_plausible(current[f], reference[f], allow[f], s.plausibility_reset)[0]
