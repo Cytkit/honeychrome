@@ -15,7 +15,7 @@ Sections
    unmixed with the corrected spectra, and which raw subfolders' samples.
 3  Results: per group, the spectral change heatmap, before/after traces and
    the table of changed fluorophores with their Active ticks.
-4  Comparison: the current sample, whichever it is, with the base spectra
+4  Comparison: the current sample, whichever it is, with the controls spectra
    and with the corrected spectra it takes, both by the experiment's method.
 
 The numerics live in controller_components/fix_my_unmix.py and the
@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 COMPARISON_EVENTS = 30_000
 SHOW_ADVANCED_SETTING = 'autospectral_correction_show_advanced'
 TABLE_HEADERS = ['Active', 'Fluorophore', 'Change (deg)', 'Phase one (deg)', 'Phase two', 'Events']
-COL_BASE = (80, 200, 80)          # green: base spectrum
+COL_BASE = (80, 200, 80)          # green: controls (base) spectrum
 COL_CORRECTED = (160, 50, 220)    # purple: corrected spectrum
 LABEL_DENSITY_TARGET = 80
 GROUP_TABLE_MAX_HEIGHT = 200
@@ -106,7 +106,7 @@ class FixUnmixWorker(QObject):
 
 
 class CorrectionComparisonWorker(QObject):
-    """The comparison pair: the experiment's method with the base and with the corrected spectra."""
+    """The comparison pair: the experiment's method with the controls' and with the corrected spectra."""
     finished = Signal(object, object)
     error = Signal(str)
 
@@ -358,7 +358,7 @@ class SpectralCorrectionPage(QWidget):
         self._apply_list.setSelectionMode(QAbstractItemView.NoSelection)
         self._apply_list.setMaximumHeight(100)
         self._apply_list.setToolTip('Raw subfolders whose fully stained samples are unmixed with the corrected '
-                                    'spectra; the samples of an unticked subfolder keep the base spectra.')
+                                    'spectra; the samples of an unticked subfolder keep the controls spectra.')
         self._apply_list.itemChanged.connect(self._on_apply_to_changed)
         layout.addWidget(self._apply_list)
         # corrections decide the unmixing: not changed under a running job
@@ -461,7 +461,7 @@ class SpectralCorrectionPage(QWidget):
         self._trace_combo.setMinimumWidth(200)
         self._trace_combo.currentIndexChanged.connect(self._draw_traces)
         row.addWidget(self._trace_combo)
-        for color, text in ((COL_BASE, 'Base spectrum'), (COL_CORRECTED, 'Corrected spectrum')):
+        for color, text in ((COL_BASE, 'Control-derived spectrum'), (COL_CORRECTED, 'Corrected spectrum')):
             r, g, b = color
             swatch = QLabel()
             swatch.setFixedSize(14, 14)
@@ -583,12 +583,12 @@ class SpectralCorrectionPage(QWidget):
         self._refresh_results()
 
     def _clear_if_stale(self, unmix_again: bool = True):
-        """Drop spectral corrections made on earlier base spectra. unmix_again is False
+        """Drop spectral corrections made on earlier controls spectra. unmix_again is False
         after a spectral process refresh, which has just unmixed the displayed sample
         without them (corrections on earlier spectra are never applied)."""
         names, spectra = fluor_names_and_spectra(self.controller)
         if sc.clear_if_stale(self._process(), names, spectra):
-            self._fix_status.setText('The base spectra have changed since Fix Unmix was run, so the spectral '
+            self._fix_status.setText('The controls spectra have changed since Fix Unmix was run, so the spectral '
                                      'corrections were cleared. Run Fix Unmix again.')
             self._method_changed(unmix_again)
 
@@ -1129,7 +1129,7 @@ class SpectralCorrectionPage(QWidget):
         return list(raw_layout(self.controller)['detectors'])
 
     def _group_change(self, group: str) -> tuple:
-        """(labels, change rows) of a group's corrected fluorophores: corrected minus base spectrum."""
+        """(labels, change rows) of a group's corrected fluorophores: corrected minus controls spectrum."""
         names, spectra = fluor_names_and_spectra(self.controller)
         entry = self._entry()
         corrected = sc.group_spectra(entry, group, names, spectra)
@@ -1171,7 +1171,7 @@ class SpectralCorrectionPage(QWidget):
         stride = max(1, round(len(detectors) / LABEL_DENSITY_TARGET))
         ticks = list(range(0, len(detectors), stride))
         ax.set_xticks(ticks, [detectors[i] for i in ticks], rotation=90, fontsize=6)
-        fig.colorbar(im, ax=ax, label='Corrected − base (normalised)')
+        fig.colorbar(im, ax=ax, label='Corrected − controls (normalised)')
         canvas = scrollable_canvas_class()(fig)
         canvas.setMinimumHeight(int(120 + 22 * len(labels)))
         self._heatmap_layout.addWidget(canvas)
