@@ -135,7 +135,7 @@ def _run_statistics(controller, monkeypatch):
 
     monkeypatch.setattr(functions, 'sample_from_fcs', lambda path: _FakeSample(RAW[f'Raw/{Path(path).name}']))
     calculator = sc.StatisticsCalculator(None, controller)
-    calculator.run()
+    calculator._calculate()
     c = controller.experiment.statistics[0]
     return dict(zip(c['data']['Sample'], c['data'][c['statistic']]))
 

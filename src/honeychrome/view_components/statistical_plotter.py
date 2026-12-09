@@ -327,7 +327,6 @@ class StatisticalComparisonWidget(QWidget):
     def _start_statistics(self, token, only_new=False):
         self._job_token = token
         self.setEnabled(False)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
         self.thread = QThread()
         self.statistics_calculator = StatisticsCalculator(self.bus, self.controller, only_new=only_new)
         self.statistics_calculator.moveToThread(self.thread)
@@ -335,6 +334,8 @@ class StatisticalComparisonWidget(QWidget):
         self.statistics_calculator.finished.connect(self.thread.quit)
         self.statistics_calculator.finished.connect(self.statistics_calculator.deleteLater)
         self.thread.finished.connect(self._on_thread_finished)
+        # Set last: only a started thread reaches _on_thread_finished, which restores it.
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         self.thread.start()
 
     def _on_thread_finished(self):

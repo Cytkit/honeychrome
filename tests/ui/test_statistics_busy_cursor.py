@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QApplication
 from honeychrome.controller import Controller
 from honeychrome.controller_components.job_gate import acquire_job
 from honeychrome.controller_components.statistical_controller import StatisticsCalculator
+from honeychrome.view_components import statistical_plotter
 from honeychrome.view_components.event_bus import EventBus
 from honeychrome.view_components.statistical_plotter import StatisticalComparisonWidget
 
@@ -40,4 +41,20 @@ def test_simple_stats_change_the_cursor_on_the_main_thread_only(qtbot, tmp_path,
 
     assert calculated == [(False, True)]
     assert cursor_calls == [('setOverrideCursor', True), ('restoreOverrideCursor', True)]
+    assert QApplication.overrideCursor() is None
+
+
+def test_cursor_is_not_left_busy_when_the_calculator_cannot_be_built(qtbot, tmp_path, monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise RuntimeError('cannot build the calculator')
+
+    monkeypatch.setattr(statistical_plotter, 'StatisticsCalculator', fail)
+    controller = Controller()
+    controller.new_experiment(tmp_path / 'exp')
+    widget = StatisticalComparisonWidget(EventBus(), controller)
+    qtbot.addWidget(widget)
+
+    with pytest.raises(RuntimeError):
+        widget._start_statistics(acquire_job(controller, 'Simple Stats'))
+
     assert QApplication.overrideCursor() is None

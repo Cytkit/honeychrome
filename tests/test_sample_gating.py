@@ -251,7 +251,7 @@ def _statistics(controller, monkeypatch):
                                          'statistic': statistic, 'depth': 1, 'data': None}
                                         for gate, statistic in wanted]
     calculator = sc.StatisticsCalculator(None, controller)
-    calculator.run()
+    calculator._calculate()
     return {(c['gate'], c['statistic']): dict(zip(c['data']['Sample'], c['data'][c['statistic']]))
             for c in controller.experiment.statistics}
 
