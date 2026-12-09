@@ -66,6 +66,11 @@ CONFIDENT_ALIGNMENTS = frozenset({ALIGN_EXACT, ALIGN_ANTIGEN})
 
 FEATURE_SEP = ' | '
 DEFAULT_MIN_MARKER_EVENTS = 20
+# Marker medians of a population are tested only when its median event count
+# across samples (samples without it counting as zero) reaches this; a
+# population that is sparse in most samples gives medians that are mostly
+# sampling noise even where single samples pass DEFAULT_MIN_MARKER_EVENTS.
+DEFAULT_MIN_MEDIAN_MARKER_EVENTS = 30
 # A population is tested only when it can be measured (its parent has
 # events) in at least this many samples.
 MIN_MEASURED_SAMPLES = 3
@@ -669,7 +674,9 @@ def marker_feature(pop_key: str, channel: str) -> str:
 def marker_table(summaries: dict, samples: list[str], gate_defs: list[dict],
                  exclude_gating_markers: bool = True,
                  min_events: int = DEFAULT_MIN_MARKER_EVENTS,
-                 population_labels: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+                 population_labels: dict | None = None,
+                 min_median_events: int = DEFAULT_MIN_MEDIAN_MARKER_EVENTS,
+                 groups: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
     """Per-population marker medians, samples × (population, channel).
 
     exclude_gating_markers : leave out, for each population, the channels
@@ -680,10 +687,18 @@ def marker_table(summaries: dict, samples: list[str], gate_defs: list[dict],
         value is NaN (not measured), and the feature is tested on the
         samples that have it. Populations measured in fewer than
         ``MIN_MEASURED_SAMPLES`` samples are dropped.
+    min_median_events      : populations whose median event count across
+        *samples* (zero where absent) is below this are dropped.
+    groups                 : {sample: group}, or None. When given, a
+        population must be measured in at least ``MIN_SAMPLES_PER_GROUP``
+        samples of every group among *samples*, so no group's mean rests on
+        one or two medians.
 
     Returns (values, feature metadata with 'feature', 'cluster' (display
     label), 'cluster_id' (population key) and 'channel' columns, dropped
-    population keys).
+    population keys). Every dropped key is in the list; ``values.attrs``
+    holds 'dropped_sparse' (median event count rule) and
+    'dropped_groups' (per-group rule) for reporting.
     """
     labels = population_labels or {}
     type_markers = {g['gate_name']: set(ag_core.ancestor_channels(gate_defs, g['gate_name']))
@@ -696,16 +711,32 @@ def marker_table(summaries: dict, samples: list[str], gate_defs: list[dict],
     values: dict[str, dict[str, float]] = {}
     meta: list[dict] = []
     dropped: list[str] = []
+    sparse: list[str] = []
+    thin_groups: list[str] = []
+    group_names = sorted({str(groups[s]) for s in samples if groups and groups.get(s)})
     with_markers = {k for s in samples for k in ((summaries.get(s) or {}).get('markers') or {})}
     pop_keys = [k for k in n_events if k in with_markers]
     for pop_key in pop_keys:
         per_sample = n_events.get(pop_key, {})
+        if samples and np.median([per_sample.get(s, 0) for s in samples]) < min_median_events:
+            dropped.append(pop_key)
+            sparse.append(pop_key)
+            continue
         measured = [s for s in samples
                     if pop_key in ((summaries.get(s) or {}).get('markers') or {})
                     and per_sample.get(s, 0) >= min_events]
         if len(measured) < MIN_MEASURED_SAMPLES:
             dropped.append(pop_key)
             continue
+        if group_names:
+            per_group = {g: 0 for g in group_names}
+            for s in measured:
+                if groups.get(s):
+                    per_group[str(groups[s])] += 1
+            if min(per_group.values()) < MIN_SAMPLES_PER_GROUP:
+                dropped.append(pop_key)
+                thin_groups.append(pop_key)
+                continue
         gate_name, _pop = ag_core.split_population_key(pop_key)
         skip = type_markers.get(gate_name, set()) if exclude_gating_markers else set()
         channels = None
@@ -721,6 +752,8 @@ def marker_table(summaries: dict, samples: list[str], gate_defs: list[dict],
             meta.append({'feature': feature, 'cluster': labels.get(pop_key, pop_key),
                          'cluster_id': pop_key, 'channel': ch})
     df = pd.DataFrame(values, index=list(samples), dtype=float)
+    df.attrs['dropped_sparse'] = sparse
+    df.attrs['dropped_groups'] = thin_groups
     meta_df = pd.DataFrame(meta, columns=['feature', 'cluster', 'cluster_id', 'channel'])
     return df, meta_df, dropped
 
@@ -1035,12 +1068,25 @@ def run_statistics(summaries: dict, samples: list[str], groups: dict, gate_defs:
         values, meta, dropped = marker_table(
             summaries, used, gate_defs, exclude_gating_markers=exclude_gating_markers,
             min_events=min_marker_events,
-            population_labels=ag_core.gate_population_names(gate_defs))
-        if dropped:
+            population_labels=ag_core.gate_population_names(gate_defs),
+            groups=dict(zip(used, group_vec)))
+        sparse = values.attrs.get('dropped_sparse', [])
+        thin_groups = values.attrs.get('dropped_groups', [])
+        too_few = [k for k in dropped if k not in sparse and k not in thin_groups]
+        if sparse:
+            out['notes'].append(
+                f"Populations with a median of fewer than {DEFAULT_MIN_MEDIAN_MARKER_EVENTS} "
+                "events per sample were left out of the marker tests: " + _name_list(sparse))
+        if too_few:
             out['notes'].append(
                 f"Populations with at least {min_marker_events} events in fewer than "
                 f"{MIN_MEASURED_SAMPLES} samples were left out of the marker tests: "
-                + _name_list(dropped))
+                + _name_list(too_few))
+        if thin_groups:
+            out['notes'].append(
+                f"Populations with at least {min_marker_events} events in fewer than "
+                f"{MIN_SAMPLES_PER_GROUP} samples of some group were left out of the marker "
+                "tests: " + _name_list(thin_groups))
         partial = sorted({m['cluster_id'] for _i, m in meta.iterrows()
                           if values[m['feature']].isna().any()})
         if partial:
@@ -1402,7 +1448,8 @@ def trend_feature_values(summaries: dict, samples: list[str], gate_defs: list[di
         values, _meta, _dropped = marker_table(
             summaries, list(samples), gate_defs, exclude_gating_markers=exclude_gating_markers,
             min_events=min_marker_events,
-            population_labels=ag_core.gate_population_names(gate_defs))
+            population_labels=ag_core.gate_population_names(gate_defs),
+            min_median_events=0)
         out['marker_values'] = values
     return out
 
