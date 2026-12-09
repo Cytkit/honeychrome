@@ -8875,6 +8875,8 @@ class BuilderPages(QObject):
         # signature and view context the page last showed (see page_left).
         self._saved_signature = None
         self._shown_for: dict = {}
+        # True when reading the state removed redundant template vertices.
+        self._simplified_on_load = False
 
         self.transforms_tab = tp.PopulationTransformsPanel(
             controller, self.tf, self._transform_samples,
@@ -9110,8 +9112,9 @@ class BuilderPages(QObject):
         self._shown_for.clear()
         self.load_state()
         # What was just read is what is saved: the first page switch after
-        # opening need not write the settings and session file again.
-        self._saved_signature = self.signature()
+        # opening need not write the settings and session file again, unless
+        # reading simplified the templates, which are then saved slimmer.
+        self._saved_signature = None if self._simplified_on_load else self.signature()
 
     def _controller_shows_loaded_experiment(self) -> bool:
         if self.experiment_dir is None:
@@ -9235,6 +9238,7 @@ class BuilderPages(QObject):
         ag_flowjo.upgrade_gate_definitions(self.state.gate_definitions)
         ag_core.migrate_retired_algorithms(self.state.gate_definitions,
                                            self.state.trained_boundaries)
+        self._simplified_on_load = ag_core.simplify_templates(self.state.gate_definitions) > 0
         if custom is None:
             # Saved before this was recorded: custom when they differ from the experiment's.
             live = _live_transform_params(self.controller)
@@ -9259,7 +9263,7 @@ class BuilderPages(QObject):
         if not path.exists():
             return
         try:
-            model, _ = ag_core.read_model(path)
+            model, _ = ag_core.read_model(path, simplify=False)
         except Exception:
             log.exception("could not read the session model %s", path)
             return

@@ -394,6 +394,57 @@ class _ArcsinhTransform:
         return np.sinh(np.asarray(v, dtype=float) * np.arcsinh(self.top / self.w)) * self.w
 
 
+def _distance_to_outline(points, outline):
+    """Distance from each point to the nearest segment of *outline*."""
+    a, b = outline[:-1], outline[1:]
+    ab = b - a
+    length2 = np.maximum((ab ** 2).sum(1), 1e-30)
+    t = np.clip(((points[:, None, :] - a[None]) * ab[None]).sum(2) / length2[None], 0, 1)
+    nearest = a[None] + t[..., None] * ab[None]
+    return np.sqrt(((points[:, None, :] - nearest) ** 2).sum(2)).min(1)
+
+
+@pytest.mark.numpy_only
+def test_repeated_remaps_keep_polygon_vertices_bounded():
+    src = {'A': {'id': 1, 'scale_t': 262144.0, 'logicle_w': 0.5},
+           'B': {'id': 1, 'scale_t': 262144.0, 'logicle_w': 0.5}}
+    dst = {'A': {'id': 1, 'scale_t': 262144.0, 'logicle_w': 2.0},
+           'B': {'id': 1, 'scale_t': 262144.0, 'logicle_w': 1.5}}
+    gates = [_gate('F', 'free', 'A', 'B')]
+    boundaries = {'F': {'in': {'boundary': [[0.05, 0.05], [0.9, 0.1], [0.8, 0.9],
+                                            [0.1, 0.7], [0.05, 0.05]]}}}
+    counts = []
+    current = boundaries
+    for k in range(6):
+        current, _ = ag.remap_boundaries(gates, current, src if k % 2 == 0 else dst,
+                                         dst if k % 2 == 0 else src,
+                                         transform_factory=_ArcsinhTransform)
+        counts.append(len(current['F']['in']['boundary']))
+    assert counts[0] > 5
+    assert max(counts) <= 2 * counts[0]
+    back = np.asarray(current['F']['in']['boundary'])
+    corners = np.asarray(boundaries['F']['in']['boundary'])
+    assert _distance_to_outline(corners, back).max() < 10 * ag.SIMPLIFY_TOLERANCE
+
+
+@pytest.mark.numpy_only
+def test_simplify_templates_drops_vertices_on_straight_edges():
+    square = [[0.1, 0.1], [0.6, 0.1], [0.6, 0.5], [0.1, 0.5], [0.1, 0.1]]
+    dense = ag.densify_polygon(square, 64)
+    wobble = dense.copy()
+    wobble[1::2, 1] += 0.5 * ag.SIMPLIFY_TOLERANCE
+    gate = _gate('F', 'free', 'A', 'B')
+    gate['template'] = {'in': {'boundary': wobble.tolist()}}
+    gate['template_original'] = {'in': {'boundary': dense.tolist()}}
+    removed = ag.simplify_templates([gate])
+    assert removed == 2 * (len(dense) - 5)
+    for key in ('template', 'template_original'):
+        kept = np.asarray(gate[key]['in']['boundary'])
+        assert len(kept) == 5
+        assert _distance_to_outline(wobble, kept).max() <= ag.SIMPLIFY_TOLERANCE
+    assert ag.simplify_templates([gate]) == 0
+
+
 @pytest.mark.numpy_only
 def test_threshold_remap_round_trip():
     src = {'A': {'id': 1, 'scale_t': 262144.0, 'logicle_w': 0.5},
@@ -413,7 +464,12 @@ def test_threshold_remap_round_trip():
     raw = _ArcsinhTransform(src['A']).inverse([0.6])[0]
     assert tx == pytest.approx(_ArcsinhTransform(dst['A']).apply([raw])[0])
     assert moved['Q']['DP']['threshold_y'] == pytest.approx(0.3)
-    assert len(moved['F']['in']['boundary']) > len(boundaries['F']['in']['boundary'])
+    # Every point of the polygon's edges, converted exactly, lies on the converted outline.
+    edge_points = ag.densify_polygon(boundaries['F']['in']['boundary'], 256)
+    edge_points[:, 0] = _ArcsinhTransform(dst['A']).apply(
+        _ArcsinhTransform(src['A']).inverse(edge_points[:, 0]))
+    outline = np.asarray(moved['F']['in']['boundary'])
+    assert _distance_to_outline(edge_points, outline).max() <= ag.SIMPLIFY_TOLERANCE + 1e-12
 
     back, _ = ag.remap_boundaries(gates, moved, dst, src, transform_factory=_ArcsinhTransform)
     assert back['Q']['DP']['threshold_x'] == pytest.approx(0.6)

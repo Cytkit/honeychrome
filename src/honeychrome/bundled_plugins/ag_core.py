@@ -2170,15 +2170,27 @@ def same_transform(a: dict | None, b: dict | None, tol: float = 1e-9) -> bool:
     return True
 
 
-def densify_polygon(coords, points_per_edge: int = 64) -> np.ndarray:
+def densify_polygon(coords, points_per_edge: int = 64,
+                    max_spacing: float | None = None) -> np.ndarray:
     """Insert evenly spaced points along each polygon edge, so the shape
-    survives a non-linear change of axis transform."""
+    survives a non-linear change of axis transform.
+
+    points_per_edge : pieces each edge is cut into.
+    max_spacing : when given, an edge is cut only into as many pieces (up
+        to *points_per_edge*) as keep them no longer than this, so a
+        polygon whose edges are already short gains no points and repeated
+        conversions do not multiply its vertices.
+    """
     coords = np.asarray(coords, dtype=float)
     if len(coords) < 2:
         return coords
     out = []
     for a, b in zip(coords[:-1], coords[1:]):
-        t = np.linspace(0.0, 1.0, points_per_edge, endpoint=False)[:, None]
+        pieces = points_per_edge
+        if max_spacing:
+            length = float(np.hypot(*(b - a)))
+            pieces = min(points_per_edge, max(1, int(np.ceil(length / max_spacing))))
+        t = np.linspace(0.0, 1.0, pieces, endpoint=False)[:, None]
         out.append(a + t * (b - a))
     out.append(coords[-1:])
     return np.vstack(out)
@@ -2186,6 +2198,49 @@ def densify_polygon(coords, points_per_edge: int = 64) -> np.ndarray:
 
 def _convert(values, src, dst) -> np.ndarray:
     return np.asarray(dst.apply(src.inverse(np.asarray(values, dtype=float))), dtype=float)
+
+
+def simplify_polygon(coords, tolerance: float) -> np.ndarray:
+    """Drop the vertices of a closed polygon that lie within *tolerance* of
+    the straight line through the vertices kept on either side of them
+    (Douglas-Peucker). The outline moves by at most *tolerance*; the first
+    and last vertex are kept, so a closed polygon stays closed."""
+    coords = np.asarray(coords, dtype=float)
+    n = len(coords)
+    if n < 4:
+        return coords
+    keep = np.zeros(n, dtype=bool)
+    keep[0] = keep[-1] = True
+    split = int(np.argmax(np.hypot(*(coords - coords[0]).T)))
+    keep[split] = True
+    stack = [(0, split), (split, n - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j - i < 2:
+            continue
+        a, b = coords[i], coords[j]
+        pts = coords[i + 1:j]
+        ab = b - a
+        length = float(np.hypot(*ab))
+        if length == 0.0:
+            dist = np.hypot(*(pts - a).T)
+        else:
+            dist = np.abs(ab[0] * (pts[:, 1] - a[1]) - ab[1] * (pts[:, 0] - a[0])) / length
+        k = int(np.argmax(dist))
+        if dist[k] > tolerance:
+            m = i + 1 + k
+            keep[m] = True
+            stack.append((i, m))
+            stack.append((m, j))
+    return coords[keep]
+
+
+# Longest piece of a polygon edge when boundaries are converted between axis
+# transforms, and the largest shift allowed when the converted outline is
+# simplified again; both on the transformed scale (where an axis spans about
+# 0 to 1).
+DENSIFY_SPACING = 1.0 / 256
+SIMPLIFY_TOLERANCE = 1e-4
 
 
 def remap_boundaries(gate_defs: list[dict], boundaries: dict, src_params: dict,
@@ -2198,8 +2253,11 @@ def remap_boundaries(gate_defs: list[dict], boundaries: dict, src_params: dict,
         match, or that have no source parameters, are left unchanged.
 
     Returns (new boundaries, {channel: 'same' | 'remapped' | 'unknown'}).
-    Thresholds convert exactly; polygon vertices are densified along each
-    edge before conversion.
+    Thresholds convert exactly. With *points_per_edge* above 1, polygon
+    edges longer than DENSIFY_SPACING are cut into pieces (at most
+    *points_per_edge*) before conversion, and the converted outline is
+    simplified to within SIMPLIFY_TOLERANCE, so repeated conversions keep
+    the vertices the shape needs rather than multiplying them.
     """
     report: dict[str, str] = {}
     cache: dict[str, tuple] = {}
@@ -2239,11 +2297,15 @@ def remap_boundaries(gate_defs: list[dict], boundaries: dict, src_params: dict,
                 entry['range'] = [float(v) for v in _convert(entry['range'], *convs[0])]
             coords = np.asarray(entry.get('boundary') or [], dtype=float)
             if coords.ndim == 2 and coords.shape[1] == 2 and len(coords):
-                if eff.get('gate_type') in POLYGON_TYPES or shape:
-                    coords = densify_polygon(coords, points_per_edge)
+                dense = points_per_edge > 1 and (eff.get('gate_type') in POLYGON_TYPES or shape)
+                if dense:
+                    coords = densify_polygon(coords, points_per_edge,
+                                             max_spacing=DENSIFY_SPACING)
                 for k in range(min(2, len(convs))):
                     if convs[k]:
                         coords[:, k] = _convert(coords[:, k], *convs[k])
+                if dense:
+                    coords = simplify_polygon(coords, SIMPLIFY_TOLERANCE)
                 entry['boundary'] = coords.tolist()
     return out, report
 
@@ -2483,11 +2545,14 @@ def new_model(gate_defs: list[dict], boundaries: dict, *, channel_map: dict,
     })
 
 
-def normalize_model(model: dict, copy: bool = True) -> tuple[dict, list[str]]:
+def normalize_model(model: dict, copy: bool = True,
+                    simplify: bool = True) -> tuple[dict, list[str]]:
     """Validate a loaded model and upgrade format 1 to format 2.
 
     copy : work on a deep copy of *model* (the default); False completes
         *model* itself, for a model dict nothing else refers to.
+    simplify : drop template vertices that do not change an outline by more
+        than SIMPLIFY_TOLERANCE (see simplify_templates).
 
     Returns (model, warnings). Raises ValueError for unsupported versions or
     a malformed gate list.
@@ -2526,6 +2591,8 @@ def normalize_model(model: dict, copy: bool = True) -> tuple[dict, list[str]]:
             f"gate itself: {shown}. Run gating again to update their frequencies."
         )
     ordered_gate_defs(gate_defs)
+    if simplify:
+        simplify_templates(gate_defs)
     m.setdefault('trained_boundaries', {})
     m.setdefault('channel_map', {})
     if version == 1:
@@ -2563,6 +2630,35 @@ def normalize_model(model: dict, copy: bool = True) -> tuple[dict, list[str]]:
     return m, warnings
 
 
+def simplify_templates(gate_defs: list[dict]) -> int:
+    """Simplify, in place, the polygon outlines in each gate's ``template``
+    and ``template_original`` to within SIMPLIFY_TOLERANCE. Outlines saved
+    before conversions simplified them can hold many thousands of vertices
+    along edges that are straight on the plot. Returns the number of
+    vertices removed."""
+    by_name = gates_by_name(gate_defs)
+    removed = 0
+    for g in gate_defs:
+        eff = effective_gate_def(g, by_name)
+        for key in ('template', 'template_original'):
+            for entry in (g.get(key) or {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                if eff.get('gate_type') not in POLYGON_TYPES and not any(entry.get('shape_channels') or []):
+                    continue
+                coords = entry.get('boundary')
+                if not coords or len(coords) < 4:
+                    continue
+                arr = np.asarray(coords, dtype=float)
+                if arr.ndim != 2 or arr.shape[1] != 2:
+                    continue
+                kept = simplify_polygon(arr, SIMPLIFY_TOLERANCE)
+                if len(kept) < len(arr):
+                    removed += len(arr) - len(kept)
+                    entry['boundary'] = kept.tolist()
+    return removed
+
+
 def migrate_retired_algorithms(gate_defs: list[dict], boundaries: dict) -> list[str]:
     """Replace the retired 'ellipse' algorithm with 'cells', in place, and
     turn the stored ellipses of those gates into 10-vertex polygons of the
@@ -2585,10 +2681,10 @@ def migrate_retired_algorithms(gate_defs: list[dict], boundaries: dict) -> list[
     return changed
 
 
-def read_model(path) -> tuple[dict, list[str]]:
-    """Load and normalise an ``.agmodel`` file."""
+def read_model(path, simplify: bool = True) -> tuple[dict, list[str]]:
+    """Load and normalise an ``.agmodel`` file (*simplify*: see normalize_model)."""
     with open(path, 'r', encoding='utf-8') as fh:
-        return normalize_model(json.load(fh))
+        return normalize_model(json.load(fh), copy=False, simplify=simplify)
 
 
 def write_model(path, model: dict) -> None:
