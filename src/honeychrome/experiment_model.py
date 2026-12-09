@@ -45,6 +45,7 @@ import uuid
 from flowio import FlowData
 from typing import Optional
 
+from honeychrome.controller_components import audit
 from honeychrome.controller_components.functions import generate_transformations, assign_default_transforms
 from honeychrome.controller_components.gml_functions_mod_from_flowkit import to_gml
 from honeychrome.controller_components.particle_type import update_bead_samples
@@ -58,7 +59,8 @@ def check_for_windows_junction(path):
         return True
     return False
 
-def safe_save(content, filename):
+def safe_save(content, filename) -> bool:
+    """Write *content* to *filename* through a temp file; False when the file could not be replaced."""
     # unique per save, so overlapping saves cannot consume each other's temp file
     temp_name = f'{filename}.{uuid.uuid4().hex[:8]}.tmp'
 
@@ -72,7 +74,7 @@ def safe_save(content, filename):
     for attempt in range(5):
         try:
             os.replace(temp_name, filename)
-            return
+            return True
         except PermissionError as e:
             if attempt < 4:
                 time.sleep(0.1 * (attempt + 1))
@@ -80,7 +82,8 @@ def safe_save(content, filename):
                 logger.error(f'Failed to replace {filename}. Saved as {temp_name}. {e}')
         except Exception as e:
             logger.error(f'Failed to replace {filename}. Saved as {temp_name}. {e}')
-            return
+            return False
+    return False
 
 def check_fcs_matches_experiment(sample_full_path, experiment_pnn_raw, magnitude_ceiling):
     sample_metadata = FlowData(sample_full_path, only_text=True, use_header_offsets=True)
@@ -234,7 +237,8 @@ class ExperimentModel:
         json_string = json.dumps(file_data, indent=2)
         # json_string = json_string.replace('\\n', '\n') # to pretty print the gml sections... unfortunately not compatible with json standard
 
-        safe_save(json_string, self.experiment_path)
+        saved = safe_save(json_string, self.experiment_path)
+        audit.kit_written(self.experiment_path, json_string, saved)
 
     def generate_subdirs(self):
         experiment_pl = Path(self.experiment_path)
