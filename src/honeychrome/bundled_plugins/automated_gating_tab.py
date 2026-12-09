@@ -758,8 +758,12 @@ def _make_gate_tile(gate_def: dict, boundary: dict, events: np.ndarray | None,
             tx = entry.get('threshold_x')
             if tx is None:
                 continue
-            vb.addItem(pg.InfiniteLine(pos=float(tx), angle=0 if sep_y else 90,
-                                       pen=pg.mkPen(color=colour, width=1.5)))
+            sloped = ag_core.sloped_line_points(gate_def, entry, x_lim if sep_y else y_lim)
+            if sloped is not None:
+                vb.addItem(pg.PlotDataItem(*sloped, pen=pg.mkPen(color=colour, width=1.5)))
+            else:
+                vb.addItem(pg.InfiniteLine(pos=float(tx), angle=0 if sep_y else 90,
+                                           pen=pg.mkPen(color=colour, width=1.5)))
             if sep_y:
                 ly, lx, va_, ha_ = ag_report.label_position(gt, regions.get(pop), entry, y_lim, x_lim)
                 t = pg.TextItem(text, color=colour, fill=fill, anchor=(0.5, 0.5))

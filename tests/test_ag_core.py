@@ -747,7 +747,7 @@ def test_stats_parent_ending_in_slash_is_repaired_on_load():
 
 
 @pytest.mark.numpy_only
-def test_singlet_band_runs_from_the_debris_cut_to_the_density_edge():
+def test_singlet_band_runs_between_the_density_edges():
     rng = np.random.default_rng(6)
     x = rng.uniform(0.3, 0.6, 5000)
     data = np.column_stack([x, x + rng.normal(0, 0.01, 5000)])
@@ -757,6 +757,30 @@ def test_singlet_band_runs_from_the_debris_cut_to_the_density_edge():
     assert poly[:, 0].min() == pytest.approx(0.3, abs=0.01)
     assert poly[:, 0].max() == pytest.approx(0.6, abs=0.01)
     assert res.masks['S']['in'].mean() > 0.97
+
+
+@pytest.mark.numpy_only
+def test_singlet_band_keeps_debris_and_dead_cells_on_the_diagonal():
+    rng = np.random.default_rng(9)
+    small = rng.lognormal(np.log(0.12), 0.3, 3000)
+    cells = rng.normal(0.46, 0.05, 6000)
+    x = np.concatenate([small, cells])
+    data = np.column_stack([x, x * (0.9 + rng.normal(0, 0.02, len(x)))])
+    g = _gate('S', 'singlets', 'A', 'H')
+    res = ag.train_boundaries([g], data, {'A': 0, 'H': 1}, axis_limits={'A': (0, 1), 'H': (0, 1)})
+    inside = res.masks['S']['in']
+    assert inside[:3000].mean() > 0.9
+    assert inside[3000:].mean() > 0.97
+
+
+@pytest.mark.numpy_only
+def test_debris_cut_falls_between_dead_and_live_cells_when_debris_is_tallest():
+    rng = np.random.default_rng(10)
+    debris = rng.lognormal(np.log(0.11), 0.2, 4000)
+    dead = rng.lognormal(np.log(0.23), 0.15, 2500)
+    live = rng.lognormal(np.log(0.46), 0.08, 3500)
+    cut = ag.debris_cut(np.concatenate([debris, dead, live]), {})
+    assert 0.28 < cut < 0.38
 
 
 @pytest.mark.numpy_only
@@ -1070,3 +1094,202 @@ def test_population_display_names_qualify_shared_labels_by_the_gate_place():
     # A qualified name that still repeats falls back to "gate label".
     rows = [('a/p', 'X (Tem)', 'P', 'Tem'), ('b/p', 'Y (Tem)', 'P', 'Tem')]
     assert ag.population_display_names(rows) == {'a/p': 'X (Tem) P', 'b/p': 'Y (Tem) P'}
+
+
+# ---------------------------------------------------------------------------
+# Sloped thresholds
+# ---------------------------------------------------------------------------
+
+def _leaning_data(n=30000, seed=5):
+    """NSP12 (x) against CD57 (y): the negatives spread wider on NSP12 the
+    brighter their CD57 (the trumpet); 2% true positives lie above the
+    negatives' edge everywhere (0.45 + 0.3·CD57)."""
+    rng = np.random.default_rng(seed)
+    y = rng.uniform(0.1, 0.9, n)
+    neg = 0.25 + rng.normal(0.0, 1.0, n) * (0.015 + 0.08 * y)
+    pos = rng.random(n) < 0.02
+    return np.column_stack([np.where(pos, 0.45 + 0.3 * y + rng.normal(0.0, 0.01, n), neg), y]), \
+        {'X': 0, 'Y': 1}, pos
+
+
+def _sloped_1dsep(shape, **param):
+    g = _gate('g', '1dsep', 'X', 'Y', algorithm='tail')
+    g['gate_param'] = dict(param, boundary_shape=shape)
+    return g
+
+
+@pytest.mark.numpy_only
+def test_sloped_1dsep_follows_the_leaning_negatives():
+    data, idx, pos = _leaning_data()
+    straight = _sloped_1dsep('straight')
+    sloped = _sloped_1dsep('sloped')
+    calc = ag.GateCalculator({'X': (0.0, 1.5), 'Y': (0.0, 1.0)})
+    b_straight = calc.calculate(data, straight, idx)
+    b_sloped = calc.calculate(data, sloped, idx)
+    assert 'curve_x' not in b_straight['pos']
+    assert ag.gate_channels(sloped) == ['X', 'Y']
+    m_sloped = ag.population_masks(sloped, b_sloped, data, idx)
+    # The straight threshold is set by the widest negatives; the sloped one
+    # sits lower where they are narrow and opens as they widen.
+    knots = np.asarray(b_sloped['pos']['curve_x'])
+    t = b_straight['pos']['threshold_x']
+    assert ag.curve_values(knots, 0.2) < t - 0.05
+    assert ag.curve_values(knots, 0.85) > ag.curve_values(knots, 0.2) + 0.08
+    assert (m_sloped['pos'] & pos).sum() >= 0.99 * pos.sum()
+    assert int((m_sloped['pos'] & ~pos).sum()) < 0.005 * int((~pos).sum())
+    assert (m_sloped['neg'] == ~m_sloped['pos']).all()
+
+
+@pytest.mark.numpy_only
+def test_sloped_boundary_mirrors_the_traced_lower_edge():
+    # Negatives centred at 0.3 whose spread grows along the other channel:
+    # the boundary is the mirror image of their lower edge about the peak.
+    rng = np.random.default_rng(3)
+    c = rng.uniform(0.0, 1.0, 40000)
+    sd = 0.02 + 0.06 * c
+    v = 0.3 + rng.normal(0.0, 1.0, 40000) * sd
+    knots, note = ag.fit_sloped_threshold(v, c, 'tail', {'tail_fraction': 1e-4})
+    assert note == ''
+    knots = np.asarray(knots)
+    z = 3.09  # the 0.001 quantile of a normal population
+    inner = (knots[:, 0] > 0.1) & (knots[:, 0] < 0.9)
+    expected = 0.3 + z * (0.02 + 0.06 * knots[inner, 0])
+    assert np.allclose(knots[inner, 1], expected, atol=0.02)
+    # Main body 2% to 98%, extended by 5% of its width, flat beyond.
+    assert knots[0, 0] == pytest.approx(0.02 - 0.05 * 0.96, abs=0.03)
+    assert knots[-1, 0] == pytest.approx(0.98 + 0.05 * 0.96, abs=0.03)
+    assert ag.curve_values(knots, 2.0) == pytest.approx(knots[-1, 1])
+    # Old names load as the sloped boundary.
+    assert ag.boundary_shape(_sloped_1dsep('hinge')) == ag.BOUNDARY_SLOPED
+
+
+@pytest.mark.numpy_only
+def test_sloped_threshold_falls_back_to_straight_with_too_few_events():
+    data, idx, _pos = _leaning_data(n=150)
+    g = _sloped_1dsep('sloped')
+    calc = ag.GateCalculator()
+    b = calc.calculate(data, g, idx)
+    assert 'curve_x' not in b['pos']
+    assert any('too few for a sloped threshold' in n for n in calc.notes)
+
+
+@pytest.mark.numpy_only
+def test_sloped_1dsep_drawn_against_the_view_channel_on_y():
+    data, idx, _pos = _leaning_data()
+    g = _sloped_1dsep('sloped')
+    g['sep_axis'] = 'y'
+    b = ag.GateCalculator({'X': (0.0, 1.5), 'Y': (0.0, 1.0)}).calculate(data, g, idx)
+    shown = ag.display_entries(g, b)['pos']
+    assert 'curve_x' not in shown and shown['curve_y'] == b['pos']['curve_x']
+    xs, ys = ag.sloped_line_points(g, b['pos'], (0.0, 1.0))
+    assert xs.min() == pytest.approx(0.0) and xs.max() == pytest.approx(1.0)
+    assert np.allclose(ys, ag.curve_values(np.asarray(b['pos']['curve_x']), xs))
+
+
+def _tilted_cd4_cd8(n=30000, seed=6, widening=0.35):
+    """CD8 (x) against CD4 (y) with spillover spread: DN (k 2), CD4 T cells
+    (k 0) and CD8 T cells (k 1), each positive population spreading on the
+    other channel more the brighter it is (the trumpet)."""
+    rng = np.random.default_rng(seed)
+    k = rng.choice(3, n, p=[0.45, 0.35, 0.20])
+    own = rng.normal(0.65, 0.05, n)
+    spread = 0.02 + widening * np.maximum(own - 0.45, 0.0)
+    other = 0.25 + rng.normal(0.0, 1.0, n) * spread
+    x = np.select([k == 0, k == 1], [other, own], rng.normal(0.25, 0.02, n))
+    y = np.select([k == 0, k == 1], [own, other], rng.normal(0.25, 0.02, n))
+    return np.column_stack([x, y]), {'CD8': 0, 'CD4': 1}, k
+
+
+@pytest.mark.numpy_only
+def test_sloped_2dsep_masks_match_outlines_for_every_region():
+    shape = 'sloped'
+    from matplotlib.path import Path as MplPath
+    data, idx, _k = _tilted_cd4_cd8()
+    g = _gate('q', '2dsep', 'CD8', 'CD4', algorithm='mixture')
+    g['gate_param'] = {'boundary_shape_x': shape, 'boundary_shape_y': shape}
+    calc = ag.GateCalculator({'CD8': (0.0, 1.0), 'CD4': (0.0, 1.0)})
+    b = calc.calculate(data, g, idx)
+    first = next(iter(b.values()))
+    assert 'curve_x' in first and 'curve_y' in first
+    for axis in 'xy':
+        knots = np.asarray(first[f'curve_{axis}'])
+        # The trumpet: the boundary opens as the other channel brightens.
+        assert knots[0, 1] == pytest.approx(first[f'threshold_{axis}'])
+        assert knots[-1, 1] > knots[0, 1] + 0.05
+    curves = {a: first[f'curve_{a}'] for a in 'xy'}
+    inner = (data[:, 0] > 0.01) & (data[:, 0] < 0.99) & (data[:, 1] > 0.01) & (data[:, 1] < 0.99)
+    for region in ('x-y-', 'x+y-', 'x-y+', 'x+y+', 'x-y-|x+y-', 'x-y-|x-y+',
+                   'x-y-|x-y+|x+y+', 'x+y-|x-y+'):
+        gr = dict(g, populations={'P': {'label': 'P', 'region': region}})
+        entries = calc.threshold_boundaries(gr, first['threshold_x'], first['threshold_y'],
+                                            data[:, 0], data[:, 1], curves=curves)
+        mask = ag.population_masks(gr, entries, data, idx)['P']
+        inside = MplPath(np.asarray(entries['P']['boundary'])).contains_points(data)
+        agree = float((inside == mask)[inner].mean())
+        assert agree > 0.998, (region, agree)
+
+
+@pytest.mark.numpy_only
+def test_sloped_2dsep_separates_leaning_populations_better_than_straight():
+    data, idx, k = _tilted_cd4_cd8()
+    truth = {'DN': k == 2, 'X+': k == 1, 'Y+': k == 0}
+    errors = {}
+    for shape in ('straight', 'sloped'):
+        g = _gate('q', '2dsep', 'CD8', 'CD4', algorithm='mixture')
+        g['gate_param'] = {'boundary_shape_x': shape, 'boundary_shape_y': shape}
+        b = ag.GateCalculator({'CD8': (0.0, 1.0), 'CD4': (0.0, 1.0)}).calculate(data, g, idx)
+        m = ag.population_masks(g, b, data, idx)
+        errors[shape] = sum(int((m[p] != t).sum()) for p, t in truth.items())
+    assert errors['sloped'] < errors['straight']
+
+
+@pytest.mark.numpy_only
+def test_sloped_threshold_replicated_from_gate_and_reference_population():
+    data, idx, _pos = _leaning_data()
+    data = np.column_stack([data, data[:, 0]])
+    idx = dict(idx, Z=2)
+    src = _sloped_1dsep('sloped')
+    src['gate_name'] = 'src'
+    copy = _gate('copy', '1dsep', 'X', 'Y', parent='src', parent_pop='neg', number=2,
+                 algorithm='replicate')
+    copy['gate_param'] = {'replicate_x': {'gate': 'src'}, 'boundary_shape': 'sloped'}
+    flat_copy = _gate('flat', '1dsep', 'X', 'Y', parent='src', parent_pop='neg', number=3,
+                      algorithm='replicate')
+    flat_copy['gate_param'] = {'replicate_x': {'gate': 'src'}}
+    ref = _gate('ref', '1dsep', 'Z', 'Y', parent='src', parent_pop='pos', number=4,
+                algorithm='replicate')
+    ref['gate_param'] = {'replicate_x': {'population': 'src/neg', 'algorithm': 'tail'},
+                         'boundary_shape': 'sloped'}
+    res = ag.train_boundaries([src, copy, flat_copy, ref], data, idx,
+                              axis_limits={'X': (0.0, 1.5), 'Y': (0.0, 1.0), 'Z': (0.0, 1.5)})
+    assert res.boundaries['copy']['pos']['curve_x'] == res.boundaries['src']['pos']['curve_x']
+    assert 'curve_x' not in res.boundaries['flat']['pos']
+    assert res.boundaries['flat']['pos']['threshold_x'] == res.boundaries['src']['pos']['threshold_x']
+    assert len(res.boundaries['ref']['pos']['curve_x']) >= 2
+
+
+@pytest.mark.numpy_only
+def test_sloped_threshold_drift_remap_and_model_round_trip(tmp_path):
+    data, idx, _pos = _leaning_data()
+    g = _sloped_1dsep('sloped')
+    b = ag.GateCalculator({'X': (0.0, 1.5), 'Y': (0.0, 1.0)}).calculate(data, g, idx)
+    moved = {p: dict(e, curve_x=[[c, t + 0.1] for c, t in e['curve_x']],
+                     threshold_x=e['threshold_x'] + 0.1) for p, e in b.items()}
+    assert ag.boundary_drift(g, moved, b) == pytest.approx(0.1)
+    src = {'X': {'id': 1, 'scale_t': 262144, 'linear_a': 0, 'logicle_w': 0.5,
+                 'logicle_m': 4.5, 'logicle_a': 0},
+           'Y': {'id': 1, 'scale_t': 262144, 'linear_a': 0, 'logicle_w': 0.5,
+                 'logicle_m': 4.5, 'logicle_a': 0}}
+    dst = {'X': dict(src['X'], logicle_w=1.0), 'Y': dict(src['Y'], logicle_w=1.0)}
+    there, report = ag.remap_boundaries([g], {'g': b}, src, dst)
+    back, _r = ag.remap_boundaries([g], there, dst, src)
+    assert report == {'X': 'remapped', 'Y': 'remapped'}
+    assert np.allclose(back['g']['pos']['curve_x'], b['pos']['curve_x'], atol=1e-6)
+    path = tmp_path / 'sloped.agmodel'
+    ag.write_model(path, ag.new_model([g], {'g': b}, channel_map={}, transforms=src,
+                                      training_summary={}, metadata={}))
+    model, _warnings = ag.read_model(path)
+    again = model['trained_boundaries']['g']
+    m1 = ag.population_masks(g, b, data, idx)
+    m2 = ag.population_masks(g, again, data, idx)
+    assert (m1['pos'] == m2['pos']).all()

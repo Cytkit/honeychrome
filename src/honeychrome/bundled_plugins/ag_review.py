@@ -50,6 +50,7 @@ __all__ = [
     'without_axis',
     'default_reference', 'split_steps', 'conversion_evidence', 'evidence_axes',
     'reference_algorithm', 'proposed_definition', 'apply_conversion', 'default_source_axes',
+    'SLOPED_EDGE_MIN', 'SLOPED_EDGE_MONOTONE', 'sloped_edge_channels',
 ]
 
 ROOT = ('', 'root')
@@ -71,6 +72,17 @@ OVERLAP_MIN_EVENTS = 20
 # A population sharing this share of its events with a population above it
 # is treated as that population when looking for overlaps.
 OVERLAP_SAME_AS_ANCESTOR = 0.9
+
+
+# An imported threshold gate is proposed with a sloped threshold on a
+# channel when a drawn shape's separating edge on that channel leans across
+# the plot: it moves at least SLOPED_EDGE_MIN transformed units over the
+# middle 80% of the shape's extent on the other channel, and steadily in one
+# direction (Spearman correlation of its position with the other channel at
+# least SLOPED_EDGE_MONOTONE in size, which an ellipse's rounded edge is not).
+SLOPED_EDGE_MIN = 0.05
+SLOPED_EDGE_MONOTONE = 0.8
+_SLOPED_EDGE_ROWS = 25
 
 
 def reference_boundaries(gate_defs: list[dict], trained: dict | None) -> dict:
@@ -319,11 +331,14 @@ def _labelled(gate_def: dict, entries: dict) -> dict:
 
 
 def with_thresholds(gate_def: dict, tx: float, ty: float | None,
-                    axis_limits: dict | None = None) -> dict:
-    """Template entries for a threshold gate moved to (tx[, ty])."""
+                    axis_limits: dict | None = None, curves: dict | None = None) -> dict:
+    """Template entries for a threshold gate moved to (tx[, ty]); *curves*
+    ({axis: knots}) gives the axes whose thresholds are sloped (see
+    ag_core.entry_curve)."""
     calc = ag_core.GateCalculator(axis_limits)
     return _labelled(gate_def, calc.threshold_boundaries(gate_def, float(tx),
-                                                          None if ty is None else float(ty)))
+                                                          None if ty is None else float(ty),
+                                                          curves=curves))
 
 
 def with_polygon(gate_def: dict, pop: str, polygon) -> dict:
@@ -642,7 +657,7 @@ def without_axis(gate_def: dict, axis: str) -> dict:
     new_gp = {k: v for k, v in gp.items()
               if not (k.endswith('_x') or k.endswith('_y')) and k != 'algorithm'}
     for key in ('tail_fraction', 'mixture_components', 'axis_lo', 'axis_hi',
-                'threshold_factor'):
+                'threshold_factor', 'boundary_shape'):
         if f'{key}_{keep}' in gp:
             new_gp[key] = gp[f'{key}_{keep}']
     if isinstance(gp.get(f'replicate_{keep}'), dict):
@@ -963,6 +978,69 @@ def reference_algorithm(evidence: dict) -> str:
     return ag_flowjo.histogram_algorithm(evidence.get('reference_positive'))
 
 
+def _separating_edge(coords: np.ndarray, k: int, sign: str) -> tuple[np.ndarray, np.ndarray]:
+    """(other channel values, edge positions) of a closed polygon's
+    separating edge on its column *k*: at each of _SLOPED_EDGE_ROWS rows
+    across the middle 80% of its extent on the other column, the lowest
+    crossing of the outline (*sign* '+', a population above the threshold)
+    or the highest ('-')."""
+    sep, cond = coords[:, k], coords[:, 1 - k]
+    lo, hi = float(cond.min()), float(cond.max())
+    if not hi > lo:
+        return np.empty(0), np.empty(0)
+    rows = np.linspace(lo + 0.1 * (hi - lo), hi - 0.1 * (hi - lo), _SLOPED_EDGE_ROWS)
+    a_s, b_s = sep, np.roll(sep, -1)
+    a_c, b_c = cond, np.roll(cond, -1)
+    cs, edges = [], []
+    for c in rows:
+        hit = ((a_c <= c) & (b_c > c)) | ((b_c <= c) & (a_c > c))
+        if not hit.any():
+            continue
+        frac = (c - a_c[hit]) / (b_c[hit] - a_c[hit])
+        crossings = a_s[hit] + frac * (b_s[hit] - a_s[hit])
+        cs.append(float(c))
+        edges.append(float(crossings.min() if sign == '+' else crossings.max()))
+    return np.asarray(cs), np.asarray(edges)
+
+
+def sloped_edge_channels(gate_def: dict) -> set:
+    """Separation channels of an imported threshold gate along which a
+    drawn shape's separating edge leans across the plot (see
+    SLOPED_EDGE_MIN), so that a sloped threshold fits it better than a
+    straight one."""
+    from scipy.stats import spearmanr
+    template = gate_def.get('template') or {}
+    if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES \
+            or not ag_core.is_shape_boundary(template):
+        return set()
+    regions = ag_core.population_regions(gate_def)
+    out = set()
+    for axis in ag_core.threshold_axes(gate_def):
+        ch, other = ag_core.axis_channel(gate_def, axis), ag_core.condition_channel(gate_def, axis)
+        if not ch or not other:
+            continue
+        for pop, entry in template.items():
+            chans = [c for c in entry.get('shape_channels') or [] if c]
+            if len(chans) != 2 or set(chans) != {ch, other}:
+                continue
+            region = regions.get(pop)
+            if gate_def.get('gate_type') == '1dsep':
+                sign = {ag_core.REGION_ABOVE: '+', ag_core.REGION_BELOW: '-'}.get(region)
+            else:
+                sign = ag_core.region_sign(region, axis)
+            coords = np.asarray(entry.get('boundary') or [], dtype=float)
+            if sign is None or coords.ndim != 2 or coords.shape[1] != 2 or len(coords) < 3:
+                continue
+            cs, edges = _separating_edge(coords, chans.index(ch), sign)
+            if len(edges) < 5 or float(np.ptp(edges)) < SLOPED_EDGE_MIN:
+                continue
+            rho = spearmanr(cs, edges).statistic
+            if np.isfinite(rho) and abs(float(rho)) >= SLOPED_EDGE_MONOTONE:
+                out.add(ch)
+                break
+    return out
+
+
 def proposed_definition(gate_def: dict, recommendation: str | None = None,
                         positive_fraction=None, evidence: dict | None = None) -> dict:
     """The trainable gate an imported gate converts to: as 1dsep when the
@@ -1000,6 +1078,11 @@ def proposed_definition(gate_def: dict, recommendation: str | None = None,
                        'algorithm': reference_algorithm(evidence), 'default': True}
     if evidence.get('cell_side') and out.get('gate_type') == 'free' and 'cell_side' not in gp:
         gp['cell_side'] = evidence['cell_side']
+    if out.get('gate_type') in ag_core.THRESHOLD_TYPES:
+        leaning = sloped_edge_channels(gate_def)
+        for axis in ag_core.threshold_axes(out):
+            if ag_core.axis_channel(out, axis) in leaning and ag_core.condition_channel(out, axis):
+                gp.setdefault(ag_core.boundary_shape_key(out, axis), ag_core.BOUNDARY_SLOPED)
     return out
 
 
@@ -1122,6 +1205,11 @@ def split_2dsep(gate_defs: list[dict], gate_name: str, steps: list[dict],
         factor = ag_core.threshold_factor(params, f'_{axis}')
         if factor != ag_core.DEFAULT_THRESHOLD_FACTOR:
             p['threshold_factor'] = factor
+        if params.get(f'boundary_shape_{axis}'):
+            p['boundary_shape'] = params[f'boundary_shape_{axis}']
+        for key in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_quantile'):
+            if key in params:
+                p[key] = params[key]
         return p
 
     sign = ag_core.region_sign
@@ -1315,6 +1403,8 @@ SYNC_PARAM_KEYS = (
     'edge_density_x', 'edge_density_y', 'cell_side', 'saturation_fraction',
     'mixture_cut', 'mixture_cut_x', 'mixture_cut_y',
     'threshold_factor', 'threshold_factor_x', 'threshold_factor_y',
+    'boundary_shape', 'boundary_shape_x', 'boundary_shape_y', 'slope_slices', 'slope_min_events',
+    'slope_body', 'slope_quantile',
 )
 
 

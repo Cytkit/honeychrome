@@ -38,15 +38,18 @@ histogram.</li>
 <li><b>2dsep</b>: a threshold on each of two channels, giving four
 quadrants. A population is one quadrant or several joined.</li>
 <li><b>singlets</b>: a band around the diagonal of a scatter area against
-height plot. Its width is measured with a median-based spread, so doublets
-beside the diagonal do not widen it. Events piled at the top of either
+height plot, through the origin, so that debris and dead cells on the
+diagonal stay in it and only doublets are removed. Its width is measured
+with a median-based spread, so doublets beside the diagonal do not widen
+it. Events piled at the top of either
 scatter axis (saturated) are left out of the fit; they stay in the gate when
 they fall inside the band.</li>
 <li><b>free</b>: a shape on two scatter channels. The <b>cells</b> algorithm
 draws a rectangle. Its lower side on forward scatter is the <i>debris
-cut</i>, placed by a threshold algorithm (default <i>mixture</i>: one
-Gaussian for the debris and dead cells, one for the cells, cut where they
-are equally dense; any threshold algorithm can be chosen). Its other sides
+cut</i>, placed by a threshold algorithm (default <i>mixture</i>: three
+Gaussians on log forward scatter, for debris, dead cells and live cells,
+cut where the dead and live cells are equally dense; any threshold
+algorithm can be chosen). Its other sides
 are where the cells' density falls below the <i>fall-off</i> fraction of
 its peak. <b>all</b> takes the convex hull of the parent population.</li>
 <li><b>replicate</b> (gate type): reuses another gate's boundary on a
@@ -72,6 +75,19 @@ tree.</li>
 <li><b>Factor</b> (threshold factor): multiplies a calculated threshold in
 raw intensity units. 2 is stricter, 0.5 more lenient, 1 leaves it as
 calculated.</li>
+<li><b>Boundary</b> (straight or sloped): a straight threshold is one value
+for every event. A sloped boundary is a tail curve along the other channel
+of the plot. The events below the algorithm's straight threshold are the
+negatives. Their lower edge (the 0.001 quantile) is traced in slices across
+their main body on the other channel (2% to 98% of them), smoothed,
+extended a little past each end and held flat beyond, then mirrored about
+the negatives' peak onto the positive side. So the boundary opens wherever
+the negatives spread, as in the trumpet that spillover spread draws (CD4 T
+cells spreading wider on the CD8 axis the brighter their CD4), and sits just
+above them, where a straight threshold between the populations is too high
+for the negatives and too low for the positives. <b>Factor</b> nudges the
+whole line up or down. Main body, quantile, slices and events per slice
+are under Advanced parameters.</li>
 <li><b>Same-named gates</b>: gates imported under one name (for example
 <i>TIGIT+</i> drawn on many subsets). They are kept on one algorithm
 unless you set them differently.</li>
@@ -190,6 +206,14 @@ Hierarchy page's help.</li>
 <li><b>Refresh from Unmixed Data</b> adds gates drawn since the last import and
 keeps the settings you have changed. Gates no longer on the main plots are
 marked stale rather than deleted.</li>
+<li><b>Import selected from Unmixed Data…</b> adds only the gates you tick,
+keeping the model's gates and their training. Each ticked gate whose parent
+gate is not ticked is attached to a population of the model: the one
+imported from the same population on the main plots, or with the same path
+of population names, is proposed, and you can choose another. Gates already
+in the model are marked. Sibling gates drawn on the same parameters stay
+separate gates unless you tick <b>Combine sibling gates</b>. A new gate
+whose name is taken is named after the population it is drawn on.</li>
 </ul>
 
 <h4>Details: importing from FlowJo</h4>
@@ -363,6 +387,14 @@ With three components (a negative, a dim and a bright population) the cut
 can be between the lowest two or the highest two.</li>
 <li>A <i>cells</i> gate shows its fall-off per axis beside the
 algorithm.</li>
+<li><b>Boundary</b> (threshold gates drawn on two channels):
+<i>Straight</i> or <i>Sloped</i>. A sloped
+threshold is drawn along its slices, and in edit mode its points can be
+moved. An imported gate whose separating edge leans across the plot is
+proposed as <i>Sloped</i>. Main body (default 2% to 98%), edge quantile
+(0.001), slices (20) and negative events per slice (50) are under Advanced
+parameters. With fewer than four usable slices a straight threshold is used,
+and the gate's training message says so.</li>
 <li><b>Update</b> calculates the shown gates again.</li>
 <li><b>Convert to trainable</b> makes Train calculate the gate. <b>Use shapes
 as drawn</b> reverses it. <b>Split…</b> replaces a 2dsep gate with
@@ -584,6 +616,14 @@ trained so far. <b>Calculate Gates</b> then offers to <b>Resume</b> (train
 the rest on the same pooled events) or <b>Overwrite</b> (train every gate
 again). A paused run can be resumed only while the training samples, events
 per sample, gates and scales are unchanged.</li>
+<li>When some gates are trained already (after you add or edit gates),
+<b>Calculate Gates</b> offers to train only the gates that need it: those
+not trained, those changed since they were trained, and the gates below or
+replicating them. The other gates are kept as they are, including
+boundaries adjusted by hand. Renaming gates or populations does not count
+as a change. This is offered only while the training samples, events per
+sample and scales are those the kept gates were trained with; otherwise
+every gate is trained again.</li>
 <li><b>Abort</b> stops and keeps nothing from the run: the boundaries from
 before stay.</li>
 <li>Training results, and a paused run's progress, are kept with the

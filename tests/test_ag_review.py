@@ -1095,3 +1095,47 @@ def test_plan_text_rename_applied_with_existing_helpers_keeps_children_attached(
     assert child['parent_popul'] == 'CD159a+'
     assert child['stats_parent'] == {'CD38+ (CD40+)': 'CD159a+ (Naive B cells)/CD159a+'}
     assert trained == {'CD159a+ (Naive B cells)': {'CD159a+': {'threshold_x': 1.0}}}
+
+
+def _imported_1dsep(boundary):
+    """An imported NSP12+ gate drawn on NSP12 (x) against CD57 (y)."""
+    return {'gate_name': 'NSP12+', 'gate_number': 1, 'gate_type': '1dsep',
+            'gate_marker_x': 'NSP12', 'gate_marker_y': 'CD57', 'sep_axis': 'x',
+            'parent_gate': None, 'parent_popul': 'root', 'algorithm': 'imported',
+            'proposed_algorithm': 'tail', 'gate_param': {}, 'stats_parent': {},
+            'origin_gate': None,
+            'populations': {'NSP12+': {'label': 'NSP12+', 'label_pos': 2, 'region': 'above'}},
+            'template': {'NSP12+': {'shape_channels': ['NSP12', 'CD57'], 'boundary': boundary,
+                                    'threshold_x': None, 'threshold_y': None,
+                                    'region': 'above'}}}
+
+
+def test_leaning_drawn_edge_proposes_a_sloped_threshold():
+    # Vertical at low CD57, then along the diagonal stream (the drawn gate in
+    # the NSP12 / CD57 example): a hinge.
+    leaning = [[0.45, 0.2], [0.45, 0.45], [0.5, 0.55], [0.6, 0.65], [0.75, 0.8],
+               [0.95, 0.85], [0.98, 0.2], [0.45, 0.2]]
+    box = [[0.45, 0.2], [0.98, 0.2], [0.98, 0.85], [0.45, 0.85], [0.45, 0.2]]
+    t = np.linspace(0, 2 * np.pi, 11)
+    ellipse = np.column_stack([0.7 + 0.2 * np.cos(t), 0.5 + 0.3 * np.sin(t)]).tolist()
+    g = _imported_1dsep(leaning)
+    assert ag_review.sloped_edge_channels(g) == {'NSP12'}
+    proposed = ag_review.proposed_definition(g)
+    assert ag_core.boundary_shape(proposed) == ag_core.BOUNDARY_SLOPED
+    for shape in (box, ellipse):
+        g = _imported_1dsep(shape)
+        assert ag_review.sloped_edge_channels(g) == set()
+        assert ag_core.boundary_shape(ag_review.proposed_definition(g)) == ag_core.BOUNDARY_STRAIGHT
+    # A shape chosen by hand is kept.
+    g = _imported_1dsep(leaning)
+    g['gate_param']['boundary_shape'] = ag_core.BOUNDARY_STRAIGHT
+    assert ag_core.boundary_shape(ag_review.proposed_definition(g)) == ag_core.BOUNDARY_STRAIGHT
+
+
+def test_sloped_shape_moves_with_the_kept_axis_of_a_dropped_2dsep():
+    g = _thr_gate('Q', 1, 'CD8', 'CD4', None, 'root', regions=('x+y-', 'x-y+'))
+    g['algorithm'] = 'mixture'
+    g['gate_param'] = {'boundary_shape_x': 'straight', 'boundary_shape_y': 'sloped'}
+    one = ag_review.without_axis(g, 'x')
+    assert one['gate_marker_x'] == 'CD4' and one['gate_marker_y'] == 'CD8'
+    assert ag_core.boundary_shape(one) == ag_core.BOUNDARY_SLOPED

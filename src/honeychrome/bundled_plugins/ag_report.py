@@ -326,14 +326,19 @@ def make_gate_figure(gate_def: dict, boundary: dict, events: np.ndarray | None,
             tx = entry.get('threshold_x')
             if tx is None:
                 continue
+            sloped = ag_core.sloped_line_points(gate_def, entry, x_lim if sep_y else y_lim)
+            if sloped is not None:
+                ax.plot(*sloped, color=colour, linewidth=1.5)
             if sep_y:
-                ax.axhline(float(tx), color=colour, linewidth=1.5)
+                if sloped is None:
+                    ax.axhline(float(tx), color=colour, linewidth=1.5)
                 ly, lx, va, ha = label_position(gt, regions.get(pop), entry, y_lim, (0.0, 1.0))
                 ly = _inside(ly, y_lim, text, ax_h, horizontal=False)
                 ax.text(lx, ly, text, color=colour, ha=ha, va=va, fontsize=GATE_LABEL_FONT,
                         bbox=bbox, transform=ax.get_yaxis_transform())
                 continue
-            ax.axvline(float(tx), color=colour, linewidth=1.5)
+            if sloped is None:
+                ax.axvline(float(tx), color=colour, linewidth=1.5)
             lx, ly, ha, va = label_position(gt, regions.get(pop), entry, x_lim, (0.0, 1.0))
             lx = _inside(lx, x_lim, text, ax_w, horizontal=True)
             ax.text(lx, ly, text, color=colour, ha=ha, va=va, fontsize=GATE_LABEL_FONT,
