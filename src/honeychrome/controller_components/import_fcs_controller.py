@@ -63,6 +63,18 @@ def _extract_pnv_values(text_dict, n_channels):
     return pnv
 
 
+def _instrument_identity(text_dict):
+    """Instrument model ($CYT), serial number ($CYTSN) and acquisition date ($DATE) from FCS text keywords."""
+    by_key = {str(k).lstrip('$').upper(): v for k, v in text_dict.items()}
+
+    def _get(name):
+        value = by_key.get(name)
+        value = str(value).strip() if value is not None else ''
+        return value if value and value != '0' else None
+
+    return _get('CYT'), _get('CYTSN'), _get('DATE')
+
+
 def summarise_channels_not_in_all_files(channels_by_file, n_files):
     """Short end-of-import note for channels left out because some files lack them.
 
@@ -164,6 +176,7 @@ class ImportFCSController(QObject):
                 all_sample_pnn = {}
                 all_sample_pnr = {}
                 all_sample_pnv = {}
+                all_sample_instrument = {}
                 first_sample_metadata = None
                 for n, sample_path in enumerate(raw_samples):
                     # Replace NA keyword values before any numeric conversion.
@@ -174,6 +187,7 @@ class ImportFCSController(QObject):
                     all_sample_pnn[sample_path] = _fd.pnn_labels
                     all_sample_pnr[sample_path] = _fd.pnr_values
                     all_sample_pnv[sample_path] = _extract_pnv_values(_fd.text, len(_fd.pnn_labels))
+                    all_sample_instrument[sample_path] = _instrument_identity(_fd.text)
                     if first_sample_metadata is None:
                         first_sample_metadata = _fd
 
@@ -194,6 +208,7 @@ class ImportFCSController(QObject):
                 time_missing_note = None  # set below if no Time channel; folded into the same dialog
                 voltage_mismatch_note = None  # set below if PnV/PnG differs across files; folded into the same dialog
                 voltage_unavailable_note = None  # set below for ID7000, which reports no PnV/PnG at all
+                instrument_mismatch_note = None  # set below if $CYT or $CYTSN differs across files
                 landmark_note = None  # set below when Cells/Singlets are placed from the controls
 
                 # Only channels present in every file (not just the first one
@@ -378,42 +393,99 @@ class ImportFCSController(QObject):
                     n_scatter_channels = len(scatter_channel_ids)
                     n_fluorophore_channels = len(fluorescence_channel_ids)
 
-                    # Voltage consistency check — fluorescence channels only.
-                    # Some instruments (e.g. ID7000) allow controls/samples to
-                    # be run at different voltages; Honeychrome does not yet
-                    # adjust for this, so flag it rather than silently
-                    # unmixing across mismatched gains.
+                    # Instrument identity check. Controls and samples from
+                    # different instruments (or models) cannot share one
+                    # unmixing matrix reliably.
+                    _models = sorted({all_sample_instrument[sp][0] for sp in raw_samples} - {None})
+                    _serials = sorted({all_sample_instrument[sp][1] for sp in raw_samples} - {None})
+                    if len(_models) > 1 or len(_serials) > 1:
+                        _parts = []
+                        if len(_models) > 1:
+                            _parts.append(f'models {", ".join(_models)}')
+                        if len(_serials) > 1:
+                            _parts.append(f'serial numbers {", ".join(_serials)}')
+                        instrument_mismatch_note = (
+                            f'The imported files were acquired on different instruments '
+                            f'({"; ".join(_parts)}).\n'
+                            'Unmixing samples with controls from another instrument '
+                            'may be inaccurate.'
+                        )
+                        warnings.warn(instrument_mismatch_note)
+
+                    # Voltage/gain consistency check — fluorescence channels only.
+                    # Honeychrome does not adjust for detector-setting
+                    # differences between controls and samples. Daily instrument
+                    # QC nudges each detector's setting by a few percent to keep
+                    # the signal constant, so each file is compared with the
+                    # median setting of the single-stain controls and only
+                    # differences beyond the cytometer's tolerance are flagged
+                    # (10% for Cytek gains, 2% for PMT voltages and others).
                     fluor_names = [event_channels_pnn[i] for i in fluorescence_channel_ids]
                     voltage_by_file = {
                         sp: dict(zip(all_sample_pnn[sp], all_sample_pnv[sp]))
                         for sp in raw_samples
                     }
+                    voltage_tolerance = cyt_info.voltage_tolerance if cyt_info is not None else 0.02
+                    _control_set = set(self.experiment.samples.get('single_stain_controls', []))
+                    _controls = [sp for sp in raw_samples if sp in _control_set]
+                    _reference_files = _controls or list(raw_samples)
                     mismatched_voltages = {}
+                    largest_voltage_change = 0.0
                     for ch in fluor_names:
-                        seen = {
-                            voltage_by_file[sp][ch]
+                        _ref_values = [
+                            voltage_by_file[sp][ch] for sp in _reference_files
+                            if voltage_by_file[sp].get(ch) is not None
+                        ]
+                        if not _ref_values:
+                            continue
+                        _ref = float(np.median(_ref_values))
+                        if _ref == 0:
+                            continue
+                        _changes = {
+                            sp: (voltage_by_file[sp][ch] - _ref) / _ref
                             for sp in raw_samples
                             if voltage_by_file[sp].get(ch) is not None
                         }
-                        if len(seen) > 1:
-                            mismatched_voltages[ch] = {
-                                sp: voltage_by_file[sp].get(ch) for sp in raw_samples
-                            }
+                        for _change in _changes.values():
+                            if abs(_change) > abs(largest_voltage_change):
+                                largest_voltage_change = _change
+                        _flagged = {sp: c for sp, c in _changes.items() if abs(c) > voltage_tolerance}
+                        if _flagged:
+                            mismatched_voltages[ch] = _flagged
                     if mismatched_voltages:
                         logger.debug(
-                            'Voltage/gain mismatch detail (%d of %d whitelisted '
-                            'fluorescence channels): %s',
-                            len(mismatched_voltages), len(fluor_names), mismatched_voltages,
+                            'Voltage/gain mismatch detail beyond %.0f%% (%d of %d whitelisted '
+                            'fluorescence channels; relative change per file): %s',
+                            voltage_tolerance * 100, len(mismatched_voltages), len(fluor_names),
+                            mismatched_voltages,
+                        )
+                        _flagged_files = sorted({sp for f in mismatched_voltages.values() for sp in f})
+                        _reference_label = 'the single-stain controls' if _controls else 'the median of all files'
+                        _ref_dates = sorted({all_sample_instrument[sp][2] for sp in _reference_files} - {None})
+                        _flagged_dates = sorted({all_sample_instrument[sp][2] for sp in _flagged_files} - {None})
+                        _date_line = (
+                            f'Reference acquired {", ".join(_ref_dates)}; differing files acquired '
+                            f'{", ".join(_flagged_dates)}.\n'
+                            if _ref_dates and _flagged_dates else ''
                         )
                         voltage_mismatch_note = (
-                            f'Voltage/gain mismatch detected across imported files in '
-                            f'{len(mismatched_voltages)} of {len(fluor_names)} critical '
-                            f'fluorescence channel(s).\n'
-                            'Honeychrome does not currently adjust for voltage '
-                            'differences between controls and samples — unmixing '
-                            'accuracy may be affected.'
+                            f'Detector voltage/gain differs from {_reference_label} by more than '
+                            f'{voltage_tolerance:.0%} in {len(mismatched_voltages)} of '
+                            f'{len(fluor_names)} fluorescence channel(s) across '
+                            f'{len(_flagged_files)} file(s) (largest change '
+                            f'{largest_voltage_change:+.1%}).\n'
+                            f'{_date_line}'
+                            'Smaller differences from daily QC are expected and ignored, but '
+                            'Honeychrome does not adjust for settings changes between controls '
+                            'and samples — unmixing accuracy may be affected.'
                         )
                         warnings.warn(voltage_mismatch_note)
+                    elif largest_voltage_change:
+                        logger.info(
+                            'Detector voltage/gain differences across files are within the '
+                            '%.0f%% daily QC tolerance (largest %+.1f%%).',
+                            voltage_tolerance * 100, largest_voltage_change * 100,
+                        )
 
                     # ID7000 files carry no $PnV/$PnG keywords at all, so a
                     # mismatch can never be detected either way — warn
@@ -662,12 +734,14 @@ class ImportFCSController(QObject):
                             f'Event ID channel ID: {self.experiment.settings['raw']['event_id_channel_id']}\n'
                             )
                     # Fold any collected notes (channel mismatch, missing Time channel,
-                    # voltage mismatch, ID7000 voltage-unavailable) into this single
+                    # instrument mismatch, voltage mismatch, ID7000 voltage-unavailable)
+                    # into this single
                     # dialog instead of emitting separately
                     notes = [
                         n for n in (
                             channel_mismatch_note,
                             time_missing_note,
+                            instrument_mismatch_note,
                             voltage_mismatch_note,
                             voltage_unavailable_note,
                         ) if n

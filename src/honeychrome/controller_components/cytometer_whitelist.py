@@ -46,6 +46,7 @@ class _CytParams:
     singlet_y_preference: str      # 'FSC-W' or 'FSC-H'
     scatter_display_ceiling: Optional[dict[str, float]] = None  # per-channel display limit override; None = use PNR
     db_col_bare_names: bool = False  # True when cytometer_database.csv stores this cytometer's detector names WITHOUT the -A/-H/-W suffix (CytoStellar only)
+    voltage_tolerance: float = 0.02  # largest relative $PnV/$PnG difference between files treated as daily QC drift rather than a settings change
 
 
 _CYTOMETER_PARAMS: dict[str, _CytParams] = {
@@ -61,6 +62,7 @@ _CYTOMETER_PARAMS: dict[str, _CytParams] = {
         sat_value = 4194304,
         scatter_extra_pat = ["SSC-B"],
         singlet_y_preference = "FSC-H",
+        voltage_tolerance = 0.10,  # daily QC rescales gains by a few percent to hold signal constant
     ),
 
     "NorthernLights": _CytParams(
@@ -74,6 +76,7 @@ _CYTOMETER_PARAMS: dict[str, _CytParams] = {
         sat_value = 4194304,
         scatter_extra_pat = ["SSC-B"],
         singlet_y_preference = "FSC-H",
+        voltage_tolerance = 0.10,  # daily QC rescales gains by a few percent to hold signal constant
     ),
 
     "ID7000": _CytParams(
@@ -265,6 +268,7 @@ class CytometerInfo:
     scatter_extra_pat: list[str]
     singlet_y_preference: str
     scatter_display_ceiling: dict[str, float]
+    voltage_tolerance: float = 0.02
 
 
 def resolve_cytometer_params(
@@ -323,6 +327,7 @@ def resolve_cytometer_params(
         scatter_extra_pat=matched.scatter_extra_pat,
         singlet_y_preference=matched.singlet_y_preference,
         scatter_display_ceiling=matched.scatter_display_ceiling or {},
+        voltage_tolerance=matched.voltage_tolerance,
     )
 
 
