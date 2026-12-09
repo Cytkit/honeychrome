@@ -315,7 +315,10 @@ Smooth updates
 
 The pair slopes run in a compiled kernel (``bundled_plugins/
 fix_my_unmix_kernel.cpp``, built by ``build_fix_my_unmix_kernel.py``) when it
-is present, else in numpy, with the same results.
+is present, else in numpy, with the same results. Each source's pair slopes
+(``envelope_slopes_indexed``) read the events in place through the kernel
+instead of numpy copies, with numpy's numbers (``pair_kernel``, on by
+default).
 
 Conventions
     * Spectra are fluorophores x detectors, L-inf normalised; raw data are
@@ -363,6 +366,7 @@ def _load_kernel():
 
 _kernel = _load_kernel()
 KERNEL_AVAILABLE = _kernel is not None
+PAIR_KERNEL_AVAILABLE = KERNEL_AVAILABLE and hasattr(_kernel.lib, 'fmu_envelope_source')
 
 _EPS = np.finfo(float).eps
 AF_NAME = 'AF'
@@ -582,6 +586,7 @@ class FixSettings:
     restricted_folds: int = 5               # 'restricted': parts the row's events are split into; each is scored by a fit on the rest
     restricted_min_z: float = 3.0           # 'restricted': fall of the held-out residual a candidate needs, in its standard errors
     use_kernel: bool = True                 # compiled pair slopes when built
+    pair_kernel: bool = True                # each source's pair slopes in the compiled kernel, events read in place
     n_threads: int = 0                      # kernel threads; 0 = all cores
     keep_history: bool = False
     seed: int = 42
@@ -637,6 +642,8 @@ def row_angle(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def _mad(x: np.ndarray, axis=0) -> np.ndarray:
+    if axis == 0 and np.ndim(x) == 2:
+        x, axis = np.ascontiguousarray(np.transpose(x)), 1      # medians along contiguous rows
     med = np.median(x, axis=axis, keepdims=True)
     return 1.4826 * np.median(np.abs(x - med), axis=axis)
 
@@ -763,12 +770,13 @@ def af_trend_slopes(abundance: np.ndarray, af_scale: np.ndarray, tail: float = 0
     amount = np.asarray(af_scale, dtype=np.float64)
     centre = float(np.median(amount))
     x = np.clip(amount, *np.quantile(amount, [tail, 1.0 - tail])) - centre
-    y = np.clip(abundance, np.quantile(abundance, tail, axis=0), np.quantile(abundance, 1.0 - tail, axis=0))
-    y = y - np.median(y, axis=0)
+    y = np.ascontiguousarray(abundance.T)                   # fluorophores x events
+    y = np.clip(y, np.quantile(y, tail, axis=1)[:, None], np.quantile(y, 1.0 - tail, axis=1)[:, None])
+    y = y - np.median(y, axis=1, keepdims=True)
     spread = float(x @ x)
     if not spread > 0:
         return np.zeros(abundance.shape[1]), centre
-    return (x @ y) / spread, centre
+    return (y @ x) / spread, centre
 
 
 def af_directions(af_spectra: np.ndarray, n: int) -> np.ndarray:
@@ -1360,37 +1368,35 @@ def envelope_slopes(x: np.ndarray, Y: np.ndarray, t_source: np.ndarray, T_target
         if top.size >= s.min_bin_negative:
             coverage = neg[:, top].mean(axis=1)
 
-    span = np.zeros(m)
-    for k in range(m):
-        sel = x[neg[k]]
-        span[k] = np.ptp(sel) if sel.size > 1 else 0.0
+    def negative_span() -> np.ndarray:
+        span = np.zeros(m)
+        for k in range(m):
+            sel = x[neg[k]]
+            span[k] = np.ptp(sel) if sel.size > 1 else 0.0
+        return span
 
     out = {'slope': np.full(m, np.nan), 'slope_anchored': slope_t, 'se': np.full(m, np.nan),
            'slope_alt': np.full(m, np.nan), 'disagreement': np.full(m, np.nan), 'coverage': coverage,
-           'n': n_t, 'span': span, 'noise': np.sqrt(np.maximum(neg_var, 0.0)), 'se_fit': se_fit,
+           'n': n_t, 'span': None, 'noise': np.sqrt(np.maximum(neg_var, 0.0)), 'se_fit': se_fit,
            'n_positive': int(pos.sum())}
 
     if pos.sum() < s.min_negative_events or (~pos).sum() < s.min_bin_negative:
+        out['span'] = negative_span()
         return out
     brk = np.unique(np.quantile(x[pos], np.linspace(0.0, 1.0, s.n_levels_pair + 1)))
     if brk.size < 4:
+        out['span'] = negative_span()
         return out
     pos_idx = np.flatnonzero(pos)
     bin_of = _cut_bins(x[pos_idx], brk)
     bins = np.unique(bin_of)
     if bins.size < 5:
+        out['span'] = negative_span()
         return out
     groups = [pos_idx[bin_of == b] for b in bins]
     centre = np.array([np.median(x[g]) for g in groups])
     bin_n = np.array([g.size for g in groups], dtype=np.float64)
     neg_n = np.array([neg[:, g].sum(axis=1) for g in groups], dtype=np.float64)    # (B, m)
-    usable = neg_n >= s.min_bin_negative
-    sd_bin = np.sqrt(np.maximum(np.outer(np.maximum(centre, 0.0), spread_var) + neg_var[None, :], 0.0))
-    z = -norm.ppf([s.envelope_quantile, s.compare_quantile]) if s.spread_addback else np.zeros(2)
-    var_floor = np.maximum(sd_bin ** 2, _EPS)
-    w_env = neg_n / var_floor
-    w_cmp = bin_n[:, None] / var_floor
-
     env_val = np.full((len(groups), m), np.nan)
     med_val = np.empty((len(groups), m))
     corrected = s.disagreement_reference == 'envelope_corrected'
@@ -1402,6 +1408,25 @@ def envelope_slopes(x: np.ndarray, Y: np.ndarray, t_source: np.ndarray, T_target
         if corrected:
             scale_val[b] = _masked_quantile(yg, np.take(neg, g, axis=1), s.envelope_scale_quantile,
                                             s.min_bin_negative)
+    return _envelope_lines(out, centre, bin_n, neg_n, med_val, env_val, scale_val, spread_var, neg_var, slope_t, s)
+
+
+def _envelope_lines(out: dict, centre: np.ndarray, bin_n: np.ndarray, neg_n: np.ndarray, med_val: np.ndarray,
+                    env_val: np.ndarray, scale_val: np.ndarray | None, spread_var: np.ndarray, neg_var: np.ndarray,
+                    slope_t: np.ndarray, s: FixSettings) -> dict:
+    """
+    The binned lines of ``envelope_slopes`` from its per-bin values (bins x
+    targets): the weighted line through each bin's envelope (``slope``,
+    ``se``) and through its median (``slope_alt``), their ``disagreement``
+    and the ``span`` of the bin centres, filled into ``out``.
+    """
+    m = neg_n.shape[1]
+    usable = neg_n >= s.min_bin_negative
+    sd_bin = np.sqrt(np.maximum(np.outer(np.maximum(centre, 0.0), spread_var) + neg_var[None, :], 0.0))
+    z = -norm.ppf([s.envelope_quantile, s.compare_quantile]) if s.spread_addback else np.zeros(2)
+    var_floor = np.maximum(sd_bin ** 2, _EPS)
+    w_env = neg_n / var_floor
+    w_cmp = bin_n[:, None] / var_floor
 
     def fit(value, weight):
         slope = np.full(m, np.nan)
@@ -1428,6 +1453,117 @@ def envelope_slopes(x: np.ndarray, Y: np.ndarray, t_source: np.ndarray, T_target
     out['disagreement'] = np.abs(ref_slope - cmp_slope) / (np.abs(ref_slope) + np.abs(cmp_slope) + _EPS)
     out['span'] = np.full(m, centre.max() - centre.min())
     return out
+
+
+def envelope_slopes_indexed(u_t: np.ndarray, tm_t: np.ndarray, ntm_t: np.ndarray | None, t_clear_t: np.ndarray,
+                            src: int, chans: list, spread_var: np.ndarray, neg_var: np.ndarray,
+                            source_mask: np.ndarray | None, start: np.ndarray, rng, s: FixSettings) -> dict | None:
+    """
+    ``envelope_slopes`` of fluorophore ``src`` into the channels ``chans``,
+    from the fluorophores x events arrays of abundances (``u_t``), upper and
+    lower per-event boundaries (``tm_t``, ``ntm_t``) and clearly-positive
+    boundaries (``t_clear_t``). With ``pair_kernel`` and the compiled kernel
+    built, the events are read where they are: the choices that depend only
+    on the source (events dropped as another fluorophore's, the anchored
+    subsamples drawn with the same generator, the brightest third, the
+    quantile bins and their centres) are made here and the per-target work
+    runs in the kernel, with the same results. Otherwise ``envelope_slopes``
+    runs on copies of the channels.
+    """
+    if not (s.pair_kernel and PAIR_KERNEL_AVAILABLE):
+        return envelope_slopes(u_t[src], u_t[chans].T, t_clear_t[src], tm_t[chans].T, spread_var, neg_var,
+                               source_mask, start, rng, s, None if ntm_t is None else ntm_t[chans].T)
+    m = len(chans)
+    x, t_source = u_t[src], t_clear_t[src]
+    keep = None
+    if source_mask is not None:
+        keep = np.flatnonzero(source_mask | (x <= t_source))
+        x, t_source = x[keep], t_source[keep]
+
+    def events(local: np.ndarray) -> np.ndarray:
+        """Columns of the event arrays from positions among the kept events."""
+        return np.ascontiguousarray(local if keep is None else keep[local], dtype=np.int64)
+
+    n = len(x)
+    if n < s.min_negative_events:
+        return None
+
+    # anchored_slopes' choice of events, with its generator
+    seed = int(rng.integers(0, 2 ** 31 - 1))
+    anchor_rng = np.random.default_rng(seed)
+    floor = max(int(s.min_bin_negative), 3)
+    pos = x > t_source
+    bright, bulk = np.flatnonzero(pos), np.flatnonzero(~pos)
+    if m == 0 or bright.size < floor or bulk.size < floor:
+        bright = bulk = np.empty(0, dtype=np.int64)
+    else:
+        if bulk.size > s.max_truncated_events:
+            bulk = np.sort(anchor_rng.choice(bulk, int(s.max_truncated_events), replace=False))
+        if bright.size > s.max_truncated_events:
+            bright = np.sort(anchor_rng.choice(bright, int(s.max_truncated_events), replace=False))
+
+    n_pos = int(pos.sum())
+    top = np.empty(0, dtype=np.int64)
+    if n_pos >= s.min_bin_negative:
+        pos_local = np.flatnonzero(pos)
+        cut = np.quantile(x[pos_local], 2.0 / 3.0)
+        top = pos_local[x[pos_local] >= cut]
+        if top.size < s.min_bin_negative:
+            top = np.empty(0, dtype=np.int64)
+
+    groups, centre = [], None
+    binned = not (n_pos < s.min_negative_events or (~pos).sum() < s.min_bin_negative)
+    if binned:
+        brk = np.unique(np.quantile(x[pos], np.linspace(0.0, 1.0, s.n_levels_pair + 1)))
+        binned = brk.size >= 4
+    if binned:
+        pos_idx = np.flatnonzero(pos)
+        bin_of = _cut_bins(x[pos_idx], brk)
+        bins = np.unique(bin_of)
+        binned = bins.size >= 5
+    if binned:
+        groups = [pos_idx[bin_of == b] for b in bins]
+        centre = np.array([np.median(x[g]) for g in groups])
+    span_events = events(np.arange(n)) if not binned else np.empty(0, dtype=np.int64)
+
+    corrected = s.disagreement_reference == 'envelope_corrected'
+    n_bins = len(groups)
+    bin_events = events(np.concatenate(groups)) if groups else np.empty(0, dtype=np.int64)
+    bin_offsets = np.concatenate([[0], np.cumsum([g.size for g in groups])]).astype(np.int64)
+    chans_c = np.asarray(chans, dtype=np.int64)
+    bright_c, bulk_c, top_c = events(bright), events(bulk), events(top)
+    start_c = np.ascontiguousarray(start, dtype=np.float64)
+    slope_t, se_fit = np.empty(m), np.empty(m)
+    n_t = np.empty(m, dtype=np.int32)
+    coverage, span = np.ones(m), np.zeros(m)
+    neg_n, med_val, env_val = (np.empty((n_bins, m)) for _ in range(3))
+    scale_val = np.full((n_bins, m), np.nan)
+    ffi, lib = _kernel.ffi, _kernel.lib
+
+    def ptr(kind, a):
+        return ffi.NULL if a is None else ffi.cast(kind, a.ctypes.data)
+
+    lib.fmu_envelope_source(
+        ptr('double *', u_t), ptr('double *', tm_t), ptr('double *', ntm_t), int(u_t.shape[1]), int(src),
+        ptr('int64_t *', chans_c), int(m), ptr('int64_t *', bright_c), int(len(bright_c)),
+        ptr('int64_t *', bulk_c), int(len(bulk_c)), ptr('double *', start_c), float(s.max_coefficient),
+        int(s.max_mask_passes), float(s.mask_tolerance), int(floor), float(s.huber_k), int(s.huber_max_iter),
+        float(s.huber_tol), ptr('int64_t *', top_c), int(len(top_c)), ptr('int64_t *', bin_events),
+        ptr('int64_t *', bin_offsets), int(n_bins), float(s.compare_quantile), float(s.envelope_quantile),
+        float(s.envelope_scale_quantile), int(corrected), int(s.min_bin_negative), ptr('int64_t *', span_events),
+        int(len(span_events)), int(s.n_threads), ptr('double *', slope_t), ptr('int *', n_t),
+        ptr('double *', se_fit), ptr('double *', coverage), ptr('double *', span), ptr('double *', neg_n),
+        ptr('double *', med_val), ptr('double *', env_val), ptr('double *', scale_val))
+
+    out = {'slope': np.full(m, np.nan), 'slope_anchored': slope_t, 'se': np.full(m, np.nan),
+           'slope_alt': np.full(m, np.nan), 'disagreement': np.full(m, np.nan), 'coverage': coverage,
+           'n': n_t.astype(np.int64), 'span': span, 'noise': np.sqrt(np.maximum(neg_var, 0.0)), 'se_fit': se_fit,
+           'n_positive': n_pos}
+    if not binned:
+        return out
+    bin_n = np.array([g.size for g in groups], dtype=np.float64)
+    return _envelope_lines(out, centre, bin_n, neg_n, med_val, env_val, scale_val if corrected else None,
+                           spread_var, neg_var, slope_t, s)
 
 
 def _masked_quantile(values: np.ndarray, mask: np.ndarray, q: float, min_count: int) -> np.ndarray:
@@ -1551,11 +1687,20 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
     n_fluor = u.shape[1]
     rngs = rng if isinstance(rng, (list, tuple)) else [rng] * n_fluor
     out = np.zeros((n_fluor, n_fluor))
+    u_t = np.ascontiguousarray(u.T)                         # fluorophores x events
+    tm_t = np.ascontiguousarray(tm.T)
+    if warm is not None:
+        # every target's lift from the other sources' slopes, in one product
+        warm_off = np.array(warm, dtype=np.float64)
+        np.fill_diagonal(warm_off, 0.0)
+        lifted_all = np.ascontiguousarray((u @ warm_off).T)
+    coefficients = np.zeros(n_fluor)
     for t in range(n_fluor):
         rng = rngs[t]
         sources = np.array([k for k in range(n_fluor) if k != t])
-        lifted = 0.0 if warm is None else u[:, sources] @ warm[sources, t]
-        neg = np.flatnonzero(u[:, t] - lifted <= tm[:, t])
+        lifted = 0.0 if warm is None else lifted_all[t]
+        neg_mask = u_t[t] - lifted <= tm_t[t]
+        neg = np.flatnonzero(neg_mask)
         if neg.size < s.min_negative_events:
             continue
         beta = None
@@ -1566,17 +1711,20 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
             b[np.abs(b) < s.glasso_tolerance] = 0.0
             b[np.abs(b) > s.max_coefficient] = 0.0
             beta = b
-            nxt = np.flatnonzero((u[:, t] - u[:, sources] @ b) <= tm[:, t])
-            if nxt.size < s.min_negative_events:
+            coefficients[:] = 0.0
+            coefficients[sources] = b
+            nxt_mask = u_t[t] - u @ coefficients <= tm_t[t]
+            if np.count_nonzero(nxt_mask) < s.min_negative_events:
                 break
-            moved = np.setxor1d(neg, nxt, assume_unique=True).size
+            moved = np.count_nonzero(neg_mask ^ nxt_mask)
             settled = moved / max(neg.size, 1) <= s.mask_tolerance
-            neg = nxt
+            neg_mask = nxt_mask
+            neg = np.flatnonzero(nxt_mask)
             if settled:
                 break
         noise = np.sqrt(max(float(neg_var[t]), 0.0))
         for k in np.flatnonzero(beta):
-            span = float(np.ptp(u[neg, sources[k]])) if neg.size > 1 else 0.0
+            span = float(np.ptp(u_t[sources[k], neg])) if neg.size > 1 else 0.0
             if not (span > s.min_span * abs(thresholds[sources[k]]) and abs(beta[k]) * span >= s.min_rise * noise):
                 beta[k] = 0.0
         out[sources, t] = beta
@@ -1877,8 +2025,9 @@ def _thresholds(unstained_comp: np.ndarray, s: FixSettings) -> tuple[np.ndarray,
     ``max_hypernegative_frac`` or the hypernegative check takes the trust of
     correct coefficients.
     """
-    upper = s.unstained_margin * np.quantile(unstained_comp, s.unstained_threshold, axis=0)
-    lower = s.unstained_margin * np.quantile(unstained_comp, 1.0 - s.lower_unstained_threshold, axis=0)
+    by_fluor = np.ascontiguousarray(np.transpose(unstained_comp))
+    upper = s.unstained_margin * np.quantile(by_fluor, s.unstained_threshold, axis=1)
+    lower = s.unstained_margin * np.quantile(by_fluor, 1.0 - s.lower_unstained_threshold, axis=1)
     return upper, lower
 
 
@@ -2237,6 +2386,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
         u_t = np.ascontiguousarray(u.T)                     # channels x events
         tm_t = np.ascontiguousarray(tm.T)
         ntm_t = np.ascontiguousarray(ntm.T)
+        t_clear_t = np.ascontiguousarray(t_clear.T)
         for src in range(n_fluor):
             chans = [c for c in range(n_fluor) if c != src and not excluded[c]]
             w_src = 0.0 if fixed[src] else float(evidence['weight'][src])
@@ -2257,10 +2407,9 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             est = None
             if w_src > 0:
                 spread_var = np.zeros(len(chans)) if spread_fl is None else spread_fl[src, chans]
-                est = envelope_slopes(u[:, src], u_t[chans].T, t_clear[:, src], tm_t[chans].T, spread_var,
-                                      neg_var[chans], None if dominant is None else dominant == src,
-                                      slope_warm[src, chans],
-                                      slope_rngs[src] if s.seed_streams else slope_rngs, s, ntm_t[chans].T)
+                est = envelope_slopes_indexed(u_t, tm_t, ntm_t, t_clear_t, src, chans, spread_var, neg_var[chans],
+                                              None if dominant is None else dominant == src, slope_warm[src, chans],
+                                              slope_rngs[src] if s.seed_streams else slope_rngs, s)
             line_of = {}
             if est is not None and s.line_start == 'refused':
                 refused = [ci for ci in range(len(chans)) if not np.isfinite(est['slope_anchored'][ci])
@@ -2283,10 +2432,10 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                                  and on_line >= s.line_min_share and at_zero <= s.line_zero_ratio * on_line)
                 if started:
                     sub = [chans[ci] for ci in started]
-                    again = envelope_slopes(u[:, src], u_t[sub].T, t_clear[:, src], tm_t[sub].T, spread_var[started],
-                                            neg_var[sub], None if dominant is None else dominant == src,
-                                            np.array([line_of[ci][0] for ci in started]),
-                                            np.random.default_rng([s.seed, _STREAM_LINE, src, it]), s, ntm_t[sub].T)
+                    again = envelope_slopes_indexed(u_t, tm_t, ntm_t, t_clear_t, src, sub, spread_var[started],
+                                                    neg_var[sub], None if dominant is None else dominant == src,
+                                                    np.array([line_of[ci][0] for ci in started]),
+                                                    np.random.default_rng([s.seed, _STREAM_LINE, src, it]), s)
                     if again is not None:
                         for key in ('slope', 'slope_anchored', 'se', 'slope_alt', 'disagreement', 'coverage', 'n',
                                     'span', 'noise', 'se_fit'):
@@ -2418,7 +2567,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
         upos = np.maximum(u, 0.0)
         frac_range = max(s.max_hypernegative_frac - s.min_hypernegative_frac, _EPS)
         for src, ch, r in candidates:
-            source_pos = u[:, src] > t_clear[:, src]
+            source_pos = u_t[src] > t_clear_t[src]
             if s.hypernegative_dominant and dominant is not None:
                 # an event another fluorophore dominates reads positive for the source only through
                 # that fluorophore's error, and removing the source's slope pushes it below zero
