@@ -1329,7 +1329,8 @@ class EnrichmentTab(QWidget):
                  lambda: fp.make_state_network_figure(block, comp, st.pval_threshold,
                                                       _is_dark()))):
             try:
-                self.fig_tabs.addTab(self._figure_widget(make(), f"{title} — {comp}", key), tab)
+                self.fig_tabs.addTab(self._figure_widget(make(), f"{title} — {comp}", key,
+                                                         make=make), tab)
             except Exception as exc:
                 log.exception("%s figure failed", title)
                 self.fig_tabs.addTab(QLabel(f"{title} failed: {exc}"), tab)
@@ -1352,8 +1353,12 @@ class EnrichmentTab(QWidget):
                    for i, g in enumerate(st.group_names)}
         try:
             view = ag_coherence.pair_view(block, comp, s1, s2)
-            fig = fp.make_state_pair_figure(view, s1, s2, comp, groups, _is_dark(), colours)
-            widget = self._figure_widget(fig, f"{s1} and {s2} — {comp}", 'enrichment_state_pair')
+
+            def make_pair():
+                return fp.make_state_pair_figure(view, s1, s2, comp, groups, _is_dark(), colours)
+
+            widget = self._figure_widget(make_pair(), f"{s1} and {s2} — {comp}",
+                                         'enrichment_state_pair', make=make_pair)
         except Exception as exc:
             log.exception("state pair figure failed")
             widget = QLabel(f"State pair failed: {exc}")

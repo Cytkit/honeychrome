@@ -163,6 +163,7 @@ from honeychrome.view_components.ordered_multi_sample_picker import OrderedMulti
 from honeychrome.view_components.copyable_table_widget import CopyableTableWidget
 from honeychrome.view_components.help_toggle_widget import HelpToggleWidget
 from honeychrome.view_components.side_tab_widget import SideTabWidget
+from honeychrome.view_components.figure_dock import FigureDock
 from honeychrome.view_components.focus_mode import mark_focus_chrome
 from honeychrome.view_components.scalable_figure_widget import (
     figure_toolbar, report_saved, results_folder, save_figure, start_path,
@@ -8311,14 +8312,16 @@ class GroupsStatsTab(QWidget):
         QTimer.singleShot(0, self._scroll_to_results_tabs)
 
     def eventFilter(self, obj, event):
-        if obj is self._outer_scroll.viewport() and event.type() == QEvent.Type.Resize:
+        if (obj is self._outer_scroll.viewport() and event.type() == QEvent.Type.Resize
+                and self.isAncestorOf(self._results_tabs)):
             self._results_tabs.setMinimumHeight(max(RESULTS_MIN_HEIGHT, event.size().height()))
         return super().eventFilter(obj, event)
 
     def _scroll_to_results_tabs(self):
-        """Scroll the Stats page so the results tab bar is at the top."""
+        """Scroll the Stats page so the results tab bar is at the top
+        (unless the results are in the separate figure window)."""
         content = self._outer_scroll.widget()
-        if content is None:
+        if content is None or not content.isAncestorOf(self._results_tabs):
             return
         y = self._results_tabs.mapTo(content, self._results_tabs.rect().topLeft()).y()
         self._outer_scroll.verticalScrollBar().setValue(y)
@@ -15447,6 +15450,9 @@ class PluginWidget(QWidget):
         self.transform_tab = TransformTab(self.state, bus, controller)
         self.groups_stats_tab = GroupsStatsTab(self.state, bus, controller)
         self.groups_stats_tab.results_computed.connect(self.save_state)
+        # The Stats figures can move to a separate window.
+        self.figure_dock = FigureDock(self, 'honeycluster', f"{plugin_name} figures", bus=bus)
+        self.figure_dock.add(self.groups_stats_tab._results_tabs, "Stats")
         self.workspace_tab = WorkspaceTab(self.state, bus, controller)
         self.cluster_annotation_tab = ClusterAnnotationTab(self.state, bus, controller)
         self.gating_confirmation_tab = drc_gating_confirmation.GatingConfirmationTab(

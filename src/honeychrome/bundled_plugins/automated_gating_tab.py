@@ -125,6 +125,7 @@ from ag_widgets import (  # noqa: E402
     text_matches,
 )
 from honeychrome.view_components.side_tab_widget import SideTabWidget  # noqa: E402
+from honeychrome.view_components.figure_dock import FigureDock  # noqa: E402
 from honeychrome.view_components.focus_mode import mark_focus_chrome  # noqa: E402
 
 log = ag_core.get_logger(__name__)
@@ -2939,8 +2940,11 @@ class ResultsTab(QWidget):
         self.sb_min_events = QSpinBox()
         self.sb_min_events.setRange(1, 1_000_000)
         self.sb_min_events.setToolTip(
-            "A population's marker medians are tested only when it has at least this many "
-            "events in every sample compared.")
+            "A sample's marker medians for a population are used only when the population "
+            "has at least this many events there. The population is tested only when its "
+            "median event count across samples is at least "
+            f"{ag_results.DEFAULT_MIN_MEDIAN_MARKER_EVENTS} and at least "
+            f"{ag_results.MIN_SAMPLES_PER_GROUP} samples of every group pass.")
         self.sb_min_parent = QSpinBox()
         self.sb_min_parent.setRange(0, 1_000_000)
         self.sb_min_parent.setToolTip(
@@ -5704,7 +5708,9 @@ class ResultsTab(QWidget):
                 f"  Frequency/count threshold: {st.fc_threshold}; marker threshold: {st.marker_threshold}",
                 f"  Frequencies relative to stats parent where defined: {st.use_stats_parent}",
                 f"  Gating markers left out of marker tests: {st.exclude_gating_markers}; "
-                f"min. events: {st.min_marker_events}",
+                f"min. events: {st.min_marker_events}; min. median events per sample: "
+                f"{ag_results.DEFAULT_MIN_MEDIAN_MARKER_EVENTS}; min. measured samples per "
+                f"group: {ag_results.MIN_SAMPLES_PER_GROUP}",
                 f"  Marker medians tested population first: {st.markers_population_first}",
                 f"  Flagged samples left out: {st.exclude_flagged}",
             ]
@@ -6085,6 +6091,10 @@ class PluginWidget(QWidget):
             antigens_fn=lambda: _antigen_map(self.controller),
             experiment_dir_fn=lambda: str(self._loaded_experiment_dir or ''),
             trend_fn=self.results_tab.trend_enrichment_inputs)
+        # The Results and Enrichment figures can move to one separate window.
+        self.figure_dock = FigureDock(self, 'automated_gating', f"{plugin_name} figures", bus=bus)
+        self.figure_dock.add(self.results_tab.figures_tabs, "Figures")
+        self.figure_dock.add(self.enrichment_tab.fig_tabs, "Enrichment")
         self.inner_tabs.addTab(self.run_tab, "Run", 'player-play')
         self.inner_tabs.addTab(self.results_tab, "Results", 'table')
         self.inner_tabs.addTab(self.enrichment_tab, "Enrichment", 'sparkles')
