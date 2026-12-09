@@ -50,7 +50,8 @@ __all__ = [
     'without_axis',
     'default_reference', 'split_steps', 'conversion_evidence', 'evidence_axes',
     'reference_algorithm', 'proposed_definition', 'apply_conversion', 'default_source_axes',
-    'SLOPED_EDGE_MIN', 'SLOPED_EDGE_MONOTONE', 'sloped_edge_channels',
+    'SLOPED_EDGE_MIN', 'SLOPED_EDGE_MONOTONE', 'sloped_edge_channels', 'diagonal_axis_dropped',
+    'RARE_POSITIVE_FRACTION',
 ]
 
 ROOT = ('', 'root')
@@ -83,6 +84,10 @@ OVERLAP_SAME_AS_ANCESTOR = 0.9
 SLOPED_EDGE_MIN = 0.05
 SLOPED_EDGE_MONOTONE = 0.8
 _SLOPED_EDGE_ROWS = 25
+# A sloped threshold is proposed with the rare-population negatives
+# (ag_core.SLOPE_NEGATIVES_RARE) when the shapes as drawn hold less than
+# this share of the parent on the positive side.
+RARE_POSITIVE_FRACTION = 0.02
 
 
 def reference_boundaries(gate_defs: list[dict], trained: dict | None) -> dict:
@@ -638,6 +643,48 @@ def separating_axis_dropped(gate_def: dict, parent: np.ndarray, index: dict) -> 
     return axis if cuts[axis] <= SEPARATES_MIN else None
 
 
+def diagonal_axis_dropped(gate_def: dict) -> str | None:
+    """The axis of a single-shape 2dsep gate whose cut is the same leaning
+    edge as the other axis's, or None.
+
+    A shape drawn below a diagonal stream (Spike+ cells under a stream of
+    CD57 spillover, say, drawn as x+y-) has one leaning edge, which is the
+    separating edge of both axes: the lowest crossing on x at each height and
+    the highest on y at each column trace the same line. Such a gate is one
+    sloped separation, not two cuts: the axis whose population lies below
+    (sign '-') is dropped and the other separates, drawn against it. When
+    both or neither side is '-', None."""
+    template = gate_def.get('template') or {}
+    if gate_def.get('gate_type') != '2dsep' or len(template) != 1 \
+            or not ag_core.is_shape_boundary(template):
+        return None
+    pop, entry = next(iter(template.items()))
+    chx, chy = gate_def.get('gate_marker_x'), gate_def.get('gate_marker_y')
+    chans = [c for c in entry.get('shape_channels') or [] if c]
+    if len(chans) != 2 or set(chans) != {chx, chy} or chx == chy:
+        return None
+    if sloped_edge_channels(gate_def) != {chx, chy}:
+        return None
+    region = ag_core.population_regions(gate_def).get(pop)
+    signs = {a: ag_core.region_sign(region, a) for a in ('x', 'y')}
+    if sorted(str(v) for v in signs.values()) != ['+', '-']:
+        return None
+    coords = np.asarray(entry.get('boundary') or [], dtype=float)
+    kx, ky = chans.index(chx), chans.index(chy)
+    ys, x_edge = _separating_edge(coords, kx, signs['x'])
+    xs, y_edge = _separating_edge(coords, ky, signs['y'])
+    if len(ys) < 2 or len(xs) < 2:
+        return None
+    order = np.argsort(ys)
+    inside = (y_edge >= ys.min()) & (y_edge <= ys.max())
+    if inside.sum() < 2:
+        return None
+    gap = np.abs(np.interp(y_edge[inside], ys[order], x_edge[order]) - xs[inside])
+    if float(np.mean(gap <= SLOPED_EDGE_MIN)) < 0.5:
+        return None
+    return 'x' if signs['x'] == '-' else 'y'
+
+
 def without_axis(gate_def: dict, axis: str) -> dict:
     """Copy of a 2dsep gate as a 1dsep gate separating on its other axis,
     drawn against the dropped one on the same plot axes. Populations keep
@@ -858,6 +905,8 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
         return evidence
     definition = gate_def
     drop = separating_axis_dropped(gate_def, parent, index)
+    if drop is None:
+        drop = diagonal_axis_dropped(gate_def)
     if drop is not None:
         try:
             definition = without_axis(gate_def, drop)
@@ -1083,6 +1132,10 @@ def proposed_definition(gate_def: dict, recommendation: str | None = None,
         for axis in ag_core.threshold_axes(out):
             if ag_core.axis_channel(out, axis) in leaning and ag_core.condition_channel(out, axis):
                 gp.setdefault(ag_core.boundary_shape_key(out, axis), ag_core.BOUNDARY_SLOPED)
+        sloped = ag_core.sloped_axes(out)
+        shares = [(evidence.get('positive') or {}).get(a) for a in sloped]
+        if sloped and None not in shares and max(shares) < RARE_POSITIVE_FRACTION:
+            gp.setdefault('slope_negatives', ag_core.SLOPE_NEGATIVES_RARE)
     return out
 
 
@@ -1207,7 +1260,7 @@ def split_2dsep(gate_defs: list[dict], gate_name: str, steps: list[dict],
             p['threshold_factor'] = factor
         if params.get(f'boundary_shape_{axis}'):
             p['boundary_shape'] = params[f'boundary_shape_{axis}']
-        for key in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_quantile'):
+        for key in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_negatives'):
             if key in params:
                 p[key] = params[key]
         return p
@@ -1404,7 +1457,7 @@ SYNC_PARAM_KEYS = (
     'mixture_cut', 'mixture_cut_x', 'mixture_cut_y',
     'threshold_factor', 'threshold_factor_x', 'threshold_factor_y',
     'boundary_shape', 'boundary_shape_x', 'boundary_shape_y', 'slope_slices', 'slope_min_events',
-    'slope_body', 'slope_quantile',
+    'slope_body', 'slope_negatives',
 )
 
 

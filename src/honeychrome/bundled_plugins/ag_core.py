@@ -189,6 +189,14 @@ SCALE_TOP = 1.0                      # top of scale on the display scale (the in
 DEFAULT_DEBRIS_VALLEY_MAX = 0.5      # debris cut: highest valley density, fraction of the lower peak
 # Tail fraction of kde_min's fallback when the density has a single peak.
 KDE_MIN_FALLBACK_TAIL = 0.01
+# The tail algorithm takes as the negative population the tallest density
+# peak in the lower TAIL_PEAK_WINDOW of the values' range (after the
+# axis_lo/axis_hi crop), so a positive population larger than the negatives
+# (CD4 T cells outnumbering CD8 and DN cells on CD4) is not mirrored instead.
+# A peak counts when its density reaches TAIL_PEAK_MIN of the highest; with
+# none in that window, the highest density is the negatives' peak.
+TAIL_PEAK_WINDOW = 0.5
+TAIL_PEAK_MIN = 0.05
 MODE_FIXED = 'fixed'
 MODE_RECALCULATE = 'recalculate'
 APPLICATION_MODES = (MODE_FIXED, MODE_RECALCULATE)
@@ -212,18 +220,42 @@ SLOPED_SHAPES = frozenset({BOUNDARY_SLOPED})
 # 1 − DEFAULT_SLOPE_BODY (gate_param 'slope_body'), in DEFAULT_SLOPE_SLICES
 # slices of equal width ('slope_slices'), each with at least
 # DEFAULT_SLOPE_MIN_EVENTS negative events ('slope_min_events'); at least
-# SLOPE_MIN_SLICES slices are needed. The edge is the DEFAULT_SLOPE_QUANTILE
-# quantile of each slice's negatives ('slope_quantile').
+# SLOPE_MIN_SLICES slices are needed. The edge is the tail fraction quantile
+# of each slice's negatives (gate_param 'tail_fraction', per axis on a 2dsep
+# gate; default DEFAULT_TAIL_FRACTION), whatever the gate's algorithm.
 DEFAULT_SLOPE_BODY = 0.02
 DEFAULT_SLOPE_SLICES = 20
 DEFAULT_SLOPE_MIN_EVENTS = 50
-DEFAULT_SLOPE_QUANTILE = 0.001
 SLOPE_MIN_SLICES = 4
 # The traced edge is smoothed by LOWESS over this fraction of the slices,
 # extended past each end of the main body by SLOPE_EXTEND of its width along
 # its end slope, and held flat (capped) beyond that.
 SLOPE_SMOOTH_FRACTION = 0.5
 SLOPE_EXTEND = 0.05
+# Which events are the negatives traced (gate_param 'slope_negatives'):
+# SLOPE_NEGATIVES_MAIN, the population below the straight threshold; or
+# SLOPE_NEGATIVES_RARE, for positives too rare to form a population of
+# their own, every population with a density peak in a slice, of which the
+# one furthest up the separation channel is traced (a spillover stream
+# drifting beside the main population counts as negative). A peak counts
+# when its density reaches SLOPE_RARE_PEAK of the slice's highest peak.
+# The rare-population boundary is never inside that population's own upper
+# edge, so a stream that trails further up than down stays negative; that
+# upper edge is looked for no further from the peak than SLOPE_RARE_SKEW
+# times the mirrored edge's distance, so a rare positive event beside the
+# stream is not taken for its edge. Above
+# its top knot on the other channel it closes off: a step to
+# SLOPE_CLOSE_MARGIN of the separation channel's axis span past its upper
+# limit, so the positive side ends in a horizontal edge there (as a gate
+# drawn under a diagonal stream does) instead of running on as a vertical
+# line beside the stream's brightest, most variable end.
+SLOPE_NEGATIVES_MAIN = 'main'
+SLOPE_NEGATIVES_RARE = 'rare'
+SLOPE_NEGATIVES = (SLOPE_NEGATIVES_MAIN, SLOPE_NEGATIVES_RARE)
+DEFAULT_SLOPE_NEGATIVES = SLOPE_NEGATIVES_MAIN
+SLOPE_RARE_PEAK = 0.05
+SLOPE_CLOSE_MARGIN = 0.05
+SLOPE_RARE_SKEW = 2.0
 # Points along a sloped threshold when it is drawn or exported.
 CURVE_POINTS = 64
 # Exported polygons of sloped thresholds reach this many axis spans past the
@@ -887,18 +919,39 @@ def kde_mode(x: np.ndarray) -> float:
     return float(grid[int(np.argmax(density))])
 
 
+def negative_peak(x: np.ndarray) -> float:
+    """Location of the tallest density peak in the lower TAIL_PEAK_WINDOW of
+    the range of *x*: the negative population's peak for the tail
+    algorithm. Peaks below TAIL_PEAK_MIN of the highest density do not
+    count; with none there, the highest density (as kde_mode)."""
+    from scipy.signal import find_peaks
+    x = np.asarray(x, dtype=float)
+    if len(x) < 3 or float(x.max()) == float(x.min()):
+        return float(np.median(x)) if len(x) else 0.0
+    grid, density = _kde_grid(x)
+    cut = float(x.min()) + TAIL_PEAK_WINDOW * (float(x.max()) - float(x.min()))
+    peaks, _ = find_peaks(density)
+    peaks = peaks[(grid[peaks] <= cut)
+                  & (density[peaks] >= TAIL_PEAK_MIN * float(density.max()))]
+    if not len(peaks):
+        return float(grid[int(np.argmax(density))])
+    return float(grid[int(peaks[np.argmax(density[peaks])])])
+
+
 def threshold_tail(x: np.ndarray, tail_fraction: float = DEFAULT_TAIL_FRACTION) -> float:
     """Upper tail of the negative population, assuming it is symmetric.
 
-    The events below the density mode are mirrored about the mode to
-    estimate the whole negative population; the threshold is that
-    population's ``1 − tail_fraction`` quantile, i.e.
-    ``2·mode − quantile(lower half, 2·tail_fraction)``.
+    The negative population's peak is the tallest density peak in the
+    lower half of the values' range (negative_peak, TAIL_PEAK_WINDOW). The
+    events below it are mirrored about it to estimate the whole negative
+    population; the threshold is that population's ``1 − tail_fraction``
+    quantile, i.e. ``2·peak − quantile(events below the peak,
+    2·tail_fraction)``.
     """
     x = np.asarray(x, dtype=float)
     if len(x) < MIN_EVENTS:
         return float(np.median(x)) if len(x) else 0.0
-    mode = kde_mode(x)
+    mode = negative_peak(x)
     lower = x[x <= mode]
     if len(lower) < 5:
         return float(np.quantile(x, 1 - tail_fraction))
@@ -1151,14 +1204,31 @@ def fit_sloped_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
        2% to 98%), cut into ``slope_slices`` slices of equal width (default
        DEFAULT_SLOPE_SLICES). In each slice with at least
        ``slope_min_events`` negative events (default
-       DEFAULT_SLOPE_MIN_EVENTS) the lower edge is the ``slope_quantile``
-       quantile of the negatives (default DEFAULT_SLOPE_QUANTILE).
+       DEFAULT_SLOPE_MIN_EVENTS) the lower edge is the ``tail_fraction``
+       quantile of the negatives (default DEFAULT_TAIL_FRACTION), the same
+       fraction the ``tail`` algorithm leaves beyond its threshold.
     3. The traced edge is smoothed by LOWESS (a running local straight-line
        fit, over SLOPE_SMOOTH_FRACTION of the slices), extended past each
        end of the main body by SLOPE_EXTEND of its width along its end
        slope, and held flat beyond that.
     4. The edge is mirrored about the negatives' density peak:
        boundary = 2 × peak − edge.
+
+    With ``slope_negatives`` SLOPE_NEGATIVES_RARE (for positives too rare
+    to form a population of their own, such as antigen-specific T cells
+    beside a stream of spillover from a bright marker on the other channel)
+    steps 1 and 4 change: the main body and slices are taken over all
+    events, and in each slice the negatives are the population of the
+    highest density peak furthest up the separation channel (peaks below
+    SLOPE_RARE_PEAK of the slice's highest are ignored). Its lower edge is
+    the 2 × ``tail_fraction`` quantile of its events between the density
+    valley on its left and its peak (the lower half of a population, so the
+    same edge as ``tail_fraction`` of the whole), mirrored about that
+    slice's own peak. Where the population trails further up than down (as
+    a spillover stream does, wider on its bright side), its own upper edge
+    is used instead: the 1 − 2 × ``tail_fraction`` quantile of its events
+    between its peak and the first density dip above it. That line is then
+    smoothed and extended as in step 3.
 
     *shape* and *cond_limits* are accepted for the caller's convenience;
     the boundary is flat beyond its knots whatever the display limits. The
@@ -1179,25 +1249,36 @@ def fit_sloped_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
              "was used")
     if len(v) < SLOPE_MIN_SLICES * min_events:
         return None, short
-    calc = crop_to_region(v, float(params.get('axis_lo', default_axis_lo(algorithm))),
-                          float(params.get('axis_hi', 0.99)))
-    t0 = float(compute_threshold(calc if len(calc) >= MIN_EVENTS else v, algorithm, params))
-    neg = v < t0
-    vn, cn = v[neg], c[neg]
-    if len(vn) < SLOPE_MIN_SLICES * min_events:
-        return None, short
+    rare = params.get('slope_negatives', DEFAULT_SLOPE_NEGATIVES) == SLOPE_NEGATIVES_RARE
+    if rare:
+        vn, cn = v, c
+    else:
+        calc = crop_to_region(v, float(params.get('axis_lo', default_axis_lo(algorithm))),
+                              float(params.get('axis_hi', 0.99)))
+        t0 = float(compute_threshold(calc if len(calc) >= MIN_EVENTS else v, algorithm, params))
+        neg = v < t0
+        vn, cn = v[neg], c[neg]
+        if len(vn) < SLOPE_MIN_SLICES * min_events:
+            return None, short
     body = min(max(float(params.get('slope_body', DEFAULT_SLOPE_BODY)), 0.0), 0.45)
     lo, hi = (float(x) for x in np.quantile(cn, [body, 1.0 - body]))
     if not hi > lo:
         return None, ("the negative population does not spread along the other channel; "
                       "a straight threshold was used")
-    q = min(max(float(params.get('slope_quantile', DEFAULT_SLOPE_QUANTILE)), 0.0), 0.5)
+    q = min(max(float(params.get('tail_fraction', DEFAULT_TAIL_FRACTION)), 0.0), 0.5)
     k = max(int(params.get('slope_slices', DEFAULT_SLOPE_SLICES)), SLOPE_MIN_SLICES)
     edges = np.linspace(lo, hi, k + 1)
     centres, lower = [], []
     for j in range(k):
         s = (cn >= edges[j]) & ((cn < edges[j + 1]) if j < k - 1 else (cn <= edges[j + 1]))
         if int(s.sum()) < min_events:
+            continue
+        if rare:
+            mirrored = _rare_slice_boundary(vn[s], q)
+            if mirrored is None:
+                continue
+            centres.append(float(np.median(cn[s])))
+            lower.append(mirrored)
             continue
         centres.append(float(np.median(cn[s])))
         lower.append(float(np.quantile(vn[s], q)))
@@ -1214,8 +1295,66 @@ def fit_sloped_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
     c_ext = np.concatenate([[cs[0] - reach], cs, [cs[-1] + reach]])
     l_ext = np.concatenate([[smooth[0] - slope_lo * reach], smooth,
                             [smooth[-1] + slope_hi * reach]])
-    peak = kde_mode(vn)
-    return np.asarray(clean_knots(np.column_stack([c_ext, 2.0 * peak - l_ext])), dtype=float), ''
+    boundary = l_ext if rare else 2.0 * kde_mode(vn) - l_ext
+    return np.asarray(clean_knots(np.column_stack([c_ext, boundary])), dtype=float), ''
+
+
+def _rare_slice_boundary(x: np.ndarray, q: float) -> float | None:
+    """Upper boundary, in one slice, of the population whose density peak
+    lies furthest up the separation channel (see SLOPE_NEGATIVES_RARE): the
+    larger of its mirrored lower edge (2 × peak − the 2 × *q* quantile of
+    its events between the deepest density dip on its left, above any lower
+    peak, and the peak; a few events of another population trailing below
+    it are left out) and its own
+    upper edge (the 1 − 2 × *q* quantile of its events between the peak and
+    the first density dip above it, at most SLOPE_RARE_SKEW times the
+    mirrored edge's distance from the peak). None when the slice has no
+    such events."""
+    from scipy.signal import find_peaks
+    if float(np.ptp(x)) <= 0:
+        return None
+    grid, density = _kde_grid(x)
+    peaks, _ = find_peaks(density)
+    if not len(peaks):
+        peaks = np.array([int(np.argmax(density))])
+    peaks = peaks[density[peaks] >= SLOPE_RARE_PEAK * float(density[peaks].max())]
+    top = int(peaks.max())
+    left = peaks[peaks < top]
+    start = int(left.max()) if len(left) else 0
+    dips, _ = find_peaks(-density)
+    below = dips[(dips > start) & (dips < top)]
+    if len(below):
+        valley = float(grid[int(below[np.argmin(density[below])])])
+    elif len(left):
+        valley = float(grid[start + int(np.argmin(density[start:top + 1]))])
+    else:
+        valley = -np.inf
+    peak = float(grid[top])
+    half = x[(x >= valley) & (x <= peak)]
+    if len(half) < MIN_EVENTS:
+        return None
+    mirrored = 2.0 * peak - float(np.quantile(half, min(2.0 * q, 1.0)))
+    dips = dips[dips > top]
+    ceiling = float(grid[int(dips.min())]) if len(dips) else np.inf
+    ceiling = min(ceiling, peak + SLOPE_RARE_SKEW * (mirrored - peak))
+    upper = x[(x >= peak) & (x <= ceiling)]
+    if len(upper) < MIN_EVENTS:
+        return mirrored
+    return max(mirrored, float(np.quantile(upper, max(1.0 - 2.0 * q, 0.0))))
+
+
+def close_knots(knots: np.ndarray, top: float, span: float) -> np.ndarray:
+    """*knots* closed off above the top knot on the other channel: one more
+    knot just above it (by a millionth of the knots' range there) at
+    *top* + SLOPE_CLOSE_MARGIN × *span* on the separation channel, past
+    every event, so nothing above the top knot is on the positive side and
+    the boundary turns horizontal there."""
+    knots = np.asarray(knots, dtype=float)
+    width = float(np.ptp(knots[:, 0])) or 1.0
+    beyond = float(top) + SLOPE_CLOSE_MARGIN * max(float(span), 0.0)
+    if knots[-1, 1] >= beyond:
+        return knots
+    return np.vstack([knots, [knots[-1, 0] + 1e-6 * width, beyond]])
 
 
 def scale_knots(knots: np.ndarray, factor: float, transform=None) -> tuple[np.ndarray, str]:
@@ -1624,7 +1763,8 @@ class GateCalculator:
                       algorithm: str, params: dict, suffix: str) -> np.ndarray | None:
         """Knots of the sloped threshold on *axis* (fit_sloped_threshold)
         multiplied by the axis's threshold factor, or None (with a note)
-        when there are too few events for one."""
+        when there are too few events for one. A rare-population threshold
+        is closed off above its top knot (see close_knots)."""
         channel = axis_channel(gate_def, axis)
         limits = self._limits(condition_channel(gate_def, axis), cond)
         knots, note = fit_sloped_threshold(values, cond, algorithm, params,
@@ -1636,6 +1776,10 @@ class GateCalculator:
                                   self.transforms.get(channel))
         if note:
             self.notes.append(f"{channel}: {note}")
+        if params.get('slope_negatives', DEFAULT_SLOPE_NEGATIVES) == SLOPE_NEGATIVES_RARE:
+            lo, hi = self._limits(channel, values)
+            knots = close_knots(knots, max(hi, float(np.max(values)) if len(values) else hi),
+                                hi - lo)
         return knots
 
     def _calc_1dsep(self, data, gate_def, channel_index) -> dict:
@@ -2146,7 +2290,7 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
                       'mixture_cut': gp.get(f'mixture_cut{suffix}', gp.get('mixture_cut', 'outer')),
                       'axis_lo': float(gp.get(f'axis_lo{suffix}', default_axis_lo(algo))),
                       'axis_hi': float(gp.get(f'axis_hi{suffix}', 0.99))}
-            for k in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_quantile'):
+            for k in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_negatives'):
                 if k in gp:
                     params[k] = gp[k]
             if sloped and cond in channel_index:

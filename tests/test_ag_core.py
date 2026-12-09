@@ -78,6 +78,10 @@ def test_tail_sits_above_negative_population():
     # A positive population does not move the tail threshold much.
     t_mixed = ag.threshold_tail(_bimodal(lo=0.3, hi=0.8, frac_hi=0.3), 0.01)
     assert abs(t_mixed - t) < 0.05
+    # Nor does one larger than the negatives: the tallest peak in the lower
+    # half of the range is taken as the negatives.
+    t_major = ag.threshold_tail(_bimodal(lo=0.3, hi=0.8, frac_hi=0.7), 0.01)
+    assert abs(t_major - t) < 0.05
 
 
 @pytest.mark.numpy_only
@@ -1148,10 +1152,10 @@ def test_sloped_boundary_mirrors_the_traced_lower_edge():
     c = rng.uniform(0.0, 1.0, 40000)
     sd = 0.02 + 0.06 * c
     v = 0.3 + rng.normal(0.0, 1.0, 40000) * sd
-    knots, note = ag.fit_sloped_threshold(v, c, 'tail', {'tail_fraction': 1e-4})
+    knots, note = ag.fit_sloped_threshold(v, c, 'tail', {'tail_fraction': 1e-3})
     assert note == ''
     knots = np.asarray(knots)
-    z = 3.09  # the 0.001 quantile of a normal population
+    z = 3.09  # the tail fraction (0.001) quantile of a normal population
     inner = (knots[:, 0] > 0.1) & (knots[:, 0] < 0.9)
     expected = 0.3 + z * (0.02 + 0.06 * knots[inner, 0])
     assert np.allclose(knots[inner, 1], expected, atol=0.02)
@@ -1161,6 +1165,45 @@ def test_sloped_boundary_mirrors_the_traced_lower_edge():
     assert ag.curve_values(knots, 2.0) == pytest.approx(knots[-1, 1])
     # Old names load as the sloped boundary.
     assert ag.boundary_shape(_sloped_1dsep('hinge')) == ag.BOUNDARY_SLOPED
+
+
+def _stream_data(n=20000, seed=11):
+    """Spike (x) against CD57 (y): a main population at (0.15, 0.2), a
+    diagonal stream of spillover leaving it from CD57-bright cells
+    (x = 0.15 + 1.1·(y − 0.2)), and 0.3% true positives at Spike 0.8, low
+    CD57."""
+    rng = np.random.default_rng(seed)
+    main = np.column_stack([rng.normal(0.15, 0.03, int(0.75 * n)),
+                            rng.normal(0.2, 0.04, int(0.75 * n))])
+    y = rng.uniform(0.2, 0.7, int(0.247 * n))
+    stream = np.column_stack([0.15 + 1.1 * (y - 0.2) + rng.normal(0.0, 0.025, len(y)), y])
+    n_pos = n - len(main) - len(stream)
+    positives = np.column_stack([rng.normal(0.8, 0.03, n_pos), rng.uniform(0.1, 0.4, n_pos)])
+    data = np.vstack([main, stream, positives])
+    truth = np.r_[np.zeros(len(main) + len(stream), bool), np.ones(n_pos, bool)]
+    return data, {'X': 0, 'Y': 1}, truth
+
+
+@pytest.mark.numpy_only
+def test_rare_negatives_follow_a_diagonal_spillover_stream():
+    data, idx, truth = _stream_data()
+    calc = ag.GateCalculator({'X': (0.0, 1.0), 'Y': (0.0, 1.0)})
+    main = _sloped_1dsep('sloped')
+    rare = _sloped_1dsep('sloped', slope_negatives=ag.SLOPE_NEGATIVES_RARE)
+    k_main = np.asarray(calc.calculate(data, main, idx)['pos']['curve_x'])
+    k_rare = np.asarray(calc.calculate(data, rare, idx)['pos']['curve_x'])
+    # The main population's trace stays near it and cuts through the stream;
+    # the rare-population trace runs beside the stream on its positive side.
+    assert ag.curve_values(k_main, 0.5) < 0.4
+    assert 0.5 < ag.curve_values(k_rare, 0.5) < 0.7
+    assert ag.curve_values(k_rare, 0.6) > ag.curve_values(k_rare, 0.4) + 0.1
+    # Closed off horizontally above the top knot: nothing there is positive.
+    top = k_rare[-2, 0]
+    assert k_rare[-1, 0] == pytest.approx(top, abs=1e-4)
+    assert ag.curve_values(k_rare, top + 0.01) > 1.0
+    m = ag.population_masks(rare, calc.calculate(data, rare, idx), data, idx)
+    assert (m['pos'] & truth).sum() >= 0.95 * truth.sum()
+    assert int((m['pos'] & ~truth).sum()) < 0.005 * int((~truth).sum())
 
 
 @pytest.mark.numpy_only

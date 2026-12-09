@@ -598,14 +598,19 @@ class GateParamDialog(QDialog):
         Threshold algorithm of a ``cells`` gate's debris cut (its lower
         side on forward scatter).  Default ``mixture``; it uses the
         tail fraction, mixture and threshold factor settings above.
-    slope_body, slope_quantile, slope_slices, slope_min_events
+    slope_body, slope_slices, slope_min_events
         Sloped thresholds (threshold gates on two channels): the main
         body of the negatives on the other channel the lower edge is
-        traced over (from this quantile to 1 minus it), the quantile traced
-        as the edge, the number of equal-width slices, and the fewest
-        negative events a slice needs. Defaults from ``ag_core``
-        (DEFAULT_SLOPE_BODY, DEFAULT_SLOPE_QUANTILE, DEFAULT_SLOPE_SLICES,
+        traced over (from this quantile to 1 minus it), the number of
+        equal-width slices, and the fewest negative events a slice needs.
+        The edge traced is the tail fraction quantile. Defaults from
+        ``ag_core`` (DEFAULT_SLOPE_BODY, DEFAULT_SLOPE_SLICES,
         DEFAULT_SLOPE_MIN_EVENTS).
+    slope_negatives
+        Which events a sloped threshold traces as negative: ``main``, the
+        population below the straight threshold (default), or ``rare``,
+        every population with a density peak, for positives too rare to
+        form a population of their own (see ag_core.SLOPE_NEGATIVES_RARE).
     """
 
     def __init__(self, gate_def: dict, parent=None):
@@ -749,8 +754,23 @@ class GateParamDialog(QDialog):
         outer.addLayout(form)
 
     def _add_slope_rows(self, params: dict, add_row):
-        """Main body, quantile, slices and events per slice of a sloped
+        """Negatives, main body, slices and events per slice of a sloped
         threshold."""
+        self.cb_slope_negatives = QComboBox()
+        for value, text in ((ag_core.SLOPE_NEGATIVES_MAIN, 'Main population'),
+                            (ag_core.SLOPE_NEGATIVES_RARE, 'Rare population')):
+            self.cb_slope_negatives.addItem(text, value)
+        current = params.get('slope_negatives', ag_core.DEFAULT_SLOPE_NEGATIVES)
+        self.cb_slope_negatives.setCurrentIndex(max(self.cb_slope_negatives.findData(current), 0))
+        self.cb_slope_negatives.setToolTip(
+            "Sloped threshold: which events are traced as negative.\n"
+            "Main population: the population below the straight threshold; for positives "
+            "that form a population of their own (CD4 against CD8).\n"
+            "Rare population: for positives too few to form a population (antigen-specific "
+            "cells, say). In each slice every population with a density peak counts as "
+            "negative, and the one furthest up this channel is traced, so a spillover stream "
+            "leaning beside the main population stays on the negative side.")
+        add_row("Sloped: negatives", self.cb_slope_negatives)
         self.sb_slope_body = QDoubleSpinBox()
         self.sb_slope_body.setRange(0.0, 0.2)
         self.sb_slope_body.setDecimals(3)
@@ -760,13 +780,6 @@ class GateParamDialog(QDialog):
             "Sloped threshold: the lower edge is traced over the negatives' main body on the "
             "other channel, from this quantile to 1 minus it (0.02: 2% to 98%).")
         add_row("Sloped: main body", self.sb_slope_body)
-        self.sb_slope_quantile = DecadeSpinBox()
-        self.sb_slope_quantile.setValue(float(params.get('slope_quantile',
-                                                         ag_core.DEFAULT_SLOPE_QUANTILE)))
-        self.sb_slope_quantile.setToolTip(
-            "Sloped threshold: the quantile of each slice's negatives traced as their lower "
-            "edge. Smaller lies further out. The arrows step by factors of ten.")
-        add_row("Sloped: edge quantile", self.sb_slope_quantile)
         self.sb_slope_slices = QSpinBox()
         self.sb_slope_slices.setRange(ag_core.SLOPE_MIN_SLICES, 100)
         self.sb_slope_slices.setValue(int(params.get('slope_slices', ag_core.DEFAULT_SLOPE_SLICES)))
@@ -956,8 +969,8 @@ class GateParamDialog(QDialog):
                 for axis, sb in self.sb_edge.items():
                     params[f'edge_density_{axis}'] = float(sb.value())
         if self._has_slope:
+            params['slope_negatives'] = self.cb_slope_negatives.currentData()
             params['slope_body'] = float(self.sb_slope_body.value())
-            params['slope_quantile'] = float(self.sb_slope_quantile.value())
             params['slope_slices'] = int(self.sb_slope_slices.value())
             params['slope_min_events'] = int(self.sb_slope_min.value())
         super().accept()
@@ -7644,7 +7657,8 @@ class ReviewTab(QWidget):
             combo.currentTextChanged.connect(
                 lambda algo, n=name, a=axis: self._on_axis_algorithm(n, a, algo))
             row.addWidget(combo)
-            if current == 'tail':
+            if current == 'tail' or (ag_core.boundary_shape(pd, axis) in ag_core.SLOPED_SHAPES
+                                     and current != ag_core.ALGORITHM_REPLICATE):
                 self._add_tail_fraction(row, pd, axis)
             if current == 'mixture':
                 self._add_mixture_controls(row, pd, axis)
@@ -7778,8 +7792,8 @@ class ReviewTab(QWidget):
             "debris and dead cells and the cells. mixture (default): one Gaussian for the debris "
             "and one for the cells, cut where they are equally dense. kde_min / bimodal: the "
             "density valley between the two highest peaks. otsu: the split that best separates "
-            "two classes. tail: the upper edge of the highest peak, so only when the debris peak "
-            "is the tallest.")
+            "two classes. tail: the upper edge of the tallest peak in the lower half of the "
+            "range, so only when that is the debris peak.")
         combo.currentTextChanged.connect(
             lambda a, n=g['gate_name']: self._on_debris_algorithm(n, a))
         row.addWidget(QLabel(f"Debris cut {self._axis_label(ch)}:"))
@@ -7922,7 +7936,9 @@ class ReviewTab(QWidget):
         spin.setToolTip("Tail fraction: the negative population's events below the mode are "
                         "mirrored about it, and the threshold is placed where this fraction of "
                         "that symmetric population lies above it (0.0001 = 0.01%). Smaller is "
-                        "stricter. The arrows step by factors of ten; type any other value.")
+                        "stricter. A sloped boundary traces this quantile of the negatives in "
+                        "each slice, whatever the algorithm. The arrows step by factors of ten; "
+                        "type any other value.")
         spin.valueChanged.connect(lambda v, n=g['gate_name'], k=key: self._on_tail_fraction(n, k, v))
         row.addWidget(QLabel("Tail fraction:"))
         row.addWidget(spin)
@@ -7975,12 +7991,12 @@ class ReviewTab(QWidget):
         combo.setToolTip(
             f"Straight: one threshold for every event. Sloped: a tail curve along "
             f"{self._axis_label(other)}. The events below the algorithm's straight threshold are "
-            f"the negatives; their lower edge is traced across their main body on "
-            f"{self._axis_label(other)}, smoothed, extended a little past each end and held "
-            "flat beyond, then mirrored about the negatives' peak onto the positive side. The "
-            "boundary follows the negatives where spillover spread widens them (the trumpet) or "
-            "they drift. Factor nudges the whole line. Main body, quantile, slices and events "
-            "per slice are under Advanced parameters.")
+            f"the negatives; their lower edge (the tail fraction quantile) is traced across their "
+            f"main body on {self._axis_label(other)}, smoothed, extended a little past each end "
+            "and held flat beyond, then mirrored about the negatives' peak onto the positive "
+            "side. The boundary follows the negatives where spillover spread widens them (the "
+            "trumpet) or they drift. Factor nudges the whole line. Negatives, main body, slices "
+            "and events per slice are under Advanced parameters.")
         combo.currentIndexChanged.connect(
             lambda _i, n=g['gate_name'], k=ag_core.boundary_shape_key(g, axis), c=combo:
             self._on_boundary_shape(n, k, c.currentData()))
@@ -8331,6 +8347,12 @@ class ReviewTab(QWidget):
         gp = g.setdefault('gate_param', {})
         imported = g.get('algorithm') == ag_core.ALGORITHM_IMPORTED
         two_d = g.get('gate_type') == '2dsep'
+        if algorithm == 'mixture' and self._trainable_axes(g).get(axis) != 'mixture':
+            # Choosing mixture starts from the default two components and
+            # cut; settings left from an earlier mixture are dropped.
+            suffix = f'_{axis}' if two_d else ''
+            for key in ('mixture_components', 'mixture_cut'):
+                gp.pop(f'{key}{suffix}', None)
         if two_d:
             # Each axis keeps its own algorithm when the other one changes;
             # while imported, choosing y leaves x to the proposal (fitted

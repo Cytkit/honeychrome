@@ -1132,6 +1132,36 @@ def test_leaning_drawn_edge_proposes_a_sloped_threshold():
     assert ag_core.boundary_shape(ag_review.proposed_definition(g)) == ag_core.BOUNDARY_STRAIGHT
 
 
+def _imported_quadrant(boundary, region='x+y-'):
+    """An imported Spike+ gate drawn as one 2dsep quadrant on Spike (x)
+    against CD57 (y)."""
+    g = _thr_gate('Spike+', 1, 'Spike', 'CD57', None, 'root', regions=(region,))
+    g['template'] = {region: {'shape_channels': ['Spike', 'CD57'], 'boundary': boundary,
+                              'threshold_x': None, 'threshold_y': None, 'region': region}}
+    return g
+
+
+def test_one_diagonal_edge_of_a_quadrant_becomes_a_sloped_1dsep():
+    # Drawn under a diagonal stream: the left edge leans with the stream and
+    # is also the shape's upper edge.
+    under = [[0.26, 0.05], [0.31, 0.14], [0.58, 0.39], [0.91, 0.66], [0.98, 0.66],
+             [0.99, 0.04], [0.35, 0.04], [0.26, 0.05]]
+    box = [[0.3, 0.05], [0.95, 0.05], [0.95, 0.6], [0.3, 0.6], [0.3, 0.05]]
+    g = _imported_quadrant(under)
+    assert ag_review.diagonal_axis_dropped(g) == 'y'
+    assert ag_review.diagonal_axis_dropped(_imported_quadrant(box)) is None
+    evidence = {'drop_axis': 'y', 'positive': {'x': 0.003}}
+    proposed = ag_review.proposed_definition(g, 'tail', None, evidence)
+    assert proposed['gate_type'] == '1dsep'
+    assert (proposed['gate_marker_x'], proposed['gate_marker_y']) == ('Spike', 'CD57')
+    assert ag_core.boundary_shape(proposed) == ag_core.BOUNDARY_SLOPED
+    assert proposed['gate_param']['slope_negatives'] == ag_core.SLOPE_NEGATIVES_RARE
+    # A common population keeps the main-population trace.
+    evidence['positive'] = {'x': 0.3}
+    assert 'slope_negatives' not in ag_review.proposed_definition(g, 'tail', None,
+                                                                  evidence)['gate_param']
+
+
 def test_sloped_shape_moves_with_the_kept_axis_of_a_dropped_2dsep():
     g = _thr_gate('Q', 1, 'CD8', 'CD4', None, 'root', regions=('x+y-', 'x-y+'))
     g['algorithm'] = 'mixture'

@@ -54,10 +54,13 @@ are where the cells' density falls below the <i>fall-off</i> fraction of
 its peak. <b>all</b> takes the convex hull of the parent population.</li>
 <li><b>replicate</b> (gate type): reuses another gate's boundary on a
 different parent.</li>
-<li><b>tail</b>: threshold just above the negative population, which is
-mirrored around zero (negatives are symmetric on a logicle axis).
-<b>Tail fraction</b> is the share of that mirrored population left above
-the threshold: smaller is stricter.</li>
+<li><b>tail</b>: threshold just above the negative population. The
+negatives are the tallest peak in the lower half of the axis range (so a
+larger positive population, such as CD4 T cells outnumbering CD8 and DN
+cells, is not taken for them); their lower half is mirrored about that peak
+(negatives are symmetric on a logicle axis). <b>Tail fraction</b> is the
+share of that mirrored population left above the threshold: smaller is
+stricter.</li>
 <li><b>mixture</b>: threshold where two (or three) Gaussian components
 cross. Good for two clear peaks.</li>
 <li><b>kde_min</b> and <b>bimodal</b>: threshold at the lowest density
@@ -78,7 +81,9 @@ calculated.</li>
 <li><b>Boundary</b> (straight or sloped): a straight threshold is one value
 for every event. A sloped boundary is a tail curve along the other channel
 of the plot. The events below the algorithm's straight threshold are the
-negatives. Their lower edge (the 0.001 quantile) is traced in slices across
+negatives. Their lower edge (the <b>tail fraction</b> quantile, whatever the
+algorithm, so the Tail fraction box is shown beside a sloped boundary) is
+traced in slices across
 their main body on the other channel (2% to 98% of them), smoothed,
 extended a little past each end and held flat beyond, then mirrored about
 the negatives' peak onto the positive side. So the boundary opens wherever
@@ -86,8 +91,19 @@ the negatives spread, as in the trumpet that spillover spread draws (CD4 T
 cells spreading wider on the CD8 axis the brighter their CD4), and sits just
 above them, where a straight threshold between the populations is too high
 for the negatives and too low for the positives. <b>Factor</b> nudges the
-whole line up or down. Main body, quantile, slices and events per slice
-are under Advanced parameters.</li>
+whole line up or down. <b>Negatives</b> <i>Rare population</i> is for
+positives too few to form a population of their own (antigen-specific T
+cells, say): in each slice every population with a density peak counts as
+negative (a peak counts from 5% of the slice's tallest), and the one
+furthest up the separation channel is traced and mirrored about its own
+peak. Where that population trails further up than down, as spillover does,
+its own upper edge is used instead, so the line never cuts into it. Above the
+top of the traced range the boundary closes off horizontally, so nothing
+above it counts as positive, as when a gate is drawn under the stream. A stream
+of spillover leaning beside the main population (Spike PE against bright
+CD57 SBUV540) then stays on the negative side and the boundary follows it
+diagonally. Negatives, main body, slices and events per slice are under
+Advanced parameters.</li>
 <li><b>Same-named gates</b>: gates imported under one name (for example
 <i>TIGIT+</i> drawn on many subsets). They are kept on one algorithm
 unless you set them differently.</li>
@@ -391,9 +407,14 @@ algorithm.</li>
 <i>Straight</i> or <i>Sloped</i>. A sloped
 threshold is drawn along its slices, and in edit mode its points can be
 moved. An imported gate whose separating edge leans across the plot is
-proposed as <i>Sloped</i>. Main body (default 2% to 98%), edge quantile
-(0.001), slices (20) and negative events per slice (50) are under Advanced
-parameters. With fewer than four usable slices a straight threshold is used,
+proposed as <i>Sloped</i>. A single drawn shape whose one leaning edge
+cuts both channels (drawn as X+ Y− under a diagonal stream) is proposed as a
+1D separation on the positive channel, drawn against the other. When the
+shapes as drawn hold less than 2% of the parent, the proposal traces the
+<i>Rare population</i> negatives. Negatives (default <i>Main
+population</i>), main body (2% to 98%), slices (20) and negative events per
+slice (50) are under Advanced parameters; the edge traced is the Tail
+fraction, shown beside a sloped boundary for every algorithm. With fewer than four usable slices a straight threshold is used,
 and the gate's training message says so.</li>
 <li><b>Update</b> calculates the shown gates again.</li>
 <li><b>Convert to trainable</b> makes Train calculate the gate. <b>Use shapes
