@@ -976,3 +976,122 @@ def test_population_tree_orders_daughters_by_channel(gates):
     # channels missing from the order follow the ones in it
     labels = [n['label'] for n in ag_review.population_tree(gates, ['CD3'])]
     assert labels == ['All events (root)', 'Cells  [anchor]', 'T', 'B', 'NK']
+
+
+# ---------------------------------------------------------------------------
+# Find-and-replace renaming of several gates
+# ---------------------------------------------------------------------------
+
+def _drop_in_model():
+    """Two same-named 'CD40+' gates on B cell subsets, a 'Perforin+' gate,
+    a gate below one CD40+ population and a gate whose name only contains
+    'Perforin' (no '+')."""
+    parent = _poly_gate('B cells', 1, 'CD19', 'CD3')
+    naive = _poly_gate('CD40+ (Naive B cells)', 2, 'BV421', 'CD3', 'B cells', 'B cells')
+    naive['populations'] = {'CD40+': {'label': 'CD40+', 'label_pos': 1}}
+    naive['name_group'] = 'CD40+'
+    memory = _poly_gate('CD40+ (Memory B cells)', 3, 'BV421', 'CD3', 'B cells', 'B cells')
+    memory['populations'] = {'CD40+': {'label': 'CD40+', 'label_pos': 1}}
+    memory['name_group'] = 'CD40+'
+    perf = _poly_gate('Perforin+ (NK)', 4, 'BV421', 'CD3', 'B cells', 'B cells')
+    perf['populations'] = {'Perforin+': {'label': 'Perforin+', 'label_pos': 1}}
+    child = _poly_gate('CD38+ (CD40+)', 5, 'CD38', 'CD3', 'CD40+ (Naive B cells)', 'CD40+')
+    child['stats_parent'] = {'CD38+ (CD40+)': 'CD40+ (Naive B cells)/CD40+'}
+    gzp = _poly_gate('CD8 Granzyme Perforin', 6, 'BV421', 'CD3', 'B cells', 'B cells')
+    return [parent, naive, memory, perf, child, gzp]
+
+
+def test_plan_text_rename_keeps_the_bracketed_part_and_renames_populations():
+    defs = _drop_in_model()
+    names = ['CD40+ (Naive B cells)', 'CD40+ (Memory B cells)']
+    changes, problems = ag_review.plan_text_rename(defs, names, 'CD40+', 'CD159a+')
+    assert problems == []
+    by_gate = {c['gate']: c for c in changes}
+    assert by_gate['CD40+ (Naive B cells)']['new_gate'] == 'CD159a+ (Naive B cells)'
+    assert by_gate['CD40+ (Memory B cells)']['new_gate'] == 'CD159a+ (Memory B cells)'
+    assert by_gate['CD40+ (Naive B cells)']['populations'] == {'CD40+': 'CD159a+'}
+    assert by_gate['CD40+ (Naive B cells)']['labels'] == {'CD40+': 'CD159a+'}
+    assert by_gate['CD40+ (Naive B cells)']['name_group'] == 'CD159a+'
+    # Gates that are not selected are untouched, even when their name matches.
+    assert 'CD38+ (CD40+)' not in by_gate
+
+
+def test_plan_text_rename_only_plans_and_leaves_definitions_unchanged():
+    defs = _drop_in_model()
+    before = [dict(g) for g in defs]
+    ag_review.plan_text_rename(defs, ['CD40+ (Naive B cells)'], 'CD40+', 'CD159a+')
+    assert [g['gate_name'] for g in defs] == [g['gate_name'] for g in before]
+    assert defs[1]['populations'] == {'CD40+': {'label': 'CD40+', 'label_pos': 1}}
+
+
+def test_plan_text_rename_plain_text_does_not_touch_names_without_the_text():
+    defs = _drop_in_model()
+    names = ['Perforin+ (NK)', 'CD8 Granzyme Perforin']
+    changes, problems = ag_review.plan_text_rename(defs, names, 'Perforin+', 'CD159a+')
+    assert problems == []
+    assert [c['gate'] for c in changes] == ['Perforin+ (NK)']
+    assert changes[0]['new_gate'] == 'CD159a+ (NK)'
+
+
+def test_plan_text_rename_without_populations_keeps_population_names():
+    defs = _drop_in_model()
+    changes, _ = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'Perforin+', 'CD159a+',
+                                            populations=False)
+    assert changes[0]['populations'] == {} and changes[0]['labels'] == {}
+
+
+def test_plan_text_rename_regular_expression_replaces_both_markers_at_once():
+    defs = _drop_in_model()
+    names = ['CD40+ (Naive B cells)', 'Perforin+ (NK)', 'CD8 Granzyme Perforin']
+    changes, problems = ag_review.plan_text_rename(defs, names, r'^(CD40|Perforin)\+', 'CD159a+',
+                                                   regex=True)
+    assert problems == []
+    assert {c['gate']: c['new_gate'] for c in changes} == {
+        'CD40+ (Naive B cells)': 'CD159a+ (Naive B cells)', 'Perforin+ (NK)': 'CD159a+ (NK)'}
+
+
+def test_plan_text_rename_reports_names_that_would_collide():
+    defs = _drop_in_model()
+    names = ['CD40+ (Naive B cells)', 'CD40+ (Memory B cells)']
+    _, problems = ag_review.plan_text_rename(defs, names, r' \(.*\)', '', regex=True)
+    assert any("More than one gate would be named 'CD40+'" in p for p in problems)
+    _, problems = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'Perforin+ (NK)', 'B cells')
+    assert any("'B cells'" in p for p in problems)
+
+
+def test_plan_text_rename_reports_an_empty_name_and_a_bad_pattern():
+    defs = _drop_in_model()
+    _, problems = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'Perforin+ (NK)', '')
+    assert any('empty' in p for p in problems)
+    with pytest.raises(ValueError):
+        ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], '(', 'x', regex=True)
+
+
+def test_plan_text_rename_case_option():
+    defs = _drop_in_model()
+    changes, _ = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'perforin+', 'CD159a+')
+    assert changes == []
+    changes, _ = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'perforin+', 'CD159a+',
+                                            match_case=False)
+    assert changes[0]['new_gate'] == 'CD159a+ (NK)'
+
+
+def test_plan_text_rename_applied_with_existing_helpers_keeps_children_attached():
+    """The Import/Setup tab applies a plan with rename_populations and
+    rename_references; the gate below the renamed population follows."""
+    defs = _drop_in_model()
+    trained = {'CD40+ (Naive B cells)': {'CD40+': {'threshold_x': 1.0}}}
+    changes, _ = ag_review.plan_text_rename(defs, ['CD40+ (Naive B cells)'], 'CD40+', 'CD159a+')
+    c = changes[0]
+    g = ag_core.gates_by_name(defs)[c['gate']]
+    ag_review.rename_populations(defs, c['gate'], c['populations'], trained)
+    g['populations'] = {c['populations'].get(p, p): dict(info, label=c['labels'][p])
+                        for p, info in g['populations'].items()}
+    g['gate_name'] = c['new_gate']
+    ag_review.rename_references(defs, c['gate'], c['new_gate'])
+    trained[c['new_gate']] = trained.pop(c['gate'])
+    child = ag_core.gates_by_name(defs)['CD38+ (CD40+)']
+    assert child['parent_gate'] == 'CD159a+ (Naive B cells)'
+    assert child['parent_popul'] == 'CD159a+'
+    assert child['stats_parent'] == {'CD38+ (CD40+)': 'CD159a+ (Naive B cells)/CD159a+'}
+    assert trained == {'CD159a+ (Naive B cells)': {'CD159a+': {'threshold_x': 1.0}}}

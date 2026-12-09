@@ -260,6 +260,15 @@ you add takes the side the others leave free, so adding <i>Non-B</i> beside
 the label.</li>
 <li>Renaming a population in the editor renames it for the gates below
 too.</li>
+<li>Shift- or Ctrl-click to select several gates; after a search, Ctrl+A
+selects every gate shown. <b>Delete</b> then deletes them together.</li>
+<li><b>Rename…</b> finds and replaces text in the names of the selected
+gates. Only the text found changes, so when a drop-in channel carries
+another marker, <i>CD40+</i> → <i>CD159a+</i> turns <i>CD40+ (Naive B
+cells)</i> into <i>CD159a+ (Naive B cells)</i>. Populations named with the
+same text are renamed too, and the gates below them, their statistics and
+their trained boundaries follow. The dialog previews every change and
+refuses one that would give two gates the same name.</li>
 <li><b>Add gate manually</b> creates a gate that is not on the main
 plots.</li>
 <li><b>1dsep separation axis</b> sets which plot axis carries the separation

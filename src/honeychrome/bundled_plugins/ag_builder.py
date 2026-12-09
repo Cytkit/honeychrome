@@ -39,7 +39,7 @@ from pathlib import Path
 
 import numpy as np
 
-from PySide6.QtCore import Qt, QObject, QTimer, Signal, QSettings, QThread
+from PySide6.QtCore import Qt, QObject, QTimer, Signal, QSettings, QThread, QItemSelectionModel
 from PySide6.QtGui import QBrush, QColor, QAction, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea,
@@ -1698,6 +1698,129 @@ class ReuseThresholdDialog(QDialog):
                 if item.checkState(0) == Qt.Checked}
 
 
+class RenameGatesDialog(QDialog):
+    """Find and replace text in the names of several gates at once.
+
+    Typical use: a drop-in channel carries a different marker in this panel,
+    so every 'CD40+ (population)' gate becomes 'CD159a+ (population)'. The
+    part in brackets is kept because only the text found is replaced. The
+    populations inside the gates (here 'CD40+') and the name the gates share
+    with their replicates are renamed the same way, with the gates below
+    them, their statistics parents and their trained boundaries following
+    (see ag_review.plan_text_rename). The table previews every change.
+    """
+
+    def __init__(self, state: GatingModelState, names, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self._names = list(names)
+        self._changes: list[dict] = []
+        n = len(self._names)
+        self.setWindowTitle(f"Rename {n} gate{'s' if n != 1 else ''}")
+        self.resize(760, 560)
+        outer = QVBoxLayout(self)
+
+        intro = QLabel(
+            "Replace text in the names of the selected gates. Only the text found changes, so "
+            "'CD40+' → 'CD159a+' turns 'CD40+ (Naive B cells)' into 'CD159a+ (Naive B cells)'. "
+            "Populations named with the same text are renamed too, and the gates below them "
+            "stay attached. Trained boundaries are kept.")
+        intro.setWordWrap(True)
+        outer.addWidget(intro)
+
+        form = QFormLayout()
+        self.le_find = QLineEdit(self._shared_group())
+        self.le_replace = QLineEdit()
+        form.addRow("Find:", self.le_find)
+        form.addRow("Replace with:", self.le_replace)
+        outer.addLayout(form)
+
+        opts = QHBoxLayout()
+        self.cb_case = QCheckBox("Match case")
+        self.cb_case.setChecked(True)
+        self.cb_pops = QCheckBox("Rename populations too")
+        self.cb_pops.setChecked(True)
+        self.cb_pops.setToolTip(
+            "Apply the same replacement to the population names and labels inside the gates, "
+            "so the statistics read 'CD159a+' rather than 'CD40+'.")
+        self.cb_regex = QCheckBox("Regular expression")
+        self.cb_regex.setToolTip(
+            "Treat Find as a pattern rather than plain text. For example "
+            "^(CD40|Perforin)\\+ finds 'CD40+' or 'Perforin+' at the start of a name, "
+            "so both can be replaced in one go.")
+        for cb in (self.cb_case, self.cb_pops, self.cb_regex):
+            opts.addWidget(cb)
+        opts.addStretch()
+        outer.addLayout(opts)
+
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels(["Gate", "New name", "Populations"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        outer.addWidget(self.tree, 1)
+
+        self.lbl_count = QLabel()
+        outer.addWidget(self.lbl_count)
+        self.lbl_problems = QLabel()
+        self.lbl_problems.setWordWrap(True)
+        self.lbl_problems.setStyleSheet("color: #a00000;")
+        self.lbl_problems.setVisible(False)
+        outer.addWidget(self.lbl_problems)
+
+        self._buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self._buttons.button(QDialogButtonBox.Ok).setText("Rename")
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        outer.addWidget(self._buttons)
+
+        for le in (self.le_find, self.le_replace):
+            le.textChanged.connect(self._update)
+        for cb in (self.cb_case, self.cb_pops, self.cb_regex):
+            cb.toggled.connect(self._update)
+        self._update()
+
+    def _shared_group(self) -> str:
+        """The name the selected gates share with their replicates, when
+        they all share one (a sensible starting point for Find)."""
+        groups = {ag_review.name_group(g) for g in self.state.gate_definitions
+                  if g.get('gate_name') in set(self._names) and g.get('name_group')}
+        return groups.pop() if len(groups) == 1 else ''
+
+    def _update(self, *_args):
+        try:
+            changes, problems = ag_review.plan_text_rename(
+                self.state.gate_definitions, self._names, self.le_find.text(),
+                self.le_replace.text(), regex=self.cb_regex.isChecked(),
+                match_case=self.cb_case.isChecked(), populations=self.cb_pops.isChecked())
+        except ValueError as exc:
+            changes, problems = [], [str(exc)]
+        self._changes = changes
+        self.tree.setUpdatesEnabled(False)
+        try:
+            self.tree.clear()
+            self.tree.addTopLevelItems([
+                QTreeWidgetItem([
+                    c['gate'],
+                    c['new_gate'] if c['new_gate'] != c['gate'] else '(unchanged)',
+                    ", ".join(f"{o} → {n}" for o, n in c['populations'].items()),
+                ]) for c in changes])
+        finally:
+            self.tree.setUpdatesEnabled(True)
+        for col in range(3):
+            self.tree.resizeColumnToContents(col)
+        n = len(self._names)
+        self.lbl_count.setText(f"{len(changes)} of {n} selected gate{'s' if n != 1 else ''} change.")
+        self.lbl_problems.setText("\n".join(problems[:10])
+                                  + (f"\nand {len(problems) - 10} more." if len(problems) > 10 else ''))
+        self.lbl_problems.setVisible(bool(problems))
+        self._buttons.button(QDialogButtonBox.Ok).setEnabled(bool(changes) and not problems)
+
+    def changes(self) -> list[dict]:
+        """The changes of ag_review.plan_text_rename for the accepted text."""
+        return self._changes
+
+
 class SplitGateDialog(QDialog):
     """Choose how a 2dsep gate is split into sequential 1dsep gates.
 
@@ -2506,8 +2629,10 @@ class HierarchyTab(QWidget):
     Layout
     ------
     Horizontal QSplitter:
-      • Left  — control bar (import / refresh / add / advanced / delete /
-                recommend) above a QTreeWidget of every gate definition.
+      • Left  — control bar (import / refresh / add / advanced / rename /
+                delete) above a QTreeWidget of every gate definition.
+                Several rows can be selected (Shift/Ctrl-click) to delete
+                or rename them together.
       • Right — preview of the selected gate: the displayed sample's
                 density with the source gate or trained boundary on top.
 
@@ -2635,7 +2760,14 @@ class HierarchyTab(QWidget):
         self.btn_refresh  = QPushButton("Refresh from Unmixed Data")
         self.btn_add      = QPushButton("Add gate manually")
         self.btn_advanced = QPushButton("Advanced…")
+        self.btn_rename   = QPushButton("Rename…")
         self.btn_delete   = QPushButton("Delete")
+        self.btn_rename.setToolTip(
+            "Find and replace text in the names of the selected gates and their populations, "
+            "e.g. 'CD40+' → 'CD159a+' keeps '(Naive B cells)'. Shift- or Ctrl-click to select "
+            "several gates; the search box and Ctrl+A select every gate shown.")
+        self.btn_delete.setToolTip(
+            "Delete the selected gates. Shift- or Ctrl-click to select several.")
 
         self.btn_import.setToolTip(
             "Copy the gates drawn on the main plots into the model, as drawn "
@@ -2659,13 +2791,15 @@ class HierarchyTab(QWidget):
         self.btn_refresh.clicked.connect(self._on_refresh_clicked)
         self.btn_add.clicked.connect(self._on_add_clicked)
         self.btn_advanced.clicked.connect(self._on_advanced_clicked)
+        self.btn_rename.clicked.connect(self._on_rename_clicked)
         self.btn_delete.clicked.connect(self._on_delete_clicked)
 
         for b in (self.btn_import, self.btn_flowjo, self.btn_load_model, self.btn_refresh):
             import_row.addWidget(b)
         import_row.addStretch()
         page_layout.addLayout(import_row)
-        for b in (self.btn_convert_all, self.btn_add, self.btn_advanced, self.btn_delete):
+        for b in (self.btn_convert_all, self.btn_add, self.btn_advanced, self.btn_rename,
+                  self.btn_delete):
             ctrl_row.addWidget(b)
         ctrl_row.addStretch()
         page_layout.addLayout(ctrl_row)
@@ -2694,7 +2828,7 @@ class HierarchyTab(QWidget):
         self.tree.setHeaderLabels(self._COLUMN_LABELS)
         self.tree.setRootIsDecorated(False)            # flat list, not nested
         self.tree.setUniformRowHeights(True)
-        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tree.setAlternatingRowColors(True)
         # Inline editing is opt-in: F2 starts an inline editor on the
@@ -2872,7 +3006,8 @@ class HierarchyTab(QWidget):
         and the gate that was selected is selected again; the preview is
         drawn once at the end.
         """
-        selected = self._selected_gate_name()
+        selected = [item.data(0, Qt.UserRole) for item in self.tree.selectedItems()]
+        current = self._selected_gate_name()
         self._suppress_item_changed = True
         self.tree.setUpdatesEnabled(False)
         self.tree.blockSignals(True)
@@ -2887,7 +3022,7 @@ class HierarchyTab(QWidget):
                 if actions is not None:
                     self.tree.setItemWidget(item, self.COL_CONVERT, actions)
             if selected:
-                self._select_gate_by_name(selected)
+                self._select_gates_by_name(selected, current)
         finally:
             self.tree.blockSignals(False)
             self.tree.setUpdatesEnabled(True)
@@ -3034,10 +3169,26 @@ class HierarchyTab(QWidget):
     # ------------------------------------------------------------------
 
     def _selected_gate_name(self) -> str | None:
+        """The gate in focus: the current row when it is selected, else the
+        first selected row."""
+        item = self.tree.currentItem()
+        if item is not None and item.isSelected():
+            return item.data(0, Qt.UserRole)
         items = self.tree.selectedItems()
         if not items:
             return None
         return items[0].data(0, Qt.UserRole)
+
+    def _selected_gate_names(self) -> list[str]:
+        """Names of the selected rows the filter shows, in list order. Rows
+        hidden by the search are left out, so Ctrl+A after a search acts
+        only on the gates found."""
+        out = []
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            if item.isSelected() and not item.isHidden():
+                out.append(item.data(0, Qt.UserRole))
+        return out
 
     def _selected_gate(self) -> dict | None:
         name = self._selected_gate_name()
@@ -3158,6 +3309,7 @@ class HierarchyTab(QWidget):
 
         act_edit  = QAction("Edit…", menu)
         act_dup   = QAction("Duplicate", menu)
+        act_rename = QAction("Rename…", menu)
         act_del   = QAction("Delete", menu)
         act_child = QAction("Add child gate…", menu)
         act_param = QAction("Advanced parameters…", menu)
@@ -3165,7 +3317,7 @@ class HierarchyTab(QWidget):
         act_convert = QAction("Convert to trainable", menu)
         act_keep = QAction("Keep imported boundary", menu)
 
-        for a in (act_edit, act_dup, act_del, act_child, act_param, act_split,
+        for a in (act_edit, act_dup, act_rename, act_del, act_child, act_param, act_split,
                   act_convert, act_keep):
             a.setEnabled(item is not None)
 
@@ -3183,12 +3335,20 @@ class HierarchyTab(QWidget):
 
             act_edit.triggered.connect(lambda: self._edit_gate(gate_name))
             act_dup.triggered.connect(lambda: self._duplicate_gate(gate_name))
-            act_del.triggered.connect(lambda: self._delete_gate(gate_name))
+            # Rename and Delete act on every selected gate when the row
+            # clicked is one of them.
+            targets = self._selected_gate_names() if item.isSelected() else [gate_name]
+            targets = targets or [gate_name]
+            if len(targets) > 1:
+                act_rename.setText(f"Rename {len(targets)} gates…")
+                act_del.setText(f"Delete {len(targets)} gates")
+            act_rename.triggered.connect(lambda: self._rename_gates_by_text(targets))
+            act_del.triggered.connect(lambda: self._delete_gates(targets))
             act_child.triggered.connect(lambda: self._add_child_gate(gate_name))
             act_param.triggered.connect(lambda: self._open_param_dialog(gate_name))
             act_split.triggered.connect(lambda: self._split_2dsep_gate(gate_name))
 
-        for a in (act_edit, act_dup, act_del, act_child, act_param):
+        for a in (act_edit, act_dup, act_rename, act_del, act_child, act_param):
             menu.addAction(a)
         menu.addSeparator()
         menu.addAction(act_split)
@@ -3476,10 +3636,10 @@ class HierarchyTab(QWidget):
         self._open_param_dialog(name)
 
     def _on_delete_clicked(self):
-        name = self._selected_gate_name()
-        if not name:
-            return
-        self._delete_gate(name)
+        self._delete_gates(self._selected_gate_names())
+
+    def _on_rename_clicked(self):
+        self._rename_gates_by_text(self._selected_gate_names())
 
     def _on_edit_selected_clicked(self):
         name = self._selected_gate_name()
@@ -3544,42 +3704,81 @@ class HierarchyTab(QWidget):
         self._repopulate_tree()
         self._select_gate_by_name(candidate)
 
-    def _delete_gate(self, gate_name: str):
-        g = self.state.gate_by_name(gate_name)
-        if g is None:
+    def _delete_gates(self, names: list[str]):
+        """Delete the gates *names* after confirming. Refused while a gate
+        that is not being deleted has one of them as parent or origin."""
+        names = [n for n in names if self.state.gate_by_name(n) is not None]
+        if not names:
             return
-        # Refuse to delete if other gates list this one as parent / origin.
+        chosen = set(names)
         dependents = [
             o.get('gate_name')
             for o in self.state.gate_definitions
-            if o is not g and (
-                o.get('parent_gate') == gate_name
-                or o.get('origin_gate') == gate_name
+            if o.get('gate_name') not in chosen and (
+                o.get('parent_gate') in chosen
+                or o.get('origin_gate') in chosen
             )
         ]
+        label = f"'{names[0]}'" if len(names) == 1 else f"{len(names)} gates"
         if dependents:
+            shown = ', '.join(dependents[:20])
+            if len(dependents) > 20:
+                shown += f" and {len(dependents) - 20} more"
             QMessageBox.warning(
                 self, "Cannot delete",
-                f"Other gates depend on '{gate_name}':\n  "
-                + ', '.join(dependents)
-                + "\n\nRetarget or delete them first."
+                f"Other gates depend on {label}:\n  " + shown
+                + "\n\nRetarget or delete them first, or select them too."
             )
             return
         ans = QMessageBox.question(
-            self, "Delete gate",
-            f"Delete '{gate_name}'? This cannot be undone.",
+            self, "Delete gate" if len(names) == 1 else "Delete gates",
+            f"Delete {label}? This cannot be undone.",
         )
         if ans != QMessageBox.Yes:
             return
-        defs, _removed, orphaned = ag_review.delete_gates(self.state.gate_definitions, [gate_name])
+        defs, removed, orphaned = ag_review.delete_gates(self.state.gate_definitions, names)
         self.state.gate_definitions = defs
-        self.state.trained_boundaries.pop(gate_name, None)
-        self.state.algorithm_recommendations.pop(gate_name, None)
+        for name in removed:
+            self.state.trained_boundaries.pop(name, None)
+            self.state.algorithm_recommendations.pop(name, None)
         if orphaned:
             self.bus.statusMessage.emit(
                 "[Automated Gating] These gates replicated the deleted gate and need a new "
                 "source: " + ", ".join(f"'{n}'" for n in orphaned) + ".")
         self._repopulate_tree()
+
+    def _rename_gates_by_text(self, names: list[str]):
+        """Find and replace text in the names of the gates *names* and their
+        populations (RenameGatesDialog), carrying every reference along."""
+        if not names:
+            QMessageBox.information(self, "Rename gates", "Select one or more gates first.")
+            return
+        dlg = RenameGatesDialog(self.state, names, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        changes = dlg.changes()
+        for c in changes:
+            old, new = c['gate'], c['new_gate']
+            g = self.state.gate_by_name(old)
+            if g is None:
+                continue
+            pops, labels = c['populations'], c['labels']
+            if pops:
+                ag_review.rename_populations(self.state.gate_definitions, old, pops,
+                                             self.state.trained_boundaries)
+            if pops or labels:
+                g['populations'] = {
+                    pops.get(p, p): dict(info or {}, label=labels[p]) if p in labels else info
+                    for p, info in (g.get('populations') or {}).items()}
+            if c['name_group']:
+                g['name_group'] = c['name_group']
+            if new != old:
+                g['gate_name'] = new
+                self._rename_gate_references(old, new)
+        self._repopulate_tree()
+        self._select_gates_by_name([c['new_gate'] for c in changes])
+        self.bus.statusMessage.emit(
+            f"[Automated Gating] Renamed {len(changes)} gate{'s' if len(changes) != 1 else ''}.")
 
     def _add_child_gate(self, parent_gate_name: str):
         """Add a new gate whose parent is *parent_gate_name*."""
@@ -3631,6 +3830,22 @@ class HierarchyTab(QWidget):
             if it.data(0, Qt.UserRole) == name:
                 self.tree.setCurrentItem(it)
                 return
+
+    def _select_gates_by_name(self, names, current: str | None = None):
+        """Select the rows of *names*; *current* (else the first of them)
+        becomes the row in focus."""
+        wanted = set(names)
+        self.tree.clearSelection()
+        focus = None
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            name = it.data(0, Qt.UserRole)
+            if name in wanted:
+                it.setSelected(True)
+                if focus is None or name == current:
+                    focus = it
+        if focus is not None:
+            self.tree.setCurrentItem(focus, 0, QItemSelectionModel.NoUpdate)
 
     def _split_2dsep_gate(self, gate_name: str):
         """Replace a 2dsep gate with sequential 1dsep gates chosen in

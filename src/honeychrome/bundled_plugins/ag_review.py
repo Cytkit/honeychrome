@@ -21,6 +21,8 @@ from, and deleting, copying and pasting gates and branches.
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
 from copy import deepcopy
 
 import numpy as np
@@ -38,7 +40,8 @@ __all__ = [
     'apply_name_sync', 'sync_conflicts', 'conflicting_gate_names', 'gates_below_population',
     'feed_forward', 'conversion_check', 'SYNC_USER', 'SYNC_AUTO', 'SYNC_DRAWN',
     'replicate_choices', 'descendants', 'delete_gates', 'delete_population',
-    'copy_gates', 'paste_gates', 'rename_references', 'convert_threshold_regions',
+    'copy_gates', 'paste_gates', 'rename_references', 'plan_text_rename',
+    'convert_threshold_regions',
     'orphaned_by_populations', 'rename_populations', 'population_ancestors',
     'overlapping_populations', 'overlap_flags', 'OVERLAP_LIMIT', 'OVERLAP_MIN_EVENTS',
     'RULE_HISTOGRAM', 'RULE_FRACTION', 'positive_fractions', 'proposed_axis_algorithms',
@@ -1953,6 +1956,83 @@ def rename_references(gate_defs: list[dict], old: str, new: str) -> None:
                     sp[k] = ag_core.population_key(new, pop)
                 elif v == old:
                     sp[k] = new
+
+
+def plan_text_rename(gate_defs: list[dict], names, find: str, replace: str, *,
+                     regex: bool = False, match_case: bool = True,
+                     populations: bool = True) -> tuple[list[dict], list[str]]:
+    """Find-and-replace in the names of the gates *names*: their gate names,
+    the name they share with their replicates (``name_group``) and, with
+    *populations*, their population names and labels. Nothing is changed;
+    the result says what would change.
+
+    *find* is matched as plain text, or as a Python regular expression when
+    *regex* is set, in which case *replace* may refer to its groups (``\\1``).
+
+    Returns (changes, problems). One change per gate where something
+    changes: {'gate': name now, 'new_gate': new name, 'name_group': new
+    shared name or None when unchanged, 'populations': {old: new},
+    'labels': {population (old name): new label}}. Problems are the reasons
+    the renaming cannot be applied: an empty name, a gate name given to two
+    gates, a new name that another renamed gate has now, or two populations
+    of one gate given the same name. Raises ValueError for an invalid
+    regular expression or replacement.
+    """
+    if not find:
+        return [], []
+    try:
+        pattern = re.compile(find if regex else re.escape(find),
+                             0 if match_case else re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid regular expression: {exc}") from exc
+
+    def sub(text: str) -> str:
+        try:
+            return pattern.sub(replace if regex else (lambda _m: replace), text).strip()
+        except (re.error, IndexError) as exc:
+            raise ValueError(f"Invalid replacement: {exc}") from exc
+
+    wanted = set(names)
+    changes, problems = [], []
+    for g in gate_defs:
+        old = g['gate_name']
+        if old not in wanted:
+            continue
+        new = sub(old)
+        if not new:
+            problems.append(f"'{old}': the new gate name would be empty.")
+        group = g.get('name_group')
+        new_group = (sub(group) or None) if group else None
+        pops, labels = {}, {}
+        if populations:
+            for pop, info in (g.get('populations') or {}).items():
+                renamed = sub(pop)
+                if renamed != pop:
+                    pops[pop] = renamed
+                label = (info or {}).get('label')
+                if label and sub(label) != label:
+                    labels[pop] = sub(label) or pops.get(pop, pop)
+            final = Counter(pops.get(p, p) for p in g.get('populations') or {})
+            if final.get(''):
+                problems.append(f"'{old}': a population name would be empty.")
+            twice = sorted(p for p, n in final.items() if p and n > 1)
+            if twice:
+                problems.append(f"'{old}': two populations would be named "
+                                + ", ".join(f"'{p}'" for p in twice) + ".")
+        if new != old or (new_group and new_group != group) or pops or labels:
+            changes.append({'gate': old, 'new_gate': new,
+                            'name_group': new_group if new_group != group else None,
+                            'populations': pops, 'labels': labels})
+
+    renamed = {c['gate']: c['new_gate'] for c in changes if c['new_gate'] != c['gate']}
+    final_names = Counter(renamed.get(g['gate_name'], g['gate_name']) for g in gate_defs)
+    for name in sorted(n for n, count in final_names.items() if n and count > 1):
+        problems.append(f"More than one gate would be named '{name}'.")
+    for old, new in renamed.items():
+        if new in renamed:
+            problems.append(f"'{old}' would take the name of '{new}', which is renamed too. "
+                            "Rename them in two steps.")
+    return changes, problems
 
 
 # ---------------------------------------------------------------------------
