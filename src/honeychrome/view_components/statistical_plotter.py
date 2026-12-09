@@ -1,5 +1,5 @@
 from PySide6.QtCore import QThread, QTimer, Qt, QSettings
-from PySide6.QtWidgets import QWidget, QHBoxLayout, QPushButton, QComboBox, QLabel, QVBoxLayout, QScrollArea, QMessageBox, QLayout
+from PySide6.QtWidgets import QWidget, QHBoxLayout, QPushButton, QComboBox, QLabel, QVBoxLayout, QScrollArea, QMessageBox, QLayout, QApplication
 from pathlib import Path
 from honeychrome.controller_components.functions import get_all_subfolders_recursive
 from honeychrome.controller_components.job_gate import acquire_job, guard_while_busy
@@ -334,9 +334,12 @@ class StatisticalComparisonWidget(QWidget):
         self.statistics_calculator.finished.connect(self.thread.quit)
         self.statistics_calculator.finished.connect(self.statistics_calculator.deleteLater)
         self.thread.finished.connect(self._on_thread_finished)
+        # Set last: only a started thread reaches _on_thread_finished, which restores it.
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         self.thread.start()
 
     def _on_thread_finished(self):
+        QApplication.restoreOverrideCursor()
         self._job_token.release()
         self.thread.deleteLater()
         self.setEnabled(True)
