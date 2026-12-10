@@ -36,8 +36,8 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QLabel,
     QPushButton, QSpinBox, QComboBox, QGroupBox,
     QFormLayout, QSizePolicy, QFileDialog, QListWidget, QListWidgetItem,
-    QAbstractItemView, QSplitter, QCheckBox, QHeaderView,
-    QTableWidget, QTableWidgetItem, QMenu, QMessageBox, QToolButton,
+    QAbstractItemView, QSplitter, QCheckBox, QHeaderView, QFrame,
+    QTableView, QTableWidget, QTableWidgetItem, QMenu, QMessageBox, QToolButton,
 )
 import pyqtgraph as pg
 import warnings
@@ -881,6 +881,91 @@ class AfComparisonPlotWidget(QWidget):
         pass   # No parent grid — no-op
 
 
+class FrozenFirstColumnTable(QTableWidget):
+    """
+    A QTableWidget whose first column stays in place while the other
+    columns scroll sideways. A second view of the same model, showing only
+    that column, sits over it and follows its width, the row heights and
+    the vertical scroll position. Dragging either view's divider of the
+    first column resizes it in both.
+    """
+
+    def __init__(self, parent=None):
+        self._frozen = None
+        super().__init__(parent)
+        frozen = QTableView(self)
+        frozen.setModel(self.model())
+        frozen.setSelectionModel(self.selectionModel())
+        frozen.setFocusPolicy(Qt.NoFocus)
+        frozen.setSelectionMode(QAbstractItemView.NoSelection)
+        frozen.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        frozen.setWordWrap(False)
+        frozen.setTextElideMode(Qt.ElideMiddle)
+        frozen.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        frozen.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        frozen.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        frozen.setFrameShape(QFrame.NoFrame)
+        frozen.verticalHeader().hide()
+        frozen.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        header = frozen.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setTextElideMode(Qt.ElideMiddle)
+        header.setStretchLastSection(False)
+        header.setSectionsMovable(False)
+        self.viewport().stackUnder(frozen)
+        self._frozen = frozen
+
+        self.horizontalHeader().sectionResized.connect(self._on_main_column_resized)
+        header.sectionResized.connect(self._on_frozen_column_resized)
+        self.verticalHeader().sectionResized.connect(lambda row, _old, new: frozen.setRowHeight(row, new))
+        frozen.verticalScrollBar().valueChanged.connect(self.verticalScrollBar().setValue)
+        self.verticalScrollBar().valueChanged.connect(frozen.verticalScrollBar().setValue)
+        self.model().columnsInserted.connect(self._sync_frozen)
+        self.model().rowsInserted.connect(self._sync_frozen)
+        self._sync_frozen()
+
+    def _sync_frozen(self, *_args):
+        """Show only the first column in the overlay, at the same sizes."""
+        frozen = self._frozen
+        for col in range(self.model().columnCount()):
+            frozen.setColumnHidden(col, col != 0)
+        frozen.horizontalHeader().setMinimumSectionSize(self.horizontalHeader().minimumSectionSize())
+        frozen.verticalHeader().setMinimumSectionSize(self.verticalHeader().minimumSectionSize())
+        frozen.verticalHeader().setDefaultSectionSize(self.verticalHeader().defaultSectionSize())
+        if self.model().columnCount():
+            frozen.setColumnWidth(0, self.columnWidth(0))
+        self._place_frozen()
+
+    def _on_main_column_resized(self, index: int, _old: int, new: int):
+        if index == 0:
+            self._frozen.setColumnWidth(0, new)
+            self._place_frozen()
+
+    def _on_frozen_column_resized(self, index: int, _old: int, new: int):
+        if index == 0 and new != self.columnWidth(0):
+            self.setColumnWidth(0, new)
+
+    def _place_frozen(self):
+        """Lay the overlay over the first column and its header."""
+        frozen = self._frozen
+        if frozen is None:
+            return
+        header_height = self.horizontalHeader().height()
+        frozen.horizontalHeader().setFixedHeight(header_height)
+        frozen.setGeometry(self.viewport().x(), self.frameWidth(),
+                           self.columnWidth(0) if self.model().columnCount() else 0,
+                           self.viewport().height() + header_height)
+        frozen.verticalScrollBar().setValue(self.verticalScrollBar().value())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_frozen()
+
+    def updateGeometries(self):
+        super().updateGeometries()
+        self._place_frozen()
+
+
 # ---------------------------------------------------------------------------
 # Main tab widget
 # ---------------------------------------------------------------------------
@@ -1179,7 +1264,8 @@ class AutofluorescencePage(QWidget):
         # Rows = samples; column 0 = sample name, then one tick-box column per
         # profile. One header, so labels stay over their columns; dividers
         # are draggable and names elide in the middle when a column is narrow.
-        self._assign_table = QTableWidget()
+        # The sample column stays in view when the profiles scroll sideways.
+        self._assign_table = FrozenFirstColumnTable()
         self._assign_table.setSelectionMode(QAbstractItemView.NoSelection)
         self._assign_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._assign_table.setFocusPolicy(Qt.NoFocus)
