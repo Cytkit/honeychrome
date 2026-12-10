@@ -801,7 +801,7 @@ def source_from_gating(gating, name: str = 'Experiment hierarchy') -> FJSource:
 def _safe_name(name: str) -> str:
     """Population and gate names may not contain '/' (it separates gate and
     population in population keys)."""
-    return str(name).replace('/', '∕').strip() or 'gate'
+    return ag_core.safe_name(name).strip() or 'gate'
 
 
 class _Axes:

@@ -88,6 +88,7 @@ from honeychrome.controller_components import trend_stats as ts
 from honeychrome.controller_components.job_gate import acquire_job, guard_while_busy
 from honeychrome.controller_components import experiment_paths, experiment_state
 from honeychrome.controller_components import covariate_check, sample_table
+from honeychrome.controller_components.unstained_selection import cell_unstained_candidates
 from honeychrome.view_components import suggest_groupings_dialog as sgd
 from honeychrome.view_components import covariate_check_dialog, sample_table_import_dialog
 from honeychrome.view_components.checkable_header import CheckableHeaderView
@@ -237,7 +238,8 @@ TREND_MAX_DF = 6
 # (comparisons, reference group, pairing, adjustment covariates) is kept.
 STATS_DEFAULT_KEYS = ('run_freq', 'run_counts', 'counts_method', 'counts_reference',
                       'min_parent_events', 'run_markers', 'markers_population_first',
-                      'use_stats_parent', 'exclude_gating_markers', 'min_marker_events', 'pval_threshold', 'fc_threshold',
+                      'use_stats_parent', 'exclude_gating_markers', 'exclude_background_markers',
+                      'min_marker_events', 'pval_threshold', 'fc_threshold',
                       'marker_threshold', 'use_treat', 'fdr_scope', 'exclude_flagged',
                       'trend_shape', 'trend_df', 'trend_scale', 'trend_call', 'trend_min_r2',
                       'trend_patterns')
@@ -493,9 +495,13 @@ class GatingRunState:
     markers_population_first: bool = True
     use_stats_parent: bool = True
     exclude_gating_markers: bool = True
+    exclude_background_markers: bool = True
     min_marker_events: int = ag_results.DEFAULT_MIN_MARKER_EVENTS
     exclude_flagged: bool = False
     stats: dict = field(default_factory=dict)
+    # The unstained controls' level of each marker channel (see
+    # measure_unstained_background), with the gating run it was measured for.
+    unstained_background: dict = field(default_factory=dict)
     stats_test: str = 'groups'
     trend_variable: str = ''
     trend_unit: str = ''
@@ -578,7 +584,8 @@ _PERSISTED_FIELDS = (
     'fc_threshold', 'marker_threshold', 'use_treat', 'fdr_scope', 'run_freq', 'run_counts',
     'counts_method', 'counts_reference', 'min_parent_events', 'run_markers',
     'markers_population_first', 'use_stats_parent',
-    'exclude_gating_markers', 'min_marker_events', 'exclude_flagged', 'pca_use_freq', 'pca_use_counts', 'pca_use_markers', 'pca_n_loadings',
+    'exclude_gating_markers', 'exclude_background_markers', 'unstained_background',
+    'min_marker_events', 'exclude_flagged', 'pca_use_freq', 'pca_use_counts', 'pca_use_markers', 'pca_n_loadings',
     'stats_test', 'trend_variable', 'trend_unit', 'trend_groups', 'trend_interaction',
     'trend_shape', 'trend_df', 'trend_scale', 'trend_call', 'trend_min_r2', 'trend_patterns',
     'pred_use_freq', 'pred_use_markers', 'pred_lasso', 'pred_forest', 'pred_repeats',
@@ -804,6 +811,63 @@ def _make_gate_tile(gate_def: dict, boundary: dict, events: np.ndarray | None,
 # ---------------------------------------------------------------------------
 # Gating worker
 # ---------------------------------------------------------------------------
+
+# Unstained controls with fewer events than this in the reference population
+# are not used for the background level.
+MIN_BACKGROUND_EVENTS = 200
+
+
+def measure_unstained_background(experiment_dir, keys, snap, gate_defs: list[dict],
+                                 boundaries: dict, population: str, channels: list[str],
+                                 transforms: dict, markers: list[str]) -> dict:
+    """The unstained cells' level of each marker channel, for leaving marker
+    medians at background level out of the statistics.
+
+    Each unstained control in *keys* is unmixed as the samples are and gated
+    with the stored boundaries (as Fixed gates) through only the gates
+    *population* needs: an unstained sample passes no gate on a marker
+    channel, so *population* is a scatter population
+    (ag_core.scatter_reference_population). The median of each channel of
+    *markers* is taken there in each control, then the median over the
+    controls with at least MIN_BACKGROUND_EVENTS events in it.
+
+    Returns {'population', 'medians': {channel: median}, 'events': {control:
+    events in the population}}; 'medians' is empty when no control has
+    enough events.
+    """
+    by_name = ag_core.gates_by_name(gate_defs)
+    gate, pop = ag_core.split_population_key(population, by_name)
+    needed, stack = set(), [gate]
+    while stack:
+        name = stack.pop()
+        if name in needed or name not in by_name:
+            continue
+        needed.add(name)
+        stack.extend(ag_core.gate_dependencies(by_name[name], by_name))
+    defs = [g for g in gate_defs if g['gate_name'] in needed]
+    index = {ch: i for i, ch in enumerate(channels)}
+    cols = [ch for ch in markers if ch in index]
+    col_idx = [index[ch] for ch in cols]
+    limits = _axis_limits(transforms)
+    per_control, events = [], {}
+    for key in keys:
+        try:
+            out = load_unmixed(experiment_dir, key, snap, use_cache=True)
+        except Exception as exc:
+            log.warning("could not load the unstained control %s: %s", key, exc)
+            continue
+        data_t = ag_core.transform_columns(out['unmixed'], channels, transforms)
+        result = ag_core.run_gating(defs, data_t, index, reference=boundaries,
+                                    axis_limits=limits, transforms=transforms)
+        mask = result.population_mask(gate, pop)
+        n = int(mask.sum()) if mask is not None else 0
+        events[key] = n
+        if n >= MIN_BACKGROUND_EVENTS and col_idx:
+            per_control.append(np.median(data_t[np.ix_(mask, col_idx)], axis=0))
+    medians = (dict(zip(cols, (float(v) for v in np.median(np.vstack(per_control), axis=0))))
+               if per_control else {})
+    return {'population': population, 'medians': medians, 'events': events}
+
 
 class _GatingWorker(QThread):
     """Gate each sample with the applied model, off the main thread.
@@ -2937,6 +3001,16 @@ class ResultsTab(QWidget):
         self.chk_exclude_gating.setToolTip(
             "A population's own gate and ancestor gates define it on those channels, "
             "so their medians differ between populations by construction.")
+        self.chk_exclude_background = QCheckBox("Leave out marker medians at background level")
+        self.chk_exclude_background.setToolTip(
+            "Leave out a population's median of a marker it is not stained for (CD19 in T "
+            "cells): a median less than "
+            f"{ag_results.BACKGROUND_CUT:.0%} of the way from the unstained controls' median to "
+            "the threshold of the channel's positivity gates. Such medians measure unstained "
+            "cells, so their differences are not about the marker. Applies to the marker "
+            "tests, the sample PCA and the predictive analysis. Needs an unstained cell control "
+            "in the experiment; it is measured through the scatter gates when statistics are "
+            "first run after gating.")
         self.sb_min_events = QSpinBox()
         self.sb_min_events.setRange(1, 1_000_000)
         self.sb_min_events.setToolTip(
@@ -2982,7 +3056,7 @@ class ResultsTab(QWidget):
         counts_form.addRow(self.lbl_counts_note)
         form.addRow(counts_box)
         for w in (self.chk_markers, self.chk_marker_pop_first, self.chk_stats_parent,
-                  self.chk_exclude_gating):
+                  self.chk_exclude_gating, self.chk_exclude_background):
             form.addRow(w)
         form.addRow("Min. events for medians:", self.sb_min_events)
 
@@ -3138,6 +3212,8 @@ class ResultsTab(QWidget):
             lambda v: setattr(self.state, 'use_stats_parent', bool(v)))
         self.chk_exclude_gating.toggled.connect(
             lambda v: setattr(self.state, 'exclude_gating_markers', bool(v)))
+        self.chk_exclude_background.toggled.connect(
+            lambda v: setattr(self.state, 'exclude_background_markers', bool(v)))
         self.sb_min_events.valueChanged.connect(
             lambda v: setattr(self.state, 'min_marker_events', int(v)))
         self.chk_exclude_flagged.toggled.connect(
@@ -3157,8 +3233,8 @@ class ResultsTab(QWidget):
         self.chk_marker_pop_first.toggled.connect(self._on_thresholds_changed)
         self.cb_fdr.currentIndexChanged.connect(self._on_thresholds_changed)
         for box in (self.chk_freq, self.chk_counts, self.chk_markers, self.chk_marker_pop_first,
-                    self.chk_stats_parent, self.chk_exclude_gating, self.chk_exclude_flagged,
-                    self.chk_treat):
+                    self.chk_stats_parent, self.chk_exclude_gating, self.chk_exclude_background,
+                    self.chk_exclude_flagged, self.chk_treat):
             box.toggled.connect(self._update_stats_defaults_button)
         for spin in (self.sb_min_events, self.sb_min_parent, self.sb_pval, self.sb_fc,
                      self.sb_marker):
@@ -3414,6 +3490,7 @@ class ResultsTab(QWidget):
                          (self.chk_marker_pop_first, st.markers_population_first),
                          (self.chk_stats_parent, st.use_stats_parent),
                          (self.chk_exclude_gating, st.exclude_gating_markers),
+                         (self.chk_exclude_background, st.exclude_background_markers),
                          (self.chk_treat, st.use_treat),
                          (self.chk_exclude_flagged, st.exclude_flagged)):
                 w.blockSignals(True)
@@ -3518,6 +3595,68 @@ class ResultsTab(QWidget):
             self._draw_figures()
             self._populate_population_list()
 
+    def _background_job(self, gate_defs: list[dict]):
+        """A function to run on the worker thread that returns the background
+        rule for marker medians: {'rule': {'medians', 'thresholds', 'cut'}
+        for ag_results.background_features, or None; 'record': the unstained
+        controls' measurement to keep, or None; 'note': why the rule could
+        not be applied, or ''}. None when the rule is off or marker medians
+        are not tested. The controls are measured once per gating run and
+        reused while the gating results and the unstained controls stay the
+        same. Main thread only (it takes the unmixing snapshot)."""
+        st = self.state
+        if not (st.run_markers and st.exclude_background_markers):
+            return None
+        markers = list(st.marker_channels) or _marker_channels(self.controller)
+        keys = cell_unstained_candidates(self.controller.experiment.samples)
+        population = ag_core.scatter_reference_population(gate_defs, markers)
+        if not keys or population is None:
+            note = ("Marker medians at background level were not left out: the experiment has "
+                    "no unstained cell control." if not keys else
+                    "Marker medians at background level were not left out: no population above "
+                    "the anchor population is gated on scatter only, so the unstained controls "
+                    "could not be measured.")
+            return lambda: {'rule': None, 'record': None, 'note': note}
+        boundaries = deepcopy(st.reference_boundaries())
+        thresholds = ag_core.channel_thresholds(gate_defs, boundaries)
+        ident = {'fingerprint': st.run_fingerprint, 'samples': list(keys), 'population': population}
+        stored = st.unstained_background or {}
+        if stored.get('medians') and all(stored.get(k) == v for k, v in ident.items()):
+            measure = None
+        else:
+            try:
+                snap = snapshot_unmix_state(self.controller, keys)
+            except Exception as exc:
+                note = ("Marker medians at background level were not left out: the unstained "
+                        f"controls could not be unmixed ({exc}).")
+                return lambda: {'rule': None, 'record': None, 'note': note}
+            channels = _experiment_channels(self.controller)
+            transforms = self._result_transforms()
+            exp_dir = self.controller.experiment_dir
+
+            def measure():
+                rec = measure_unstained_background(exp_dir, keys, snap, gate_defs, boundaries,
+                                                   population, channels, transforms, markers)
+                return dict(rec, **ident)
+
+        def job():
+            record = measure() if measure is not None else stored
+            if not record.get('medians'):
+                return {'rule': None, 'record': None,
+                        'note': "Marker medians at background level were not left out: no "
+                                f"unstained control had {MIN_BACKGROUND_EVENTS} events in "
+                                "the scatter population."}
+            rule = {'medians': record['medians'], 'thresholds': thresholds,
+                    'cut': ag_results.BACKGROUND_CUT}
+            return {'rule': rule, 'record': record if measure is not None else None, 'note': ''}
+        return job
+
+    def _keep_background(self, result: dict):
+        """Store the unstained controls' measurement a statistics run made."""
+        record = result.pop('unstained_background', None)
+        if record:
+            self.state.unstained_background = record
+
     def _stats_samples(self) -> list[str]:
         st = self.state
         keys = [k for k in st.gated_samples() if st.sample_groups.get(k)]
@@ -3557,9 +3696,17 @@ class ResultsTab(QWidget):
         # never changed in place, so the worker can read this snapshot.
         summaries = {k: st.summaries[k] for k in samples}
         gate_defs = deepcopy(st.gate_defs())
+        background = self._background_job(gate_defs)
 
         def _run():
-            return ag_results.run_statistics(summaries, samples, groups, gate_defs, **kwargs)
+            bg = background() if background is not None else {}
+            result = ag_results.run_statistics(summaries, samples, groups, gate_defs,
+                                               background=bg.get('rule'), **kwargs)
+            if bg.get('note'):
+                result['notes'].append(bg['note'])
+            if bg.get('record'):
+                result['unstained_background'] = bg['record']
+            return result
 
         self.btn_stats.setEnabled(False)
         self.lbl_stats.setText(f"Testing {len(samples)} sample(s) …")
@@ -3575,6 +3722,7 @@ class ResultsTab(QWidget):
             return
         # Identifies the run, so a saved PCA or predictive analysis is only
         # restored with the statistics it was made from.
+        self._keep_background(result)
         result['run_id'] = uuid.uuid4().hex
         self.state.stats = result
         # PCA and predictive results describe the previous statistics run.
@@ -3655,9 +3803,17 @@ class ResultsTab(QWidget):
         # never changed in place, so the worker can read this snapshot.
         summaries = {k: st.summaries[k] for k in samples}
         gate_defs = deepcopy(st.gate_defs())
+        background = self._background_job(gate_defs)
 
         def _run():
-            return ag_results.run_trend_statistics(summaries, samples, groups, gate_defs, **kwargs)
+            bg = background() if background is not None else {}
+            result = ag_results.run_trend_statistics(summaries, samples, groups, gate_defs,
+                                                     background=bg.get('rule'), **kwargs)
+            if bg.get('note'):
+                result['notes'].append(bg['note'])
+            if bg.get('record'):
+                result['unstained_background'] = bg['record']
+            return result
 
         self.btn_stats.setEnabled(False)
         self.lbl_stats.setText(f"Testing trends in {len(samples)} sample(s) …")
@@ -3671,6 +3827,7 @@ class ResultsTab(QWidget):
         if not ok:
             self.lbl_stats.setText(f"<span style='color:#b00020'>{error}</span>")
             return
+        self._keep_background(result)
         result['run_id'] = uuid.uuid4().hex
         self.state.trend = result
         self.lbl_stats.setText(self._trend_summary(result))
@@ -5134,8 +5291,8 @@ class ResultsTab(QWidget):
         given); with it, this only reads the state, so it can run in a
         worker thread."""
         st = self.state
-        gate_name, pop = ag_core.split_population_key(pop_key)
         by_name = ag_core.gates_by_name(st.gate_defs())
+        gate_name, pop = ag_core.split_population_key(pop_key, by_name)
         gdef = by_name.get(gate_name)
         if gdef is None:
             return None
@@ -5708,6 +5865,7 @@ class ResultsTab(QWidget):
                 f"  Frequency/count threshold: {st.fc_threshold}; marker threshold: {st.marker_threshold}",
                 f"  Frequencies relative to stats parent where defined: {st.use_stats_parent}",
                 f"  Gating markers left out of marker tests: {st.exclude_gating_markers}; "
+                f"marker medians at background level left out: {st.exclude_background_markers}; "
                 f"min. events: {st.min_marker_events}; min. median events per sample: "
                 f"{ag_results.DEFAULT_MIN_MEDIAN_MARKER_EVENTS}; min. measured samples per "
                 f"group: {ag_results.MIN_SAMPLES_PER_GROUP}",
@@ -6452,6 +6610,8 @@ class PluginWidget(QWidget):
                 value = float(value)
             if isinstance(value, expected):
                 setattr(self.state, name, value)
+        # Gate names are read with '/' replaced (ag_core.replace_name_slashes).
+        self.state.modes = {ag_core.safe_name(k): v for k, v in self.state.modes.items()}
         if self.state.counts_method not in ag_results.COUNTS_METHODS:
             self.state.counts_method = defaults.counts_method
         for name, allowed in (('stats_test', STATS_TESTS), ('trend_shape', TREND_SHAPE_LABELS),

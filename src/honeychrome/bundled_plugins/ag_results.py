@@ -71,6 +71,10 @@ DEFAULT_MIN_MARKER_EVENTS = 20
 # population that is sparse in most samples gives medians that are mostly
 # sampling noise even where single samples pass DEFAULT_MIN_MARKER_EVENTS.
 DEFAULT_MIN_MEDIAN_MARKER_EVENTS = 30
+# Marker medians less than this fraction of the way from the unstained
+# controls' median to the channel's positivity threshold are at background
+# level (background_features).
+BACKGROUND_CUT = 0.25
 # A population is tested only when it can be measured (its parent has
 # events) in at least this many samples.
 MIN_MEASURED_SAMPLES = 3
@@ -97,6 +101,7 @@ __all__ = [
     'align_channels', 'alignment_problems', 'apply_alignment',
     'summarise_sample', 'MarkerSummary', 'as_marker_summary', 'select_markers',
     'save_marker_summaries', 'load_marker_summaries', 'MARKER_FILE_FORMAT', 'population_tables', 'anchor_tables', 'marker_table', 'marker_feature',
+    'background_features', 'background_note', 'BACKGROUND_CUT',
     'sample_flags', 'population_export', 'marker_export', 'MARKER_EXPORT_COLUMNS',
     'write_marker_export', 'MIN_SAMPLES_PER_GROUP', 'qualifying_groups', 'run_statistics', 'reapply_thresholds',
     'read_sample_table', 'sample_table_frame', 'sample_pca', 'predictive_matrix',
@@ -671,12 +676,52 @@ def marker_feature(pop_key: str, channel: str) -> str:
     return f"{pop_key}{FEATURE_SEP}{channel}"
 
 
+def background_features(values: pd.DataFrame, meta: pd.DataFrame, background: dict) -> list[str]:
+    """Marker-median features at background level: those where the marker
+    is not stained in the population, so its median sits with unstained
+    cells, as for CD19 in T cells.
+
+    A feature's level is how far its median across samples sits from the
+    unstained controls' median towards the positivity gate threshold of its
+    channel: (median - unstained) / (threshold - unstained), 0 at the
+    unstained median and 1 on the gate. Features below *background*['cut']
+    are returned. Channels with no unstained median or no threshold above
+    it are not judged.
+
+    background : {'medians': {channel: unstained median}, 'thresholds':
+                 {channel: threshold} (ag_core.channel_thresholds), 'cut'}.
+    """
+    medians = background.get('medians') or {}
+    thresholds = background.get('thresholds') or {}
+    cut = float(background.get('cut', BACKGROUND_CUT))
+    out = []
+    for feature, channel in zip(meta['feature'], meta['channel']):
+        unstained, threshold = medians.get(channel), thresholds.get(channel)
+        if unstained is None or threshold is None or not threshold > unstained:
+            continue
+        column = values[feature].to_numpy(dtype=float)
+        if not np.isfinite(column).any():
+            continue
+        if (np.nanmedian(column) - unstained) / (threshold - unstained) < cut:
+            out.append(feature)
+    return out
+
+
+def background_note(dropped: list[str], background: dict) -> str:
+    """The statistics note for marker medians left out at background level."""
+    cut = float(background.get('cut', BACKGROUND_CUT))
+    return (f"{len(dropped)} marker median(s) at background level were left out: their median "
+            f"across samples was less than {cut:.0%} of the way from the unstained controls' "
+            "median to the channel's positivity gate threshold.")
+
+
 def marker_table(summaries: dict, samples: list[str], gate_defs: list[dict],
                  exclude_gating_markers: bool = True,
                  min_events: int = DEFAULT_MIN_MARKER_EVENTS,
                  population_labels: dict | None = None,
                  min_median_events: int = DEFAULT_MIN_MEDIAN_MARKER_EVENTS,
-                 groups: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+                 groups: dict | None = None,
+                 background: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
     """Per-population marker medians, samples × (population, channel).
 
     exclude_gating_markers : leave out, for each population, the channels
@@ -699,6 +744,10 @@ def marker_table(summaries: dict, samples: list[str], gate_defs: list[dict],
     population keys). Every dropped key is in the list; ``values.attrs``
     holds 'dropped_sparse' (median event count rule) and
     'dropped_groups' (per-group rule) for reporting.
+
+    background             : when given, marker medians at background level
+        (background_features) are left out; they are listed in
+        ``values.attrs['dropped_background']``.
     """
     labels = population_labels or {}
     type_markers = {g['gate_name']: set(ag_core.ancestor_channels(gate_defs, g['gate_name']))
@@ -737,7 +786,7 @@ def marker_table(summaries: dict, samples: list[str], gate_defs: list[dict],
                 dropped.append(pop_key)
                 thin_groups.append(pop_key)
                 continue
-        gate_name, _pop = ag_core.split_population_key(pop_key)
+        gate_name, _pop = ag_core.split_population_key(pop_key, type_markers)
         skip = type_markers.get(gate_name, set()) if exclude_gating_markers else set()
         channels = None
         for s in measured:
@@ -752,9 +801,14 @@ def marker_table(summaries: dict, samples: list[str], gate_defs: list[dict],
             meta.append({'feature': feature, 'cluster': labels.get(pop_key, pop_key),
                          'cluster_id': pop_key, 'channel': ch})
     df = pd.DataFrame(values, index=list(samples), dtype=float)
+    meta_df = pd.DataFrame(meta, columns=['feature', 'cluster', 'cluster_id', 'channel'])
+    at_background = background_features(df, meta_df, background) if background else []
+    if at_background:
+        df = df.drop(columns=at_background)
+        meta_df = meta_df[~meta_df['feature'].isin(at_background)].reset_index(drop=True)
     df.attrs['dropped_sparse'] = sparse
     df.attrs['dropped_groups'] = thin_groups
-    meta_df = pd.DataFrame(meta, columns=['feature', 'cluster', 'cluster_id', 'channel'])
+    df.attrs['dropped_background'] = at_background
     return df, meta_df, dropped
 
 
@@ -906,6 +960,7 @@ def run_statistics(summaries: dict, samples: list[str], groups: dict, gate_defs:
                    markers_population_first: bool = True,
                    exclude_gating_markers: bool = True,
                    min_marker_events: int = DEFAULT_MIN_MARKER_EVENTS,
+                   background: dict | None = None,
                    counts_method: str = 'moderated', counts_reference: str = 'anchor',
                    min_parent_events: int = DEFAULT_MIN_PARENT_EVENTS,
                    anchor_key: str | None = None, pairing_mode: str = 'auto',
@@ -938,6 +993,9 @@ def run_statistics(summaries: dict, samples: list[str], groups: dict, gate_defs:
                  'random' (``differential_stats.resolve_pairing``); with a
                  random effect the quasi-likelihood counts test is not run.
     individual : name of the pairing variable, for the variance tables.
+    background : unstained medians and channel thresholds; when given,
+                 marker medians at background level are not tested
+                 (background_features).
     covariates : adjustment covariates, indexed by sample, or None.
     numeric_covariates : the covariates entered as continuous terms (age,
                  CRP); every other covariate is treated as categories.
@@ -1069,7 +1127,9 @@ def run_statistics(summaries: dict, samples: list[str], groups: dict, gate_defs:
             summaries, used, gate_defs, exclude_gating_markers=exclude_gating_markers,
             min_events=min_marker_events,
             population_labels=ag_core.gate_population_names(gate_defs),
-            groups=dict(zip(used, group_vec)))
+            groups=dict(zip(used, group_vec)), background=background)
+        if values.attrs.get('dropped_background'):
+            out['notes'].append(background_note(values.attrs['dropped_background'], background))
         sparse = values.attrs.get('dropped_sparse', [])
         thin_groups = values.attrs.get('dropped_groups', [])
         too_few = [k for k in dropped if k not in sparse and k not in thin_groups]
@@ -1272,6 +1332,7 @@ def run_trend_statistics(summaries: dict, samples: list[str], groups: dict, gate
                          run_markers: bool = True, use_stats_parent: bool = True,
                          exclude_gating_markers: bool = True,
                          min_marker_events: int = DEFAULT_MIN_MARKER_EVENTS,
+                         background: dict | None = None,
                          anchor_key: str | None = None, patterns: int = 0) -> dict:
     """Trends of gated populations with a numeric variable (age, time).
 
@@ -1289,6 +1350,7 @@ def run_trend_statistics(summaries: dict, samples: list[str], groups: dict, gate
                  ``baseline`` the first.
     pairing, covariates, numeric_covariates: as in run_statistics; a
                  covariate named like ``variable`` is left out.
+    background : as in run_statistics.
     patterns   : number of shape patterns the called features of each test
                  are grouped into (``trend_stats.add_patterns``); 0 chooses
                  it from stability.
@@ -1352,7 +1414,9 @@ def run_trend_statistics(summaries: dict, samples: list[str], groups: dict, gate
         values, meta, _dropped = marker_table(
             summaries, used, gate_defs, exclude_gating_markers=exclude_gating_markers,
             min_events=min_marker_events,
-            population_labels=ag_core.gate_population_names(gate_defs))
+            population_labels=ag_core.gate_population_names(gate_defs), background=background)
+        if values.attrs.get('dropped_background'):
+            out['notes'].append(background_note(values.attrs['dropped_background'], background))
         if values.shape[1] >= 3:
             out['markers'] = ts.run_trend(values, tvec, feature_meta=meta, **common)
             out['marker_values'] = values
@@ -1752,7 +1816,7 @@ def display_population_mask(disp: dict, pop_key: str) -> np.ndarray | None:
     if pop_key in ('root', ''):
         return np.ones(n, dtype=bool)
     if 'pop_masks' in disp:
-        gate, pop = ag_core.split_population_key(pop_key)
+        gate, pop = ag_core.split_population_key(pop_key, disp['pop_masks'])
         return (disp['pop_masks'].get(gate) or {}).get(pop)
     i = _population_row(disp, pop_key)
     if i is None:

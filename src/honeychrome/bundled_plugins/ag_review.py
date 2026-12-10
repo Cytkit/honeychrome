@@ -220,7 +220,7 @@ def population_tree(gate_defs: list[dict], channel_order=None) -> list[dict]:
         return (gate or '', pop or 'root')
 
     anchor = ag_core.anchor_population(gate_defs)
-    anchor_node = key_of(*ag_core.split_population_key(anchor)) if anchor else None
+    anchor_node = key_of(*ag_core.split_population_key(anchor, by_name)) if anchor else None
 
     counts: dict = {}
     for g in ordered:
@@ -949,7 +949,7 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
         threshold = _drawn_threshold(definition)
         ch = definition.get('gate_marker_x')
         if ref is not None and threshold is not None and ch in index:
-            mask = result.population_mask(*ag_core.split_population_key(ref))
+            mask = result.population_mask(*ag_core.split_population_key(ref, result.masks))
             if mask is not None and int(mask.sum()) >= EVIDENCE_MIN_EVENTS:
                 evidence['reference'] = ref
                 evidence['reference_positive'] = float((data[mask, index[ch]] >= threshold).mean())
@@ -1174,7 +1174,7 @@ def rename_populations(gate_defs: list[dict], gate_name: str, renames: dict,
         return
 
     def key(value):
-        gate, pop = ag_core.split_population_key(str(value))
+        gate, pop = ag_core.split_population_key(str(value), {gate_name})
         if gate == gate_name and pop in renames:
             return ag_core.population_key(gate_name, renames[pop])
         return value
@@ -1205,7 +1205,7 @@ def rename_populations(gate_defs: list[dict], gate_name: str, renames: dict,
 
 
 def _split_name(text: str) -> str:
-    return str(text).replace('/', '∕').strip()
+    return ag_core.safe_name(text).strip()
 
 
 def split_2dsep(gate_defs: list[dict], gate_name: str, steps: list[dict],
@@ -1421,8 +1421,8 @@ def repoint_split_sources(gate_defs: list[dict], old_name: str,
                 channel = ag_core.axis_channel(g, axis)
                 homes = [d['gate_name'] for d in new if d.get('gate_marker_x') == channel]
             elif src.get('population') \
-                    and ag_core.split_population_key(src['population'])[0] == old_name:
-                pop = ag_core.split_population_key(src['population'])[1]
+                    and ag_core.split_population_key(src['population'], {old_name})[0] == old_name:
+                pop = ag_core.split_population_key(src['population'], {old_name})[1]
                 homes = [d['gate_name'] for d in new if pop in (d.get('populations') or {})]
             else:
                 continue
@@ -1516,9 +1516,10 @@ def _synced_params(gate_defs: list[dict], target: dict, tgp: dict, anchor=_UNSET
     return gp
 
 
-def _source_gates(tgp: dict) -> set:
+def _source_gates(tgp: dict, gates=None) -> set:
     """Gates a configuration's replicate sources come from, leaving out
-    default reference populations (each gate has its own)."""
+    default reference populations (each gate has its own). *gates*: the
+    model's gate names, for reading population keys."""
     out = set()
     for src in (tgp.get('replicate_x'), tgp.get('replicate_y')):
         if not isinstance(src, dict) or src.get('default'):
@@ -1526,7 +1527,7 @@ def _source_gates(tgp: dict) -> set:
         if src.get('gate'):
             out.add(src['gate'])
         elif src.get('population'):
-            out.add(ag_core.split_population_key(src['population'])[0])
+            out.add(ag_core.split_population_key(src['population'], gates)[0])
     return out
 
 
@@ -1590,7 +1591,7 @@ def apply_name_sync(gate_defs: list[dict], gate_name: str) -> tuple[list[str], s
         return [], None
     target = sync_fingerprint(template)
     tgp = template.get('gate_param') or {}
-    sources = _source_gates(tgp)
+    sources = _source_gates(tgp, ag_core.gates_by_name(gate_defs))
     anchor = _UNSET
     changed = []
     for m in members:
@@ -1680,7 +1681,7 @@ def feed_forward(gate_defs: list[dict], gate_name: str,
         scope = gates_below_population(gate_defs, source.get('parent_gate'),
                                        source.get('parent_popul') or 'root') - {gate_name}
     tgp = source.get('gate_param') or {}
-    sources = _source_gates(tgp)
+    sources = _source_gates(tgp, ag_core.gates_by_name(gate_defs))
     anchor = _UNSET
     changed, skipped = [], []
     for g in ag_core.ordered_gate_defs(gate_defs):
@@ -1728,9 +1729,9 @@ def threshold_reuse_candidates(gate_defs: list[dict], source_name: str) -> list[
         if g is None or name in upstream:
             continue
         upstream.add(name)
-        deps = ag_core.gate_dependencies(g)
+        deps = ag_core.gate_dependencies(g, by_name)
         if g.get('algorithm') == ag_core.ALGORITHM_IMPORTED:
-            deps |= ag_core.gate_dependencies(trainable_definition(g))
+            deps |= ag_core.gate_dependencies(trainable_definition(g), by_name)
         stack.extend(deps - upstream)
     group = name_group(source)
     out = []
@@ -1868,7 +1869,7 @@ def replicate_choices(gate_defs: list[dict], gate_name: str, axis: str,
         if channel in chans:
             out.append((f"Copy from gate: {o['gate_name']}", {'gate': o['gate_name']}))
     for key in ag_core.reference_populations(gate_defs):
-        gate, pop = ag_core.split_population_key(key)
+        gate, pop = ag_core.split_population_key(key, by_name)
         if gate in excluded:
             continue
         out.append((f"Reference population: {pop} ({gate})", {'population': key, 'algorithm': 'tail'}))
@@ -1879,7 +1880,7 @@ def replicate_choices(gate_defs: list[dict], gate_name: str, axis: str,
     for key in extra:
         if not key or key in listed:
             continue
-        gate, pop = ag_core.split_population_key(key)
+        gate, pop = ag_core.split_population_key(key, by_name)
         if gate in excluded:
             continue
         listed.add(key)
@@ -1896,13 +1897,15 @@ def _clear_sources(gate_defs: list[dict], removed: set) -> list[str]:
     """Clear replicate sources that point at removed gates or their
     populations. Returns the names of the gates affected."""
     hit = []
+    known = {g['gate_name'] for g in gate_defs} | set(removed)
     for g in gate_defs:
         gp = g.get('gate_param') or {}
         for axis in ('x', 'y'):
             src = gp.get(f'replicate_{axis}')
             if not isinstance(src, dict):
                 continue
-            gate = src.get('gate') or ag_core.split_population_key(src.get('population') or '')[0]
+            gate = src.get('gate') or ag_core.split_population_key(src.get('population') or '',
+                                                                   known)[0]
             if gate in removed:
                 gp[f'replicate_{axis}'] = None
                 if g['gate_name'] not in hit:
@@ -1933,11 +1936,12 @@ def delete_gates(gate_defs: list[dict], names) -> tuple[list[dict], list[str], l
         frontier = nxt
     out = [deepcopy(g) for g in gate_defs if g['gate_name'] not in removed]
     orphaned = _clear_sources(out, removed)
+    known = {g['gate_name'] for g in gate_defs}
     for g in out:
         sp = g.get('stats_parent')
         if isinstance(sp, dict):
             for k, v in list(sp.items()):
-                if ag_core.split_population_key(str(v))[0] in removed:
+                if v in removed or ag_core.split_population_key(str(v), known)[0] in removed:
                     sp.pop(k)
     return out, [g['gate_name'] for g in gate_defs if g['gate_name'] in removed], orphaned
 
@@ -2056,13 +2060,13 @@ def paste_gates(gate_defs: list[dict], clipboard: list[dict], target_gate, targe
             if src.get('gate') in renamed:
                 src['gate'] = renamed[src['gate']]
             elif src.get('population'):
-                gate, pop = ag_core.split_population_key(src['population'])
+                gate, pop = ag_core.split_population_key(src['population'], renamed)
                 if gate in renamed:
                     src['population'] = ag_core.population_key(renamed[gate], pop)
         sp = c.get('stats_parent')
         if isinstance(sp, dict):
             for k, v in list(sp.items()):
-                gate, pop = ag_core.split_population_key(str(v))
+                gate, pop = ag_core.split_population_key(str(v), renamed)
                 if pop and gate in renamed:
                     sp[k] = ag_core.population_key(renamed[gate], pop)
                 elif v in renamed:
@@ -2088,13 +2092,13 @@ def rename_references(gate_defs: list[dict], old: str, new: str) -> None:
             if src.get('gate') == old:
                 src['gate'] = new
             elif src.get('population'):
-                gate, pop = ag_core.split_population_key(src['population'])
+                gate, pop = ag_core.split_population_key(src['population'], {old})
                 if gate == old:
                     src['population'] = ag_core.population_key(new, pop)
         sp = g.get('stats_parent')
         if isinstance(sp, dict):
             for k, v in list(sp.items()):
-                gate, pop = ag_core.split_population_key(str(v))
+                gate, pop = ag_core.split_population_key(str(v), {old})
                 if pop and gate == old:
                     sp[k] = ag_core.population_key(new, pop)
                 elif v == old:
@@ -2131,7 +2135,8 @@ def plan_text_rename(gate_defs: list[dict], names, find: str, replace: str, *,
 
     def sub(text: str) -> str:
         try:
-            return pattern.sub(replace if regex else (lambda _m: replace), text).strip()
+            return ag_core.safe_name(
+                pattern.sub(replace if regex else (lambda _m: replace), text)).strip()
         except (re.error, IndexError) as exc:
             raise ValueError(f"Invalid replacement: {exc}") from exc
 

@@ -343,9 +343,10 @@ gating.</p>
 <ol>
 <li>Select a typical sample in the sample panel: it is the <b>review
 sample</b>. Select another there to check the gates on it.</li>
-<li>Pick a population in the tree on the left (or in the
-<b>Population</b> list). Each of its gates is shown as drawn (left) and in
-its trainable form (right), level with each other.</li>
+<li>Click a population in the tree on the left to see the gate that makes
+it, on the plot it is gated on. Double-click it (or pick it in the
+<b>Population</b> list) to see the gates drawn on it. Each gate is shown as
+drawn (left) and in its trainable form (right), level with each other.</li>
 <li>Where the right-hand boundary sits where you drew it, click <b>Convert
 to trainable</b>. Where it does not, choose another algorithm, change the
 <b>Tail fraction</b> or <b>Factor</b>, or choose <b>replicate</b> with a
@@ -876,7 +877,14 @@ population whose other markers are steady, at the cost of more tests to
 correct for. Switching it updates significance without refitting. By
 default a population is not
 tested on the markers of its own and its ancestors' gates, which differ by
-construction.</li>
+construction. With <b>Leave out marker medians at background level</b> on
+(the default), a population's median of a marker it is not stained for, such
+as CD19 in T cells, is left out of the marker tests, the sample PCA and the
+predictive analysis. Such a median sits with unstained cells: less than 25%
+of the way from the unstained controls' median to the threshold of that
+channel's positivity gates. The unstained cell controls are measured through
+the scatter gates when statistics are first run after gating. Raised
+background from non-specific staining is not caught by this rule.</li>
 <li>With <b>TREAT</b> [3] on, p-values test whether the effect exceeds the
 threshold. With it off, they test for any difference and the threshold only
 filters.</li>

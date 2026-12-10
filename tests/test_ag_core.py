@@ -1336,3 +1336,53 @@ def test_sloped_threshold_drift_remap_and_model_round_trip(tmp_path):
     m1 = ag.population_masks(g, b, data, idx)
     m2 = ag.population_masks(g, again, data, idx)
     assert (m1['pos'] == m2['pos']).all()
+
+
+def test_split_population_key_finds_gate_names_with_slashes():
+    gates = {'T1/T2 & T3': {'gate_name': 'T1/T2 & T3', 'populations': {'T1/T2': {}, 'T3': {}}},
+             'IgM+ (T1/T2)': {'gate_name': 'IgM+ (T1/T2)', 'populations': {'IgM+': {}}}}
+    assert ag.split_population_key('IgM+ (T1/T2)/IgM+') == ('IgM+ (T1', 'T2)/IgM+')
+    assert ag.split_population_key('IgM+ (T1/T2)/IgM+', gates) == ('IgM+ (T1/T2)', 'IgM+')
+    assert ag.split_population_key('T1/T2 & T3/T1/T2', gates) == ('T1/T2 & T3', 'T1/T2')
+    assert ag.split_population_key('CD4/pos', gates) == ('CD4', 'pos')
+
+
+def test_replace_name_slashes_carries_references_and_boundaries():
+    defs = [
+        {'gate_name': 'T1/T2 & T3', 'parent_gate': None, 'parent_popul': 'root',
+         'populations': {'T1/T2': {'label': 'T1/T2'}, 'T3': {}}, 'gate_param': {},
+         'stats_parent': {}},
+        {'gate_name': 'IgM+ (T1/T2)', 'parent_gate': 'T1/T2 & T3', 'parent_popul': 'T1/T2',
+         'populations': {'IgM+': {}}, 'stats_parent': {'IgM+': 'T1/T2 & T3/T1/T2'},
+         'gate_param': {'replicate_x': {'population': 'T1/T2 & T3/T1/T2'}}},
+    ]
+    trained = {'T1/T2 & T3': {'T1/T2': 1, 'T3': 2}, 'IgM+ (T1/T2)': {'IgM+': 3}}
+    modes = {'T1/T2 & T3': 'fixed', 'IgM+ (T1/T2)': 'recalculate'}
+    changed = ag.replace_name_slashes(defs, trained, keyed=(modes,))
+    s = ag.SLASH_SUBSTITUTE
+    assert changed == ['T1/T2 & T3', 'IgM+ (T1/T2)']
+    first, second = defs
+    assert first['gate_name'] == f'T1{s}T2 & T3'
+    assert first['populations'] == {f'T1{s}T2': {'label': f'T1{s}T2'}, 'T3': {}}
+    assert (second['parent_gate'], second['parent_popul']) == (f'T1{s}T2 & T3', f'T1{s}T2')
+    key = ag.population_key(f'T1{s}T2 & T3', f'T1{s}T2')
+    assert second['stats_parent'] == {'IgM+': key}
+    assert second['gate_param']['replicate_x']['population'] == key
+    assert trained == {f'T1{s}T2 & T3': {f'T1{s}T2': 1, 'T3': 2}, f'IgM+ (T1{s}T2)': {'IgM+': 3}}
+    assert modes == {f'T1{s}T2 & T3': 'fixed', f'IgM+ (T1{s}T2)': 'recalculate'}
+    assert ag.replace_name_slashes(defs, trained) == []
+
+
+def test_scatter_reference_population_stops_at_the_first_marker_gate():
+    defs = [
+        {'gate_name': 'Cells', 'gate_type': 'free', 'gate_marker_x': 'FSC-A',
+         'gate_marker_y': 'SSC-A', 'parent_gate': None, 'parent_popul': 'root',
+         'populations': {'Cells': {}}},
+        {'gate_name': 'Singlets', 'gate_type': 'singlets', 'gate_marker_x': 'FSC-A',
+         'gate_marker_y': 'FSC-H', 'parent_gate': 'Cells', 'parent_popul': 'Cells',
+         'populations': {'Singlets': {}}},
+        {'gate_name': 'Live', 'gate_type': '1dsep', 'gate_marker_x': 'Viability',
+         'parent_gate': 'Singlets', 'parent_popul': 'Singlets',
+         'populations': {'Live': {ag.ANCHOR_FLAG: True}}},
+    ]
+    assert ag.scatter_reference_population(defs, ['Viability', 'CD3']) == 'Singlets/Singlets'

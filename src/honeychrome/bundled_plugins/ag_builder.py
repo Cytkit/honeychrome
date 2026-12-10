@@ -502,7 +502,8 @@ class GatingModelState:
                 if src.get('gate'):
                     unnamed['gate'] = out.get(src['gate'])
                 if src.get('population'):
-                    unnamed['population'] = ref(*ag_core.split_population_key(src['population']))
+                    unnamed['population'] = ref(*ag_core.split_population_key(src['population'],
+                                                                               positions))
                 gp[f'replicate_{axis}'] = unnamed
             own['gate_param'] = gp
             out[g['gate_name']] = hashlib.sha256(json.dumps(
@@ -524,7 +525,7 @@ class GatingModelState:
         for g in ag_core.ordered_gate_defs(self.gate_definitions):
             name = g['gate_name']
             if (not self.is_trained(name) or recorded.get(name) != current[name]
-                    or ag_core.gate_dependencies(g) & stale):
+                    or ag_core.gate_dependencies(g, current) & stale):
                 stale.add(name)
                 out.append(name)
         return out
@@ -1555,7 +1556,7 @@ class GateEditDialog(QDialog):
             if item is None:
                 continue
             original = item.data(_ORIGINAL_NAME_ROLE)
-            name = item.text().strip()
+            name = ag_core.safe_name(item.text()).strip()
             if original and name and original != name:
                 out[str(original)] = name
         return out
@@ -1567,8 +1568,8 @@ class GateEditDialog(QDialog):
             name_item  = self.tbl_populations.item(row, 0)
             label_item = self.tbl_populations.item(row, 1)
             pos_widget = self.tbl_populations.cellWidget(row, 2)
-            name  = (name_item.text() if name_item else "").strip()
-            label = (label_item.text() if label_item else "").strip() or name
+            name  = ag_core.safe_name(name_item.text() if name_item else "").strip()
+            label = ag_core.safe_name(label_item.text() if label_item else "").strip() or name
             pos   = int(pos_widget.value()) if isinstance(pos_widget, QSpinBox) else 1
             if not name:
                 continue
@@ -1593,7 +1594,7 @@ class GateEditDialog(QDialog):
 
     def accept(self):
         """Validate the form, write back into ``self.gate_def``, then close."""
-        name = self.le_name.text().strip()
+        name = ag_core.safe_name(self.le_name.text()).strip()
         if not name:
             QMessageBox.warning(self, "Validation", "Gate name is required.")
             return
@@ -3611,6 +3612,7 @@ class HierarchyTab(QWidget):
                 # Re-sort the tree by gate_number.
                 self._repopulate_tree()
         elif column == self.COL_NAME:
+            new_value = ag_core.safe_name(new_value)
             if not new_value:
                 self._suppress_item_changed = True
                 try:
@@ -6721,6 +6723,7 @@ class ReviewTab(QWidget):
         self._mask = None
         self._data_signature = None
         self._tree_views: dict = {}
+        self._tree_parents: dict = {}
         self._tree_labels: dict = {}
         self._proposals: dict = {}
         self._evidence: dict = {}
@@ -6873,11 +6876,12 @@ class ReviewTab(QWidget):
         tree_layout.addWidget(self.tree_filter)
         self.pop_tree = PopulationTree(multi_select=True)
         self.pop_tree.setToolTip(
-            "Select a population to inspect the gates drawn on it. Populations with no "
-            "gates below them show the plot they are gated on. Right-click to edit, copy, "
+            "Click a population to see the gate that makes it, on the plot it is gated "
+            "on. Double-click to see the gates drawn on it. Right-click to edit, copy, "
             "paste or delete gates, or to mark a reference population; Ctrl/Shift-click "
             "selects several. Red: unconverted; amber: untrained; green: trained; "
             "⚠: flagged.")
+        self.pop_tree.setExpandsOnDoubleClick(False)
         self.pop_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.pop_tree.customContextMenuRequested.connect(self._on_tree_menu)
         tree_layout.addWidget(self.pop_tree, stretch=1)
@@ -6897,6 +6901,7 @@ class ReviewTab(QWidget):
         layout.addWidget(self.lbl_sync)
 
         self.pop_tree.populationSelected.connect(self._on_tree_selected)
+        self.pop_tree.populationActivated.connect(self._on_tree_activated)
         self.gatesChanged.connect(self._mark_flags)
         self.btn_expand.clicked.connect(self.pop_tree.expandAll)
         self.btn_collapse.clicked.connect(self.pop_tree.collapseAll)
@@ -6941,6 +6946,7 @@ class ReviewTab(QWidget):
         nodes = ag_review.population_tree(self.state.gate_definitions,
                                           _plot_channel_order(self.controller))
         self._tree_views = {(n['gate'], n['pop']): n['view'] for n in nodes}
+        self._tree_parents = {(n['gate'], n['pop']): n['parent'] for n in nodes}
         self._tree_labels = {(n['gate'], n['pop']): n['label'] for n in nodes}
         self.pop_tree.set_nodes(nodes)
         self._mark_flags()
@@ -6997,16 +7003,35 @@ class ReviewTab(QWidget):
         self.pop_tree.set_filter(shown)
 
     def _select_in_tree(self):
+        """Select the shown population in the tree, unless the node selected
+        there is one whose gate is on the shown plots."""
         gate, pop = self._selected()
+        shown = (gate or '', pop)
+        current = self.pop_tree.current_population()
+        if current is not None and (current == shown or self._tree_parents.get(current) == shown):
+            return
         self.pop_tree.select_population(gate, pop)
 
     def _on_tree_selected(self, gate: str, pop: str):
-        """A node was picked in the tree: show its plots through the combobox,
-        from the top for a population with gates on it, or at the row of the
-        gate that defines a population without gates."""
+        """A node was clicked in the tree: show the gate that makes the
+        population, at its row among the plots of the population it is
+        gated on (the root shows the gates drawn on all events)."""
+        key = (gate, pop)
+        if key not in self._tree_views:
+            return
+        self._show_tree_view(gate, self._tree_parents.get(key) or key)
+
+    def _on_tree_activated(self, gate: str, pop: str):
+        """A node was double-clicked: show the gates drawn on the population,
+        from the top, or, when it has none, the gate that makes it."""
         view = self._tree_views.get((gate, pop))
         if view is None:
             return
+        self._show_tree_view(gate if view != (gate, pop) else '', view)
+
+    def _show_tree_view(self, gate: str, view: tuple):
+        """Show the plots of the gates drawn on population *view*, scrolled
+        to the row of *gate* ('' for the top)."""
         i = self.combo_pop.findData(_pop_key_text(view[0], view[1]))
         if i < 0:
             return
@@ -7015,7 +7040,7 @@ class ReviewTab(QWidget):
             self.combo_pop.setCurrentIndex(i)
         finally:
             self._building = False
-        self._scroll_request = gate if view != (gate, pop) else ''
+        self._scroll_request = gate
         self._rebuild_plots()
 
     def _import_sample_key(self):
@@ -7191,9 +7216,9 @@ class ReviewTab(QWidget):
                 continue
             needed.add(name)
             g = by_name[name]
-            deps = ag_core.gate_dependencies(g)
+            deps = ag_core.gate_dependencies(g, by_name)
             if g.get('algorithm') == ag_core.ALGORITHM_IMPORTED:
-                deps |= ag_core.gate_dependencies(ag_review.trainable_definition(g))
+                deps |= ag_core.gate_dependencies(ag_review.trainable_definition(g), by_name)
             stack.extend(d for d in deps if d not in needed)
         return needed
 
@@ -7352,7 +7377,8 @@ class ReviewTab(QWidget):
                 f"{'s' if len(groups) != 1 else ''}. Left: gates as drawn; right: their "
                 "trainable form.")
         node = self.pop_tree.current_population()
-        if node is not None and self._tree_views.get(node) not in (None, node):
+        if node is not None and node != (gate or '', pop) \
+                and self._tree_parents.get(node) == (gate or '', pop):
             text = f"{self._tree_labels.get(node, node[1])} is gated on this plot. " + text
         if self.chk_edit.isChecked():
             text += " " + self._edit_hint(groups)
@@ -7503,11 +7529,12 @@ class ReviewTab(QWidget):
         plot.populationRequested.connect(self._open_population)
 
     def _open_population(self, gate: str, pop: str):
-        """Show a population's daughter gates, as picking it in the tree does."""
+        """Show a population's daughter gates, as double-clicking it in the
+        tree does."""
         if self._tree_views.get((gate, pop)) != (gate, pop):
             return
         self.pop_tree.select_population(gate, pop)
-        self._on_tree_selected(gate, pop)
+        self._on_tree_activated(gate, pop)
 
     def _edit_hint(self, groups) -> str:
         left = sum(1 for grp in groups for g in grp['gates']
@@ -7720,7 +7747,8 @@ class ReviewTab(QWidget):
         if not axes:
             return None
         src = (pd.get('gate_param') or {}).get(f'replicate_{axes[0]}') or {}
-        ref_gate, ref_pop = ag_core.split_population_key(src.get('population') or '')
+        ref_gate, ref_pop = ag_core.split_population_key(
+            src.get('population') or '', ag_core.gates_by_name(self.state.gate_definitions))
         parent = g.get('parent_popul') or 'root'
         why = ''
         b0 = (evidence.get('below_zero') or {}).get('x')
@@ -8194,7 +8222,8 @@ class ReviewTab(QWidget):
                 label = f"{origin.get('parent_popul') or 'root'} (threshold of '{src['gate']}')"
             else:
                 key = ('population', src['population'])
-                gate, pop = ag_core.split_population_key(src['population'])
+                gate, pop = ag_core.split_population_key(
+                    src['population'], ag_core.gates_by_name(self.state.gate_definitions))
                 meta = ((self.state.gate_by_name(gate) or {}).get('populations') or {}).get(pop)
                 label = (meta or {}).get('label') or pop
             if key not in [k for k, _l in out]:
@@ -8208,7 +8237,7 @@ class ReviewTab(QWidget):
         kind, name = key
         if kind == 'gate':
             return self._result.parent_masks.get(name)
-        return self._result.population_mask(*ag_core.split_population_key(name))
+        return self._result.population_mask(*ag_core.split_population_key(name, self._result.masks))
 
     def _reference_plots(self, g: dict, tile: int) -> QWidget | None:
         """Below a replicating gate's trainable form: each population its
@@ -9123,7 +9152,8 @@ class ReviewTab(QWidget):
         if on:
             g['populations'][node[1]][ag_core.ANCHOR_FLAG] = True
         anchor = ag_core.anchor_population(self.state.gate_definitions)
-        shown = ag_core.split_population_key(anchor)[1] if anchor else 'none'
+        shown = (ag_core.split_population_key(
+            anchor, ag_core.gates_by_name(self.state.gate_definitions))[1] if anchor else 'none')
         self.bus.statusMessage.emit(
             f"[Automated Gating] Anchor population: '{shown}'"
             + ("" if on else " (automatic)") + ".")
@@ -9465,7 +9495,7 @@ class BuilderPages(QObject):
         self._saved_signature = None
         self._shown_for: dict = {}
         # True when reading the state removed redundant template vertices.
-        self._simplified_on_load = False
+        self._changed_on_load = False
 
         self.transforms_tab = tp.PopulationTransformsPanel(
             controller, self.tf, self._transform_samples,
@@ -9702,8 +9732,9 @@ class BuilderPages(QObject):
         self.load_state()
         # What was just read is what is saved: the first page switch after
         # opening need not write the settings and session file again, unless
-        # reading simplified the templates, which are then saved slimmer.
-        self._saved_signature = None if self._simplified_on_load else self.signature()
+        # reading simplified the templates, which are then saved slimmer, or
+        # replaced '/' in names.
+        self._saved_signature = None if self._changed_on_load else self.signature()
 
     def _controller_shows_loaded_experiment(self) -> bool:
         if self.experiment_dir is None:
@@ -9827,7 +9858,17 @@ class BuilderPages(QObject):
         ag_flowjo.upgrade_gate_definitions(self.state.gate_definitions)
         ag_core.migrate_retired_algorithms(self.state.gate_definitions,
                                            self.state.trained_boundaries)
-        self._simplified_on_load = ag_core.simplify_templates(self.state.gate_definitions) > 0
+        renamed = ag_core.replace_name_slashes(
+            self.state.gate_definitions, self.state.trained_boundaries,
+            keyed=(self.state.training_summary.get('gate_fingerprints'),
+                   self.state.algorithm_recommendations, self.state.conversion_flags,
+                   self.state.overlap_flags))
+        if renamed:
+            self.bus.statusMessage.emit(
+                f"[Automated Gating] '/' in the names of {len(renamed)} gate(s) is now "
+                "'\u2215' (division slash); gated results need gating again.")
+        simplified = ag_core.simplify_templates(self.state.gate_definitions) > 0
+        self._changed_on_load = simplified or bool(renamed)
         if custom is None:
             # Saved before this was recorded: custom when they differ from the experiment's.
             live = _live_transform_params(self.controller)
@@ -9859,7 +9900,9 @@ class BuilderPages(QObject):
         self.tf.load(model.get('transforms'), live)
         if not have_gates:
             self.state.gate_definitions = list(model.get('gate_definitions', []))
-        names = {g['gate_name'] for g in self.state.gate_definitions}
+        # The session file's gate names are read with '/' replaced (see
+        # ag_core.replace_name_slashes); the gates are renamed after this.
+        names = {ag_core.safe_name(g['gate_name']) for g in self.state.gate_definitions}
         self.state.trained_boundaries = {
             k: v for k, v in (model.get('trained_boundaries') or {}).items() if k in names
         }

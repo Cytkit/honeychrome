@@ -865,3 +865,12 @@ def test_trend_composition_stacks_one_gates_populations():
     pos = comp['parts'].index(unit['labels']['T/pos'])
     assert comp['shares'][pos, -1] > comp['shares'][pos, 0]
     assert len(comp['samples']) == len(samples)
+
+
+def test_background_features_leaves_out_medians_near_unstained():
+    values = pd.DataFrame({'T/pos | CD19': [0.17, 0.18, 0.17], 'B/pos | CD19': [0.52, 0.50, 0.55],
+                           'T/pos | AF': [0.10, 0.10, 0.11]})
+    meta = pd.DataFrame({'feature': list(values.columns), 'channel': ['CD19', 'CD19', 'AF']})
+    background = {'medians': {'CD19': 0.167, 'AF': 0.09}, 'thresholds': {'CD19': 0.297},
+                  'cut': 0.25}
+    assert ar.background_features(values, meta, background) == ['T/pos | CD19']

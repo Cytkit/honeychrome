@@ -617,10 +617,11 @@ def replicate_sources(gate_def: dict) -> dict:
     return out
 
 
-def gate_dependencies(gate_def: dict) -> set:
+def gate_dependencies(gate_def: dict, gates=None) -> set:
     """Names of the gates that must be calculated before *gate_def*: its
     parent, a replicate gate's origin, and the gates or reference
-    populations its replicated thresholds come from."""
+    populations its replicated thresholds come from. *gates*: the model's
+    gate names, for reading population keys (see split_population_key)."""
     deps = {d for d in (gate_def.get('parent_gate'), gate_def.get('origin_gate')) if d}
     for src in replicate_sources(gate_def).values():
         if not src:
@@ -628,7 +629,7 @@ def gate_dependencies(gate_def: dict) -> set:
         if src.get('gate'):
             deps.add(src['gate'])
         elif src.get('population'):
-            deps.add(split_population_key(src['population'])[0])
+            deps.add(split_population_key(src['population'], gates)[0])
     return deps
 
 
@@ -733,9 +734,145 @@ def population_key(gate_name: str, pop_name: str) -> str:
     return f"{gate_name}/{pop_name}"
 
 
-def split_population_key(key: str) -> tuple[str, str]:
-    gate, _, pop = str(key).partition('/')
+def split_population_key(key: str, gates=None) -> tuple[str, str]:
+    """(gate, population) of a population key ``gate/pop``.
+
+    Gate and population names should not contain '/' (see safe_name), but
+    models saved before that rule may. With *gates*, the gate names of the
+    model (any container: a set, gates_by_name(), a GatingResult's masks),
+    each '/' is tried from the left and the first split whose gate is one
+    of them is used, preferring one whose population that gate has when
+    *gates* maps names to gate definitions or to {population: value}.
+    Without *gates*, or when no split names one of them, the key is split
+    at its first '/'.
+    """
+    key = str(key)
+    if gates is not None:
+        fallback = None
+        i = key.find('/')
+        while i >= 0:
+            gate, pop = key[:i], key[i + 1:]
+            if gate in gates:
+                entry = gates.get(gate) if isinstance(gates, dict) else None
+                if isinstance(entry, dict):
+                    pops = entry.get('populations') if 'gate_name' in entry else entry
+                else:
+                    pops = None
+                if not isinstance(pops, dict) or pop in pops:
+                    return gate, pop
+                if fallback is None:
+                    fallback = (gate, pop)
+            i = key.find('/', i + 1)
+        if fallback is not None:
+            return fallback
+    gate, _, pop = key.partition('/')
     return gate, pop
+
+
+SLASH_SUBSTITUTE = '\u2215'
+
+
+def safe_name(name: str) -> str:
+    """*name* with each '/' replaced by '∕' (division slash), which looks
+    the same: '/' separates gate and population in population keys, so gate
+    and population names may not contain it."""
+    return str(name).replace('/', SLASH_SUBSTITUTE)
+
+
+def replace_name_slashes(gate_defs: list[dict], trained: dict | None = None,
+                         keyed=()) -> list[str]:
+    """Replace '/' by '∕' (safe_name) in every gate name, population name
+    and population label of *gate_defs*, in place, with every reference to
+    them: parents, replicate origins and sources, statistics parents, the
+    shapes as drawn, import records and shared names. *trained* (trained
+    boundaries) and each dict of *keyed* (keyed by gate name, such as the
+    gates' modes) are re-keyed in place.
+
+    Nothing changes when a new name would equal another gate's name or
+    another population of the same gate. Returns the names of the gates
+    whose name or populations changed, as they were before.
+    """
+    old_names = [g['gate_name'] for g in gate_defs]
+    has_slash = any('/' in n for n in old_names) or any(
+        '/' in str(p) or '/' in str((info or {}).get('label') or '')
+        for g in gate_defs for p, info in (g.get('populations') or {}).items())
+    if not has_slash:
+        return []
+    new_names = [safe_name(n) for n in old_names]
+    if len(set(new_names)) != len(new_names):
+        return []
+    for g in gate_defs:
+        pops = [safe_name(p) for p in g.get('populations') or {}]
+        if len(set(pops)) != len(pops):
+            return []
+    by_name = gates_by_name(gate_defs)
+
+    def ref(value):
+        """A statistics parent or replicate source: a gate name, a
+        population key or 'root'."""
+        v = str(value)
+        if v in by_name:
+            return safe_name(v)
+        gate, pop = split_population_key(v, by_name)
+        if gate in by_name:
+            return population_key(safe_name(gate), safe_name(pop))
+        return value
+
+    def rekey(d):
+        return {safe_name(k): v for k, v in d.items()}
+
+    changed = []
+    for g in gate_defs:
+        old = g['gate_name']
+        pops = g.get('populations') or {}
+        if '/' in old or any('/' in str(p) or '/' in str((info or {}).get('label') or '')
+                             for p, info in pops.items()):
+            changed.append(old)
+        for info in pops.values():
+            if isinstance(info, dict) and isinstance(info.get('label'), str):
+                info['label'] = safe_name(info['label'])
+        g['populations'] = rekey(pops)
+        for part in ('template', 'template_original'):
+            if isinstance(g.get(part), dict):
+                g[part] = rekey(g[part])
+        src = g.get('source')
+        if isinstance(src, dict):
+            for part in ('populations', 'counts'):
+                if isinstance(src.get(part), dict):
+                    src[part] = rekey(src[part])
+        if g.get('name_group'):
+            g['name_group'] = safe_name(g['name_group'])
+        if g.get('parent_gate'):
+            g['parent_gate'] = safe_name(g['parent_gate'])
+            g['parent_popul'] = safe_name(g.get('parent_popul') or 'root')
+        if g.get('origin_gate'):
+            g['origin_gate'] = safe_name(g['origin_gate'])
+        gp = g.get('gate_param') or {}
+        for axis in ('x', 'y'):
+            rsrc = gp.get(f'replicate_{axis}')
+            if not isinstance(rsrc, dict):
+                continue
+            if rsrc.get('gate'):
+                rsrc['gate'] = safe_name(rsrc['gate'])
+            if rsrc.get('population'):
+                rsrc['population'] = ref(rsrc['population'])
+        sp = g.get('stats_parent')
+        if isinstance(sp, dict):
+            for k in list(sp):
+                sp[k] = ref(sp[k])
+            g['stats_parent'] = rekey(sp)
+        g['gate_name'] = safe_name(old)
+    if isinstance(trained, dict):
+        renamed = {safe_name(k): (rekey(v) if isinstance(v, dict) else v)
+                   for k, v in trained.items()}
+        trained.clear()
+        trained.update(renamed)
+    for d in keyed:
+        if isinstance(d, dict):
+            renamed = rekey(d)
+            d.clear()
+            d.update(renamed)
+    return changed
 
 
 def _gate_place(gate_def: dict) -> str:
@@ -1398,7 +1535,7 @@ def ordered_gate_defs(gate_defs: list[dict]) -> list[dict]:
     unmet: list[set[str]] = []
     ready: list[int] = []
     for rank, g in enumerate(ranked):
-        deps = gate_dependencies(g) & set(by_name)
+        deps = gate_dependencies(g, by_name) & set(by_name)
         unmet.append(deps)
         if not deps:
             ready.append(rank)
@@ -2213,6 +2350,49 @@ def _threshold_on_channel(gate_def: dict, entries: dict, channel: str):
     return None
 
 
+def channel_thresholds(gate_defs: list[dict], boundaries: dict) -> dict[str, float]:
+    """Where positive events start on each channel, as the model's gates place
+    it: {channel: median threshold of the trained threshold gates on it}.
+    Channels without a trained threshold gate are left out."""
+    by_name = gates_by_name(gate_defs)
+    found: dict[str, list[float]] = {}
+    for g in gate_defs:
+        eff = effective_gate_def(g, by_name)
+        if eff.get('gate_type') not in THRESHOLD_TYPES:
+            continue
+        entries = boundaries.get(g['gate_name']) or {}
+        for channel in {eff.get('gate_marker_x'), eff.get('gate_marker_y')} - {None, ''}:
+            t = _threshold_on_channel(eff, entries, channel)
+            if t is not None:
+                found.setdefault(channel, []).append(t)
+    return {channel: float(np.median(v)) for channel, v in found.items()}
+
+
+def scatter_reference_population(gate_defs: list[dict], marker_channels) -> str | None:
+    """The population an unstained sample is measured in: the deepest
+    population on the way to the anchor population (anchor_population)
+    reached through gates on no channel of *marker_channels*, such as the
+    scatter singlets above a viability gate. None without an anchor or when
+    the first gate on the way already uses a marker channel."""
+    anchor = anchor_population(gate_defs)
+    if not anchor:
+        return None
+    by_name = gates_by_name(gate_defs)
+    gate, pop = split_population_key(anchor, by_name)
+    path = []
+    while gate and gate in by_name and (gate, pop) not in path:
+        path.append((gate, pop))
+        g = by_name[gate]
+        gate, pop = g.get('parent_gate'), g.get('parent_popul')
+    markers = set(marker_channels)
+    found = None
+    for gate, pop in reversed(path):
+        if set(gate_channels(effective_gate_def(by_name[gate], by_name))) & markers:
+            break
+        found = population_key(gate, pop)
+    return found
+
+
 def _curve_on_channel(gate_def: dict, entries: dict, channel: str, cond: str | None):
     """Knots of a sloped threshold a calculated threshold gate has on
     *channel*, changing with *cond*, or None."""
@@ -2277,7 +2457,7 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
                               "to replicate")
         else:
             key = src['population']
-            mask = result.population_mask(*split_population_key(key))
+            mask = result.population_mask(*split_population_key(key, result.masks))
             if mask is None or channel not in channel_index:
                 return None, f"reference population {key} is not available"
             q = float(gp.get('quantile_trim', 0.001))
@@ -2664,10 +2844,12 @@ def _resolve_stats_parent(spec, result: GatingResult) -> tuple[str, np.ndarray |
     if spec in (None, '', 'root'):
         return 'root', None
     spec = str(spec)
+    if spec in result.parent_masks:
+        return spec, result.parent_masks[spec]
     if '/' in spec:
-        gate, pop = split_population_key(spec)
+        gate, pop = split_population_key(spec, result.masks)
         return spec, result.population_mask(gate, pop)
-    return spec, result.parent_masks.get(spec)
+    return spec, None
 
 
 def population_table(gate_defs: list[dict], result: GatingResult,
@@ -3250,6 +3432,16 @@ def normalize_model(model: dict, copy: bool = True,
                     sp[k] = v.rstrip('/')
                     if g['gate_name'] not in repaired:
                         repaired.append(g['gate_name'])
+    slashed = replace_name_slashes(
+        gate_defs, m.setdefault('trained_boundaries', {}),
+        keyed=((m.get('application') or {}).get('mode_per_gate'),
+               (m.get('training_summary') or {}).get('gate_fingerprints')))
+    if slashed:
+        shown = ", ".join(slashed[:8]) + (f" and {len(slashed) - 8} more" if len(slashed) > 8 else '')
+        warnings.append(
+            f"{len(slashed)} gate(s) had '/' in their gate or population names, where it "
+            f"separates gate and population. It is now '\u2215' (division slash), which looks "
+            f"the same: {shown}. Results gated with the old names need gating again.")
     if repaired:
         shown = ", ".join(repaired[:8]) + (f" and {len(repaired) - 8} more" if len(repaired) > 8 else '')
         warnings.append(
