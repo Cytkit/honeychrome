@@ -266,6 +266,25 @@ class SpectralCorrectionPage(QWidget):
         layout.addLayout(include_row)
 
         layout.addWidget(QLabel('Fully stained samples:'))
+        row = QHBoxLayout()
+        select_all_btn = QPushButton('Select all')
+        select_all_btn.setToolTip('Tick every listed sample.')
+        select_all_btn.clicked.connect(lambda: self._tick_samples(None, True))
+        row.addWidget(select_all_btn)
+        deselect_all_btn = QPushButton('Deselect all')
+        deselect_all_btn.setToolTip('Untick every listed sample.')
+        deselect_all_btn.clicked.connect(lambda: self._tick_samples(None, False))
+        row.addWidget(deselect_all_btn)
+        row.addWidget(QLabel('Folder:'))
+        self._folder_combo = _spin(QComboBox())
+        self._folder_combo.setToolTip('The raw subfolders (groups) of the listed samples.')
+        row.addWidget(self._folder_combo, stretch=1)
+        self._select_folder_btn = QPushButton('Select folder')
+        self._select_folder_btn.setToolTip('Tick every listed sample of the chosen folder, keeping the other ticks.')
+        self._select_folder_btn.clicked.connect(
+            lambda: self._tick_samples(self._folder_combo.currentData(), True))
+        row.addWidget(self._select_folder_btn)
+        layout.addLayout(row)
         self._sample_list = QListWidget()
         self._sample_list.setSelectionMode(QAbstractItemView.NoSelection)
         self._sample_list.setMinimumHeight(120)
@@ -629,7 +648,40 @@ class SpectralCorrectionPage(QWidget):
             self._sample_list.addItem(item)
         self._sample_list.blockSignals(False)
         self._loading = was_loading
+        self._refresh_folder_combo()
         self._refresh_group_table()
+
+    def _refresh_folder_combo(self):
+        """Offer the raw subfolders of the listed samples, keeping the current choice."""
+        current = self._folder_combo.currentData()
+        folders = []
+        for i in range(self._sample_list.count()):
+            folders.append(sc.group_of(self._sample_list.item(i).data(Qt.UserRole)))
+        folders = list(dict.fromkeys(folders))
+        self._folder_combo.blockSignals(True)
+        self._folder_combo.clear()
+        for folder in folders:
+            self._folder_combo.addItem(folder, folder)
+        self._folder_combo.setCurrentIndex(max(self._folder_combo.findData(current), 0))
+        self._folder_combo.blockSignals(False)
+        self._select_folder_btn.setEnabled(bool(folders))
+
+    def _tick_samples(self, folder: str | None, checked: bool):
+        """Tick (or untick) the listed samples of one raw subfolder, or every listed
+        sample when folder is None; the others keep their ticks."""
+        state = Qt.Checked if checked else Qt.Unchecked
+        changed = False
+        self._sample_list.blockSignals(True)
+        for i in range(self._sample_list.count()):
+            item = self._sample_list.item(i)
+            if folder is not None and sc.group_of(item.data(Qt.UserRole)) != folder:
+                continue
+            if item.checkState() != state:
+                item.setCheckState(state)
+                changed = True
+        self._sample_list.blockSignals(False)
+        if changed:
+            self._on_sample_ticked(None)
 
     def _refresh_group_table(self):
         groups = self._groups()

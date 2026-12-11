@@ -1029,3 +1029,71 @@ def test_proportion_check_keeps_a_lean_every_cell_shares():
               fmc.FixSettings(hypernegative_rule='weight', coexpression_gate=True, proportion_check=True), truth=truth)
     rec = {r['fluorophore']: r for r in res.recovery}
     assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+
+
+# ---------------------------------------------------------------------------
+# Stable draws, the lasso's selection share and the eligibility ramp
+# ---------------------------------------------------------------------------
+
+def test_stable_subsample_changes_by_one_member_when_the_set_does():
+    priority = np.random.default_rng(5).random(1000)
+    members = np.arange(0, 1000, 2)
+    full = fmc.stable_subsample(members, 100, priority, key=3)
+    assert full.size == 100 and np.all(np.diff(full) > 0) and np.all(np.isin(full, members))
+    less = fmc.stable_subsample(members[members != full[40]], 100, priority, key=3)
+    assert np.setdiff1d(full, less).tolist() == [full[40]] and np.setdiff1d(less, full).size == 1
+    assert np.intersect1d(full, fmc.stable_subsample(members, 100, priority, key=4)).size < 60
+    assert np.array_equal(fmc.stable_subsample(members, 600, priority), members)
+    parts = fmc.stable_parts(priority, 5, key=2)
+    assert set(parts.tolist()) == {0, 1, 2, 3, 4}
+    assert np.array_equal(parts[members], fmc.stable_parts(priority[members], 5, key=2))
+
+
+def test_cut_ramp_is_half_at_the_cut_and_flat_beyond_its_ends():
+    assert fmc.cut_ramp(1.0, 2.0, 0.5, 2.0) == 0.0 and fmc.cut_ramp(4.0, 2.0, 0.5, 2.0) == 1.0
+    assert fmc.cut_ramp(2.0, 2.0, 0.5, 2.0) == pytest.approx(0.5)
+    assert 0.0 < fmc.cut_ramp(1.5, 2.0, 0.5, 2.0) < 0.5 < fmc.cut_ramp(3.0, 2.0, 0.5, 2.0) < 1.0
+    assert fmc.cut_ramp(np.nan, 2.0, 0.5, 2.0) == 0.0 and fmc.cut_ramp(-1.0, 2.0, 0.5, 2.0) == 0.0
+    assert fmc.cut_ramp(1.0, 0.0, 0.5, 2.0) == 1.0 and fmc.cut_ramp(0.0, 0.0, 0.5, 2.0) == 0.0
+
+
+def test_glasso_share_is_full_for_the_true_source_and_keeps_the_chosen_fit():
+    rng = np.random.default_rng(14)
+    n = 6000
+    X = rng.normal(0, 1000, (n, 6))
+    X[:, 2] = 0.7 * X[:, 1] + rng.normal(0, 300, n)
+    y = 0.08 * X[:, 1] + rng.normal(0, 50, n)
+    beta, lam = fmc.glasso_row(X, y, fmc.FixSettings())
+    shared, lam_shared, share = fmc.glasso_row(X, y, fmc.FixSettings(), with_share=True)
+    assert lam_shared == lam and share[1] == 1.0
+    assert np.all((share >= 0) & (share <= 1))
+    chosen = beta != 0
+    assert np.array_equal(shared[chosen], beta[chosen])
+    assert np.all((shared != 0) == (share > 0))
+
+
+@pytest.mark.parametrize('options', [dict(stable_draws=True), dict(glasso_share=True), dict(eligibility_ramp=True),
+                                     dict(hypernegative_graded=True),
+                                     dict(stable_draws=True, glasso_share=True, eligibility_ramp=True,
+                                          hypernegative_graded=True)])
+def test_graded_options_recover_the_injected_error_and_repeat(options):
+    truth, wrong, names, unstained, stained, _ab = experiment(n=30_000)
+    s = fmc.FixSettings(**options)
+    res = run(wrong, names, unstained, stained, s, truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    assert all(r['deg_after'] < 0.5 for r in res.recovery if r['fluorophore'] != 'Dye 4')
+    assert np.array_equal(run(wrong, names, unstained, stained, s).spectra, res.spectra)
+    logged = [r for r in res.coefficient_log if not r['not_eligible']]
+    if options.get('glasso_share'):
+        assert all(0.0 <= r['glasso_share'] <= 1.0 for r in logged if np.isfinite(r['glasso_share']))
+    if options.get('eligibility_ramp'):
+        assert all(0.0 < r['eligibility'] <= 1.0 for r in logged if np.isfinite(r['eligibility']))
+    if options.get('hypernegative_graded'):
+        assert all(r['trust'] <= r['hypernegative_part'] + 1e-12 for r in logged)
+
+
+def test_eligibility_ramp_ends_are_validated():
+    truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
+    with pytest.raises(ValueError):
+        run(wrong, names, unstained, stained, fmc.FixSettings(eligibility_low=2.0, eligibility_high=1.0))

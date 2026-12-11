@@ -395,6 +395,10 @@ GATES_LIFTED = (
 LEAKAGE_CHANNELS = ('all', 'negative')
 # generator keys of seed_streams, one stream per purpose and fluorophore
 _STREAM_EVIDENCE, _STREAM_LASSO, _STREAM_SLOPES, _STREAM_DOWNSAMPLE, _STREAM_SMOOTH, _STREAM_LINE = 1, 2, 3, 4, 5, 6
+# stable_draws: the generator key of the events' fixed random order, the purposes that have no generator of
+# their own, and the turn of that order from one purpose and fluorophore to the next
+_STREAM_ORDER, _STREAM_LEAKAGE, _STREAM_FOLDS, _STREAM_HALVES = 7, 8, 9, 10
+_ORDER_TURN = 0.6180339887498949
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +459,25 @@ class FixSettings:
     ``smooth_updates``, ``smooth_rounds``, ``smooth_fraction`` and
     ``smooth_mode`` are read by ``smooth_fix`` and ``spectral_correction``,
     not by ``fix_my_unmix``.
+
+    Four options that put a graded answer in the place of a yes or no are
+    off. ``stable_draws``: every subsample and split of the events follows
+    one fixed random order of the events (``stable_subsample``), so a set
+    that gains or loses an event keeps the rest of its subsample; without
+    it a changed set is drawn afresh. ``glasso_share``: a pair's agreement
+    with the joint lasso is scaled by the share of the lasso's fits that
+    keep the pair (``glasso_row``), where otherwise a pair the one chosen
+    fit leaves out has none. ``eligibility_ramp``: the coverage, rise and
+    span tests of a pair scale its trust along a ramp from
+    ``eligibility_low`` to ``eligibility_high`` times each cut
+    (``cut_ramp``), where otherwise a pair below a cut is refused; with
+    ``glasso_share`` the lasso's own span and rise tests scale that share
+    the same way. ``hypernegative_graded``: where the hypernegative weight
+    lets only a part of a coefficient through, the coefficient stays whole
+    and its trust is multiplied by that part, and the stop rules judge the
+    part of its error that can be taken; otherwise the coefficient is cut
+    to the part and keeps full trust however small the part, and has none
+    when no part passes.
     """
     max_iter: int = 20
     downsample: int = 0                     # 0: off; else events kept (stratified)
@@ -481,6 +504,7 @@ class FixSettings:
     hypernegative_low: float = 2.0          # 'weight': full trust up to this excess (standard errors, or floors)
     hypernegative_high: float = 5.0         # 'weight': no trust from this excess
     hypernegative_floor: float = 0.005      # 'weight': the least share of events one unit of excess stands for
+    hypernegative_graded: bool = False      # 'weight': trust scaled by the part of the coefficient that passes
     fitted_noise: bool = True               # per-event noise from the controls' spread in two terms
     fitted_boundaries: bool = True          # ... and the per-event positive and negative boundaries from it too
     proportion_check: bool = True           # phase one: a lean the source's cells do not share loses its trust
@@ -591,6 +615,11 @@ class FixSettings:
     keep_history: bool = False
     seed: int = 42
     seed_streams: bool = False              # one generator per purpose and fluorophore, not one shared
+    stable_draws: bool = False              # subsamples and splits follow one fixed random order of the events
+    glasso_share: bool = False              # lasso agreement scaled by the share of the lasso's fits that keep the pair
+    eligibility_ramp: bool = False          # a pair's coverage, rise and span tests are ramps about their cuts
+    eligibility_low: float = 0.5            # eligibility_ramp: no trust at this multiple of a cut
+    eligibility_high: float = 2.0           # eligibility_ramp: full trust from this multiple
     smooth_updates: bool = True             # smooth_fix: rounds averaged, not one run adopted
     smooth_rounds: int = 10
     smooth_fraction: float = 0.5            # share of the stained events each round draws
@@ -1042,8 +1071,50 @@ def half_sample_mode(x: np.ndarray) -> float:
     return float(y.mean())
 
 
+def stable_subsample(members: np.ndarray, size: int, priority: np.ndarray, key: int = 0) -> np.ndarray:
+    """
+    The ``size`` of ``members`` (ascending indices) that come first in a
+    fixed random order, ascending. ``priority`` holds one random number in
+    [0, 1) per index, drawn once; ``key`` turns that order, so each purpose
+    and fluorophore reads its own from the one array. A set that gains or
+    loses a member changes its subsample by at most one member, where a
+    fresh draw from the changed set would replace all of it.
+    """
+    size = int(size)
+    if members.size <= size:
+        return members
+    order = np.mod(priority[members] + key * _ORDER_TURN, 1.0)
+    return np.sort(members[np.argpartition(order, size - 1)[:size]])
+
+
+def stable_parts(priority: np.ndarray, parts: int, key: int = 0) -> np.ndarray:
+    """
+    The part (0 to ``parts`` - 1) each event falls in, from its own place
+    in the fixed random order (``stable_subsample``): an event keeps its
+    part whichever other events are in the set.
+    """
+    return np.minimum((np.mod(priority + key * _ORDER_TURN, 1.0) * parts).astype(np.int64), parts - 1)
+
+
+def cut_ramp(value: float, cut: float, low: float, high: float) -> float:
+    """
+    0 where ``value`` is at most ``low`` times ``cut``, 1 from ``high``
+    times it, and a smooth S-curve in the logarithm of ``value / cut``
+    between (a half at the cut when ``low`` and ``high`` are reciprocal).
+    0 when either is not a number; a cut of zero or less is passed by any
+    value above it.
+    """
+    if not (np.isfinite(value) and np.isfinite(cut)):
+        return 0.0
+    if cut <= 0:
+        return float(value > cut)
+    if value <= 0:
+        return 0.0
+    return float(smoothstep(np.log(value / cut), np.log(low), np.log(high)))
+
+
 def negative_bound(x: np.ndarray, t_event: np.ndarray, tail: float, rng, max_events: int = 50_000,
-                   min_events: int = 200) -> float:
+                   min_events: int = 200, priority: np.ndarray | None = None, key: int = 0) -> float:
     """
     Upper bound of a sample's own negative population in one channel, as the
     autogating plugin's ``tail`` threshold: the events below their own
@@ -1053,12 +1124,17 @@ def negative_bound(x: np.ndarray, t_event: np.ndarray, tail: float, rng, max_eve
     ``2 mode - quantile(lower half, 2 tail)``. The spread of the negative
     population in the stained sample (other dyes' spillover spread,
     collinearity) is in this bound; the unstained threshold does not see
-    it. -inf when too few events are negative.
+    it. -inf when too few events are negative. More than ``max_events``
+    negative events are subsampled: with ``rng``, or with ``priority`` (one
+    per event) by ``stable_subsample``.
     """
     neg = np.asarray(x, dtype=np.float64)[np.asarray(x) <= t_event]
     if neg.size < min_events:
         return -np.inf
-    if neg.size > max_events:
+    if neg.size > max_events and priority is not None:
+        members = np.flatnonzero(np.asarray(x) <= t_event)
+        neg = np.asarray(x, dtype=np.float64)[stable_subsample(members, max_events, priority, key)]
+    elif neg.size > max_events:
         neg = neg[rng.choice(neg.size, max_events, replace=False)]
     mode = half_sample_mode(neg)
     lower = neg[neg <= mode]
@@ -1245,8 +1321,8 @@ def _anchored_kernel(xb, Yb, Tb, Lb, xk, Yk, Tk, start, floor: int, s: FixSettin
 
 
 def anchored_slopes(x: np.ndarray, Y: np.ndarray, T_target: np.ndarray, t_source: np.ndarray, start: np.ndarray,
-                    rng, s: FixSettings,
-                    T_lower: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                    rng, s: FixSettings, T_lower: np.ndarray | None = None,
+                    priority: np.ndarray | None = None, key: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Residual spillover slope from one source into every target, fitted on
     the source's clearly positive events (``x > t_source``) through the
@@ -1268,7 +1344,9 @@ def anchored_slopes(x: np.ndarray, Y: np.ndarray, T_target: np.ndarray, t_source
     while a band around the current line trims both tails. The first pass
     stays one-sided, so a large negative coefficient is found before the
     band centres on it. The bulk is subsampled to ``max_truncated_events``
-    for its centre; the positive events are capped at the same number.
+    for its centre; the positive events are capped at the same number
+    (both with ``rng``, or with ``priority``, one per event, by
+    ``stable_subsample``).
     Runs in the compiled kernel when it is built and ``use_kernel`` is set,
     with the same results.
 
@@ -1282,10 +1360,14 @@ def anchored_slopes(x: np.ndarray, Y: np.ndarray, T_target: np.ndarray, t_source
     bulk = np.flatnonzero(~bright_all)
     if m == 0 or bright.size < floor or bulk.size < floor:
         return np.full(m, np.nan), np.zeros(m, dtype=np.int64), np.full(m, np.nan)
-    if bulk.size > s.max_truncated_events:
-        bulk = np.sort(rng.choice(bulk, int(s.max_truncated_events), replace=False))
-    if bright.size > s.max_truncated_events:
-        bright = np.sort(rng.choice(bright, int(s.max_truncated_events), replace=False))
+    if priority is not None:
+        bulk = stable_subsample(bulk, s.max_truncated_events, priority, key)
+        bright = stable_subsample(bright, s.max_truncated_events, priority, key)
+    else:
+        if bulk.size > s.max_truncated_events:
+            bulk = np.sort(rng.choice(bulk, int(s.max_truncated_events), replace=False))
+        if bright.size > s.max_truncated_events:
+            bright = np.sort(rng.choice(bright, int(s.max_truncated_events), replace=False))
     args = (x[bright], Y[bright], T_target[bright], None if T_lower is None else T_lower[bright],
             x[bulk], Y[bulk], T_target[bulk], start, floor, s)
     if _kernel is not None and s.use_kernel:
@@ -1307,7 +1389,8 @@ def _cut_bins(values: np.ndarray, breaks: np.ndarray) -> np.ndarray:
 
 def envelope_slopes(x: np.ndarray, Y: np.ndarray, t_source: np.ndarray, T_target: np.ndarray,
                     spread_var: np.ndarray, neg_var: np.ndarray, source_mask: np.ndarray | None,
-                    start: np.ndarray, rng, s: FixSettings, T_lower: np.ndarray | None = None) -> dict | None:
+                    start: np.ndarray, rng, s: FixSettings, T_lower: np.ndarray | None = None,
+                    priority: np.ndarray | None = None, key: int = 0) -> dict | None:
     """
     Residual spillover of one source into every target, with the
     diagnostics its trust weight needs (after ``.fix.envelope.slope.batch()``).
@@ -1336,7 +1419,8 @@ def envelope_slopes(x: np.ndarray, Y: np.ndarray, t_source: np.ndarray, T_target
     events used.
 
     ``Y``, ``T_target`` and ``T_lower`` are (n, m); a transposed view of a
-    target-major (m, n) array avoids every copy.
+    target-major (m, n) array avoids every copy. ``priority`` (one per
+    event) and ``key`` are ``anchored_slopes``' stable subsampling.
 
     Returns a dict of (m,) arrays, or None when too few events remain.
     """
@@ -1349,13 +1433,14 @@ def envelope_slopes(x: np.ndarray, Y: np.ndarray, t_source: np.ndarray, T_target
         x, t_source = x[keep], t_source[keep]
         Yt, Tt = np.take(Yt, keep, axis=1), np.take(Tt, keep, axis=1)
         Lt = None if Lt is None else np.take(Lt, keep, axis=1)
+        priority = None if priority is None else priority[keep]
     n = len(x)
     if n < s.min_negative_events:
         return None
 
     seed = int(rng.integers(0, 2 ** 31 - 1))
     slope_t, n_t, se_fit = anchored_slopes(x, Yt.T, Tt.T, t_source, start, np.random.default_rng(seed), s,
-                                           None if Lt is None else Lt.T)
+                                           None if Lt is None else Lt.T, priority, key)
     slope_mask = np.where(np.isfinite(slope_t) & (np.abs(slope_t) <= s.max_coefficient), slope_t, 0.0)
     neg = (Yt - slope_mask[:, None] * x[None, :]) < Tt      # targets x events
     pos = x > t_source
@@ -1457,7 +1542,8 @@ def _envelope_lines(out: dict, centre: np.ndarray, bin_n: np.ndarray, neg_n: np.
 
 def envelope_slopes_indexed(u_t: np.ndarray, tm_t: np.ndarray, ntm_t: np.ndarray | None, t_clear_t: np.ndarray,
                             src: int, chans: list, spread_var: np.ndarray, neg_var: np.ndarray,
-                            source_mask: np.ndarray | None, start: np.ndarray, rng, s: FixSettings) -> dict | None:
+                            source_mask: np.ndarray | None, start: np.ndarray, rng, s: FixSettings,
+                            priority: np.ndarray | None = None, key: int = 0) -> dict | None:
     """
     ``envelope_slopes`` of fluorophore ``src`` into the channels ``chans``,
     from the fluorophores x events arrays of abundances (``u_t``), upper and
@@ -1472,13 +1558,14 @@ def envelope_slopes_indexed(u_t: np.ndarray, tm_t: np.ndarray, ntm_t: np.ndarray
     """
     if not (s.pair_kernel and PAIR_KERNEL_AVAILABLE):
         return envelope_slopes(u_t[src], u_t[chans].T, t_clear_t[src], tm_t[chans].T, spread_var, neg_var,
-                               source_mask, start, rng, s, None if ntm_t is None else ntm_t[chans].T)
+                               source_mask, start, rng, s, None if ntm_t is None else ntm_t[chans].T, priority, key)
     m = len(chans)
     x, t_source = u_t[src], t_clear_t[src]
     keep = None
     if source_mask is not None:
         keep = np.flatnonzero(source_mask | (x <= t_source))
         x, t_source = x[keep], t_source[keep]
+        priority = None if priority is None else priority[keep]
 
     def events(local: np.ndarray) -> np.ndarray:
         """Columns of the event arrays from positions among the kept events."""
@@ -1496,6 +1583,9 @@ def envelope_slopes_indexed(u_t: np.ndarray, tm_t: np.ndarray, ntm_t: np.ndarray
     bright, bulk = np.flatnonzero(pos), np.flatnonzero(~pos)
     if m == 0 or bright.size < floor or bulk.size < floor:
         bright = bulk = np.empty(0, dtype=np.int64)
+    elif priority is not None:
+        bulk = stable_subsample(bulk, s.max_truncated_events, priority, key)
+        bright = stable_subsample(bright, s.max_truncated_events, priority, key)
     else:
         if bulk.size > s.max_truncated_events:
             bulk = np.sort(anchor_rng.choice(bulk, int(s.max_truncated_events), replace=False))
@@ -1629,7 +1719,8 @@ def _lasso_path(X: np.ndarray, y: np.ndarray, lambdas: np.ndarray | None, n_lamb
     return {'lambda': np.asarray(lambdas, dtype=np.float64), 'beta': beta, 'intercept': y_mean - x_centre @ beta}
 
 
-def glasso_row(X: np.ndarray, y: np.ndarray, s: FixSettings) -> tuple[np.ndarray, float]:
+def glasso_row(X: np.ndarray, y: np.ndarray, s: FixSettings, half: np.ndarray | None = None,
+               with_share: bool = False) -> tuple:
     """
     One row of the residual spillover matrix by neighbourhood-selection
     lasso (``.glasso.select.lambda()``). The penalty comes from a two-way
@@ -1639,16 +1730,26 @@ def glasso_row(X: np.ndarray, y: np.ndarray, s: FixSettings) -> tuple[np.ndarray
     selected sources are then refitted by least squares, without the
     penalty's shrinkage (R keeps the shrunken coefficients, which leaves
     every correction short by the penalty). Returns the coefficients and
-    the chosen ``lambda``.
+    the chosen ``lambda``. ``half`` (0 or 1 per event) names the two halves;
+    by default every other event.
+
+    With ``with_share`` a third value is returned: for every source, the
+    share of the fits that keep it, over the fit on all events and on each
+    half, at the chosen ``lambda`` and its two neighbours on the grid. A
+    source kept by some of those fits but not by the chosen one gets its
+    coefficient from least squares on every source that any of them keeps,
+    so its size can be compared with the pair slope.
     """
     full = _lasso_path(X, y, None, s.glasso_n_lambda, s.glasso_lambda_min_ratio)
     grid = full['lambda']
     if not np.any(grid > 0):
-        return np.zeros(X.shape[1]), 0.0
-    half = np.arange(len(y)) % 2
+        return (np.zeros(X.shape[1]), 0.0, np.zeros(X.shape[1])) if with_share else (np.zeros(X.shape[1]), 0.0)
+    half = np.arange(len(y)) % 2 if half is None else half
+    half_paths = []
 
     def holdout(train, test):
         fit = _lasso_path(X[train], y[train], grid, s.glasso_n_lambda, s.glasso_lambda_min_ratio)
+        half_paths.append(fit['beta'])
         pred = X[test] @ fit['beta'] + fit['intercept'][None, :]
         return np.mean((y[test][:, None] - pred) ** 2, axis=0)
 
@@ -1663,11 +1764,21 @@ def glasso_row(X: np.ndarray, y: np.ndarray, s: FixSettings) -> tuple[np.ndarray
     if s.glasso_refit and support.size:
         design = np.column_stack([np.ones(len(y)), X[:, support]])
         beta[support] = np.linalg.lstsq(design, y, rcond=None)[0][1:]
-    return beta, float(grid[li])
+    if not with_share:
+        return beta, float(grid[li])
+    near = [k for k in (li - 1, li, li + 1) if 0 <= k < len(grid)]
+    kept_in = np.mean([path[:, k] != 0 for path in (full['beta'], *half_paths) for k in near], axis=0)
+    some = np.flatnonzero(kept_in > 0)
+    extra = np.isin(some, support, invert=True)
+    if extra.any():
+        design = np.column_stack([np.ones(len(y)), X[:, some]])
+        beta[some[extra]] = np.linalg.lstsq(design, y, rcond=None)[0][1:][extra]
+    return beta, float(grid[li]), kept_in
 
 
 def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var: np.ndarray, rng,
-                  s: FixSettings, warm: np.ndarray | None = None) -> np.ndarray:
+                  s: FixSettings, warm: np.ndarray | None = None, priority: np.ndarray | None = None,
+                  share: np.ndarray | None = None) -> np.ndarray:
     """
     Residual spillover matrix (source x target, zero diagonal) by
     ``correct.spectra.glasso()``'s phase one: every target's compensated
@@ -1683,10 +1794,21 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
     target slopes) the first negativity mask has them removed, so a source
     whose spillover lifts its positive events above the target's boundary
     is not left out of the fit that should find it.
+
+    With ``priority`` (one per event) the target-negative events are
+    subsampled by ``stable_subsample`` and the lasso's two halves are the
+    events of even and of odd index. With ``share`` (source x target,
+    filled here) each pair gets the share of the lasso's fits that keep it
+    (``glasso_row``): the negativity mask then removes each coefficient
+    times its share, and with ``eligibility_ramp`` the span and rise tests
+    scale the share along their ramps where otherwise they zero the
+    coefficient.
     """
     n_fluor = u.shape[1]
     rngs = rng if isinstance(rng, (list, tuple)) else [rng] * n_fluor
     out = np.zeros((n_fluor, n_fluor))
+    if share is not None:
+        share[:] = 0.0
     u_t = np.ascontiguousarray(u.T)                         # fluorophores x events
     tm_t = np.ascontiguousarray(tm.T)
     if warm is not None:
@@ -1703,16 +1825,24 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
         neg = np.flatnonzero(neg_mask)
         if neg.size < s.min_negative_events:
             continue
-        beta = None
+        beta = kept_in = None
         for _p in range(max(int(s.max_mask_passes), 1)):
-            idx = neg if neg.size <= s.max_truncated_events else \
-                np.sort(rng.choice(neg, int(s.max_truncated_events), replace=False))
-            b, _lam = glasso_row(u[np.ix_(idx, sources)], u[idx, t], s)
+            if priority is not None:
+                idx = stable_subsample(neg, s.max_truncated_events, priority, _STREAM_LASSO * 1000 + t)
+            else:
+                idx = neg if neg.size <= s.max_truncated_events else \
+                    np.sort(rng.choice(neg, int(s.max_truncated_events), replace=False))
+            fit = glasso_row(u[np.ix_(idx, sources)], u[idx, t], s, None if priority is None else idx % 2,
+                             share is not None)
+            b = fit[0]
             b[np.abs(b) < s.glasso_tolerance] = 0.0
             b[np.abs(b) > s.max_coefficient] = 0.0
             beta = b
             coefficients[:] = 0.0
             coefficients[sources] = b
+            if share is not None:
+                kept_in = np.where(b != 0, fit[2], 0.0)
+                coefficients[sources] *= kept_in
             nxt_mask = u_t[t] - u @ coefficients <= tm_t[t]
             if np.count_nonzero(nxt_mask) < s.min_negative_events:
                 break
@@ -1725,9 +1855,18 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
         noise = np.sqrt(max(float(neg_var[t]), 0.0))
         for k in np.flatnonzero(beta):
             span = float(np.ptp(u_t[sources[k], neg])) if neg.size > 1 else 0.0
-            if not (span > s.min_span * abs(thresholds[sources[k]]) and abs(beta[k]) * span >= s.min_rise * noise):
+            if kept_in is not None and s.eligibility_ramp:
+                kept_in[k] *= cut_ramp(span, s.min_span * abs(thresholds[sources[k]]), s.eligibility_low,
+                                       s.eligibility_high) \
+                    * cut_ramp(abs(beta[k]) * span, s.min_rise * noise, s.eligibility_low, s.eligibility_high)
+                if kept_in[k] <= 0:
+                    beta[k] = 0.0
+            elif not (span > s.min_span * abs(thresholds[sources[k]])
+                      and abs(beta[k]) * span >= s.min_rise * noise):
                 beta[k] = 0.0
         out[sources, t] = beta
+        if share is not None:
+            share[sources, t] = np.where(beta != 0, kept_in, 0.0)
     return out
 
 
@@ -1904,13 +2043,17 @@ def extract_raw_signature(raw: np.ndarray, spectra: np.ndarray, abundance: np.nd
 
 
 def leakage(raw: np.ndarray, design: np.ndarray, target_row: int, panel_rows: list,
-            rng, max_events: int = 20_000) -> float:
+            rng, max_events: int = 20_000, priority: np.ndarray | None = None, key: int = 0) -> float:
     """
     Median off-target abundance in a fluorophore's own population as a
     fraction of its own median (``.fix.leakage()``); NaN when the own
-    median is not positive.
+    median is not positive. More than ``max_events`` events are subsampled:
+    with ``rng``, or with ``priority`` (one per event) by
+    ``stable_subsample``.
     """
-    if len(raw) > max_events:
+    if len(raw) > max_events and priority is not None:
+        raw = raw[stable_subsample(np.arange(len(raw)), max_events, priority, key)]
+    elif len(raw) > max_events:
         raw = raw[rng.choice(len(raw), max_events, replace=False)]
     unmixed = unmix_ols(raw, design)
     on = np.median(unmixed[:, target_row])
@@ -1923,17 +2066,20 @@ def leakage(raw: np.ndarray, design: np.ndarray, target_row: int, panel_rows: li
 
 
 def residual_change(raw: np.ndarray, design: np.ndarray, design_trial: np.ndarray, rng,
-                    max_events: int = 20_000) -> float:
+                    max_events: int = 20_000, priority: np.ndarray | None = None, key: int = 0) -> float:
     """
     Relative change of the OLS residual sum of squares of ``raw`` when the
     design changes from ``design`` to ``design_trial`` (same events for
     both); NaN when there are no events or no residual. A change that lies
     inside the span of the design leaves the residual unchanged, so this
-    only sees the out-of-span part of a signature change.
+    only sees the out-of-span part of a signature change. Subsampled as
+    ``leakage``.
     """
     if len(raw) == 0:
         return np.nan
-    if len(raw) > max_events:
+    if len(raw) > max_events and priority is not None:
+        raw = raw[stable_subsample(np.arange(len(raw)), max_events, priority, key)]
+    elif len(raw) > max_events:
         raw = raw[rng.choice(len(raw), max_events, replace=False)]
 
     def rss(d):
@@ -2137,10 +2283,13 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('The AF penalty needs a positive width.')
     if s.af_exclude < 0:
         raise ValueError('The AF exclusion needs a number of directions of 0 (off) or more.')
+    if not 0.0 < s.eligibility_low < s.eligibility_high:
+        raise ValueError('The eligibility ramp needs 0 < low < high.')
 
 
 def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, spread: np.ndarray | None,
-                    s: FixSettings, rng, n_events: int | None = None, square: np.ndarray | None = None) -> dict:
+                    s: FixSettings, rng, n_events: int | None = None, square: np.ndarray | None = None,
+                    priority: np.ndarray | None = None) -> dict:
     """
     Clearly positive events of every source fluorophore and the weight they
     earn.
@@ -2160,7 +2309,8 @@ def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, sprea
     Returns ``t_clear`` (n, F) per-event boundaries, ``bound`` (F,), per
     source ``n_clear``, ``baseline``, ``excess`` and ``weight``, and each
     event's ``dominant`` fluorophore (None without ``source_dominant``).
-    ``rng`` is one generator, or one per fluorophore.
+    ``rng`` is one generator, or one per fluorophore; ``priority`` (one per
+    event) is ``negative_bound``'s stable subsampling.
     """
     n_fluor = u.shape[1]
     n_events = len(u) if n_events is None else int(n_events)
@@ -2168,7 +2318,8 @@ def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, sprea
     tm = spread_thresholds(u, thresholds, spread, s.spread_kappa, square=square)
     tm0 = spread_thresholds(u0, thresholds, spread, s.spread_kappa, square=square)
     dyn = _dynamic_range(u, thresholds)
-    bound = np.array([negative_bound(u[:, f], tm[:, f], s.negative_tail, rngs[f], s.negative_bound_events)
+    bound = np.array([negative_bound(u[:, f], tm[:, f], s.negative_tail, rngs[f], s.negative_bound_events,
+                                     priority=priority, key=_STREAM_EVIDENCE * 1000 + f)
                       for f in range(n_fluor)])
     t_clear = np.maximum(tm, bound[None, :])
     clear = u > t_clear
@@ -2300,17 +2451,23 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
         prior = variant_leakage_prior(spectra_fluor, [variant_deltas[i] for i in fl], bg.basis, s.span_fraction)
 
     def joint_lasso(u, tm, thresholds, neg_var, warm=None):
-        """``glasso_matrix`` over the channels that are not excluded (zero rows and columns for those)."""
+        """``glasso_matrix`` over the channels that are not excluded (zero rows and columns for those), and
+        with ``glasso_share`` the share of the lasso's fits that keep each pair (else None)."""
         rngs = streams(_STREAM_LASSO, n_fluor)
+        share = np.zeros((n_fluor, n_fluor)) if s.glasso_share else None
         if not excluded.any():
-            return glasso_matrix(u, tm, thresholds, neg_var, rngs, s, warm)
+            return glasso_matrix(u, tm, thresholds, neg_var, rngs, s, warm, draw_order, share), share
         rngs = [rngs[k] for k in kept] if isinstance(rngs, list) else rngs
         out = np.zeros((n_fluor, n_fluor))
         if kept.size < 2:
-            return out
+            return out, share
+        share_kept = None if share is None else np.zeros((kept.size, kept.size))
         out[np.ix_(kept, kept)] = glasso_matrix(u[:, kept], tm[:, kept], thresholds[kept], neg_var[kept], rngs, s,
-                                                None if warm is None else warm[np.ix_(kept, kept)])
-        return out
+                                                None if warm is None else warm[np.ix_(kept, kept)], draw_order,
+                                                share_kept)
+        if share is not None:
+            share[np.ix_(kept, kept)] = share_kept
+        return out, share
 
     stained_fit = {k: stained[k] for k in ('abundance', 'residual', 'af_idx', 'af_scale')}
     unstained_fit = {k: unstained[k] for k in ('abundance', 'residual', 'af_idx', 'af_scale')}
@@ -2324,6 +2481,9 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                                  s.downsample_background_frac, s.downsample_min_stratum,
                                  rng if not s.seed_streams else np.random.default_rng([s.seed, _STREAM_DOWNSAMPLE]))
         stained_fit = {k: v[keep] for k, v in stained_fit.items()}
+    # stable_draws: one random number per event, drawn once, that every subsample and split is read from
+    draw_order = np.random.default_rng([s.seed, _STREAM_ORDER]).random(len(stained_fit['abundance'])) \
+        if s.stable_draws else None
 
     parent_of = {}
     for row, parent in (tandems or ()):
@@ -2367,21 +2527,22 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
         tm = spread_thresholds(u, thresholds, bound_line, s.spread_kappa, square=bound_square)
         ntm = spread_thresholds(u, neg_thresholds, bound_line, s.spread_kappa, side='lower', square=bound_square)
         evidence = source_evidence(u, u0, thresholds, bound_line, s, streams(_STREAM_EVIDENCE, n_fluor), n_events,
-                                   square=bound_square)
+                                   square=bound_square, priority=draw_order)
         t_clear = evidence['t_clear']
         dominant = evidence['dominant']
 
         marker = eye.copy()
         trust = eye.copy()
+        taken_part = np.ones((n_fluor, n_fluor))            # hypernegative_graded: the part of each coefficient that passes
         pair_log = []
         source_log = []
         rows_of = {}
         candidates = []
-        joint = None
+        joint = joint_share = None
         anchored = np.zeros((n_fluor, n_fluor))
         if s.glasso_check and not s.glasso_warm:
             say(f'Phase one: iteration {it}, joint lasso')
-            joint = joint_lasso(u, tm, thresholds, neg_var)
+            joint, joint_share = joint_lasso(u, tm, thresholds, neg_var)
         slope_rngs = streams(_STREAM_SLOPES, n_fluor)
         u_t = np.ascontiguousarray(u.T)                     # channels x events
         tm_t = np.ascontiguousarray(tm.T)
@@ -2409,7 +2570,8 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 spread_var = np.zeros(len(chans)) if spread_fl is None else spread_fl[src, chans]
                 est = envelope_slopes_indexed(u_t, tm_t, ntm_t, t_clear_t, src, chans, spread_var, neg_var[chans],
                                               None if dominant is None else dominant == src, slope_warm[src, chans],
-                                              slope_rngs[src] if s.seed_streams else slope_rngs, s)
+                                              slope_rngs[src] if s.seed_streams else slope_rngs, s,
+                                              draw_order, _STREAM_SLOPES * 1000 + src)
             line_of = {}
             if est is not None and s.line_start == 'refused':
                 refused = [ci for ci in range(len(chans)) if not np.isfinite(est['slope_anchored'][ci])
@@ -2419,7 +2581,8 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     own &= dominant == src
                 bulk = np.flatnonzero(u[:, src] <= t_clear[:, src])
                 if refused and own.sum() >= s.min_negative_events and bulk.size >= s.min_bin_negative:
-                    bulk = bulk[::max(1, bulk.size // int(s.max_truncated_events))]
+                    bulk = bulk[::max(1, bulk.size // int(s.max_truncated_events))] if draw_order is None else \
+                        stable_subsample(bulk, s.max_truncated_events, draw_order, _STREAM_LINE * 1000 + src)
                     x_own = u[own, src] - float(np.median(u[bulk, src]))
                     if np.all(x_own > 0):
                         for ci in refused:
@@ -2435,7 +2598,8 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     again = envelope_slopes_indexed(u_t, tm_t, ntm_t, t_clear_t, src, sub, spread_var[started],
                                                     neg_var[sub], None if dominant is None else dominant == src,
                                                     np.array([line_of[ci][0] for ci in started]),
-                                                    np.random.default_rng([s.seed, _STREAM_LINE, src, it]), s)
+                                                    np.random.default_rng([s.seed, _STREAM_LINE, src, it]), s,
+                                                    draw_order, _STREAM_SLOPES * 1000 + src)
                     if again is not None:
                         for key in ('slope', 'slope_anchored', 'se', 'slope_alt', 'disagreement', 'coverage', 'n',
                                     'span', 'noise', 'se_fit'):
@@ -2450,7 +2614,8 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     own &= dominant == src
                 bulk = np.flatnonzero(u[:, src] <= t_clear[:, src])
                 if own.sum() >= s.min_negative_events and bulk.size >= s.min_bin_negative:
-                    bulk = bulk[::max(1, bulk.size // int(s.max_truncated_events))]
+                    bulk = bulk[::max(1, bulk.size // int(s.max_truncated_events))] if draw_order is None else \
+                        stable_subsample(bulk, s.max_truncated_events, draw_order, _STREAM_LINE * 1000 + src)
                     x_own = u[own, src] - float(np.median(u[bulk, src]))
                     if np.all(x_own > 0):
                         ch = parent_of[src]
@@ -2466,7 +2631,8 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                        'slope_median': np.nan, 'se': np.nan, 'se_fit': np.nan, 'disagreement': np.nan,
                        'coverage': np.nan, 'span': np.nan, 'noise': np.nan, 'not_eligible': 'no.slope',
                        'slope_glasso': np.nan if joint is None else float(joint[src, ch]),
-                       'glasso_agreement': np.nan, 'source_weight': w_src, 'hypernegative_base': np.nan,
+                       'glasso_agreement': np.nan, 'glasso_share': np.nan, 'eligibility': np.nan,
+                       'source_weight': w_src, 'hypernegative_base': np.nan,
                        'hypernegative_after': np.nan, 'hypernegative_new': np.nan,
                        'shared_sources': 1, 'shared_factor': 1.0, 'trust': 0.0,
                        'line_slope': np.nan, 'line_share': np.nan, 'zero_share': np.nan, 'line_start': False,
@@ -2489,8 +2655,22 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 # the first test a measured slope fails to earn trust: enough target-negative events among the
                 # brightest source events, a believable size, a rise across the source's range of at least
                 # min_rise noise SDs of the target, and a range that clears the source's own threshold
+                eligible = 1.0
                 if est is None or not np.isfinite(slope_use):
                     not_eligible = 'no.slope'
+                elif s.eligibility_ramp:
+                    # each test scales the pair's trust along a ramp about its cut (the size test stays a
+                    # limit); the first test that leaves no trust is the one named
+                    parts = (('coverage', cut_ramp(est['coverage'][ci], s.min_negative_frac, s.eligibility_low,
+                                                   s.eligibility_high)),
+                             ('size', float(abs(slope_use) <= s.max_coefficient)),
+                             ('rise', cut_ramp(abs(slope_use) * est['span'][ci], s.min_rise * est['noise'][ci],
+                                               s.eligibility_low, s.eligibility_high)),
+                             ('span', cut_ramp(est['span'][ci], s.min_span * abs(thresholds[src]),
+                                               s.eligibility_low, s.eligibility_high)))
+                    not_eligible = next((name for name, part in parts if part <= 0), '')
+                    eligible = float(np.prod([part for _name, part in parts]))
+                    row['eligibility'] = eligible
                 elif not est['coverage'][ci] >= s.min_negative_frac:
                     not_eligible = 'coverage'
                 elif not abs(slope_use) <= s.max_coefficient:
@@ -2528,13 +2708,16 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                         se = est['se_fit'][ci]
                     # a coefficient whose uncertainty cannot be judged earns no trust
                     w = prior_var / (prior_var + se ** 2) if np.isfinite(se) and se > 0 else 0.0
-                    w *= w_src
+                    w *= w_src * eligible
                     dis = est['disagreement'][ci]
                     if np.isfinite(dis) and dis > s.max_disagreement:
                         w *= s.max_disagreement / dis
                     if joint is not None:
                         g = float(joint[src, ch])
                         agree = 0.0 if g == 0.0 else max(0.0, 1.0 - abs(slope_use - g) / (abs(slope_use) + abs(g)))
+                        if joint_share is not None:
+                            agree *= float(joint_share[src, ch])
+                            row['glasso_share'] = float(joint_share[src, ch])
                         row['glasso_agreement'] = agree
                         w *= agree
                     marker[src, ch] = slope_use
@@ -2546,10 +2729,13 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
 
         if s.glasso_check and s.glasso_warm:
             say(f'Phase one: iteration {it}, joint lasso')
-            joint = joint_lasso(u, tm, thresholds, neg_var, anchored)
+            joint, joint_share = joint_lasso(u, tm, thresholds, neg_var, anchored)
             for src, ch, r in candidates:
                 g = float(joint[src, ch])
                 agree = 0.0 if g == 0.0 else max(0.0, 1.0 - abs(marker[src, ch] - g) / (abs(marker[src, ch]) + abs(g)))
+                if joint_share is not None:
+                    agree *= float(joint_share[src, ch])
+                    pair_log[r]['glasso_share'] = float(joint_share[src, ch])
                 trust[src, ch] *= agree
                 pair_log[r].update(slope_glasso=g, glasso_agreement=agree, trust=float(trust[src, ch]))
 
@@ -2608,8 +2794,14 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                             part = middle
                         else:
                             top = middle
-                    share, after = (1.0, weigh(part)[1]) if part > 0 else (0.0, after)
-                    marker[src, ch] *= part
+                    if s.hypernegative_graded:
+                        # the coefficient stays whole and its trust is the part that passes, so a pair of
+                        # which almost nothing passes has almost no trust
+                        share, after = part, (weigh(part)[1] if part > 0 else after)
+                        taken_part[src, ch] = part
+                    else:
+                        share, after = (1.0, weigh(part)[1]) if part > 0 else (0.0, after)
+                        marker[src, ch] *= part
                 trust[src, ch] *= share
                 pair_log[r].update(hypernegative_base=base, hypernegative_after=after,
                                    hypernegative_new=max(after - base, 0.0), hypernegative_part=float(part),
@@ -2685,14 +2877,16 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
         # 'trusted' the whole error of every coefficient with any trust (a partly trusted step is small
         # while its error is not); 'settled' the whole error of every coefficient with at least
         # stop_trust trust, so a slope too weakly trusted ever to finish does not hold phase one open
+        # with hypernegative_graded a coefficient's error counts by the part of it that can be taken
+        reach_error = slope_error * taken_part
         if s.stop_rule == 'all':
-            judged_error = slope_error
+            judged_error = reach_error
         elif s.stop_rule == 'applied':
             judged_error = trust * slope_error
         elif s.stop_rule == 'trusted':
-            judged_error = np.where(trust > 0, slope_error, 0.0)
+            judged_error = np.where(trust > 0, reach_error, 0.0)
         else:
-            judged_error = np.where(trust >= s.stop_trust, slope_error, 0.0)
+            judged_error = np.where(trust >= s.stop_trust, reach_error, 0.0)
         off = np.abs(judged_error[off_diag])
         delta = float(np.std(judged_error, ddof=1))
         delta_q = float(np.quantile(off, s.convergence_quantile))
@@ -2878,8 +3072,14 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     return out
 
                 places = np.arange(idx.size)
-                folds = np.array_split(np.random.default_rng(s.seed + (f + 1) * 2003).permutation(places),
-                                       int(s.restricted_folds)) if callable(row_for) else [places]
+                if not callable(row_for):
+                    folds = [places]
+                elif draw_order is None:
+                    folds = np.array_split(np.random.default_rng(s.seed + (f + 1) * 2003).permutation(places),
+                                           int(s.restricted_folds))
+                else:
+                    fold_of = stable_parts(draw_order[idx], int(s.restricted_folds), _STREAM_FOLDS * 1000 + f)
+                    folds = [places[fold_of == k] for k in range(int(s.restricted_folds))]
                 was, change = [], []
                 for k, scored in enumerate(folds):
                     row = row_for if not callable(row_for) else row_for(
@@ -2949,12 +3149,17 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 design_trial = np.vstack([bg.basis, trial])
                 cond_after = condition_number(design_trial)
                 leak_seed = s.seed + (f + 1) * 1009
-                leak_before = leakage(residual[idx], design, k_bg + f, leak_rows, np.random.default_rng(leak_seed))
+                leak_order = None if draw_order is None else draw_order[idx]
+                leak_key = _STREAM_LEAKAGE * 1000 + f
+                leak_before = leakage(residual[idx], design, k_bg + f, leak_rows, np.random.default_rng(leak_seed),
+                                      priority=leak_order, key=leak_key)
                 leak_after = leakage(residual[idx], design_trial, k_bg + f, leak_rows,
-                                     np.random.default_rng(leak_seed))
+                                     np.random.default_rng(leak_seed), priority=leak_order, key=leak_key)
                 positive = np.flatnonzero(u[:, f] > tm[:, f])
                 resid_change = residual_change(residual[positive], design, design_trial,
-                                               np.random.default_rng(leak_seed + 1))
+                                               np.random.default_rng(leak_seed + 1),
+                                               priority=None if draw_order is None else draw_order[positive],
+                                               key=leak_key)
                 restricted_change = restricted_z = np.nan
                 if s.residual_gate == 'restricted':
                     restricted_change, restricted_z = held_out_change(row_for if row_for is not None else trial[f],
@@ -3008,9 +3213,14 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     return backsolved[f], 0.0
                 added, weight = outside_span(part['signature']), 1.0
                 if s.combined_part == 'replicated':
-                    order = np.random.default_rng(s.seed + (f + 1) * 3001).permutation(len(events))
+                    if draw_order is None:
+                        order = np.random.default_rng(s.seed + (f + 1) * 3001).permutation(len(events))
+                        sides = (order[: len(order) // 2], order[len(order) // 2:])
+                    else:
+                        side = stable_parts(draw_order[events], 2, _STREAM_HALVES * 1000 + f)
+                        sides = (np.flatnonzero(side == 0), np.flatnonzero(side == 1))
                     halves = []
-                    for chosen in (order[: len(order) // 2], order[len(order) // 2:]):
+                    for chosen in sides:
                         half = extract_raw_signature(
                             residual[events[np.sort(chosen)]], spectra_new, u[events[np.sort(chosen)]], f, active,
                             s.intercept, s.multivariate, s.ridge, s.n_levels, s.min_bin_events,
