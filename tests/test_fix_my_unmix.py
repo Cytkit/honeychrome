@@ -1097,3 +1097,20 @@ def test_eligibility_ramp_ends_are_validated():
     truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
     with pytest.raises(ValueError):
         run(wrong, names, unstained, stained, fmc.FixSettings(eligibility_low=2.0, eligibility_high=1.0))
+
+
+def test_residual_ramp_scales_the_step_where_the_gate_is_lifted():
+    truth, wrong, names, unstained, stained, _ab = experiment(n=30_000)
+    lifted = dict(fmc.GATES_LIFTED)
+    ramped = fmc.FixSettings(**{**lifted, 'residual_ramp': True})
+    res = run(wrong, names, unstained, stained, ramped, truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    assert rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    steps = [e['residual_step'] for e in res.signature_log if np.isfinite(e['residual_step'])]
+    assert steps and all(0.0 <= step <= 1.0 for step in steps)
+    held = run(truth, names, unstained, stained, ramped)
+    free = run(truth, names, unstained, stained, fmc.FixSettings(**lifted))
+    assert fmc.row_angle(truth, held.spectra).sum() <= fmc.row_angle(truth, free.spectra).sum()
+    gated = run(wrong, names, unstained, stained, fmc.FixSettings(residual_ramp=True))
+    assert all(np.isnan(e['residual_step']) for e in gated.signature_log)
+    assert np.array_equal(gated.spectra, run(wrong, names, unstained, stained).spectra)

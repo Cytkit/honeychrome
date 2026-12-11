@@ -460,8 +460,11 @@ class FixSettings:
     ``smooth_mode`` are read by ``smooth_fix`` and ``spectral_correction``,
     not by ``fix_my_unmix``.
 
-    Four options that put a graded answer in the place of a yes or no are
-    off. ``stable_draws``: every subsample and split of the events follows
+    Four settings put a graded answer in the place of a yes or no and are
+    on: with them a change of one part in a billion in the starting
+    spectra no longer changes the result (it moved it by a third to a half
+    of the whole correction on two fully stained panels), at no loss on
+    bead mixtures with known spectra. ``stable_draws``: every subsample and split of the events follows
     one fixed random order of the events (``stable_subsample``), so a set
     that gains or loses an event keeps the rest of its subsample; without
     it a changed set is drawn afresh. ``glasso_share``: a pair's agreement
@@ -478,6 +481,15 @@ class FixSettings:
     part of its error that can be taken; otherwise the coefficient is cut
     to the part and keeps full trust however small the part, and has none
     when no part passes.
+
+    ``residual_ramp`` is off. With it, where the residual gate is not
+    'restricted' (the rounds of ``smooth_fix`` under ``relax_settings``),
+    the restricted residual is still measured and scales the row's step:
+    no step where the residual of the row's held-out events does not fall
+    with the candidate, the whole step from a fall of ``restricted_min_z``
+    of its standard errors, an S-curve between. For the combined row each
+    fold is scored by the out-of-span part measured on the other folds,
+    with the back-solved row and the replication weight of all the events.
     """
     max_iter: int = 20
     downsample: int = 0                     # 0: off; else events kept (stratified)
@@ -504,7 +516,7 @@ class FixSettings:
     hypernegative_low: float = 2.0          # 'weight': full trust up to this excess (standard errors, or floors)
     hypernegative_high: float = 5.0         # 'weight': no trust from this excess
     hypernegative_floor: float = 0.005      # 'weight': the least share of events one unit of excess stands for
-    hypernegative_graded: bool = False      # 'weight': trust scaled by the part of the coefficient that passes
+    hypernegative_graded: bool = True       # 'weight': trust scaled by the part of the coefficient that passes
     fitted_noise: bool = True               # per-event noise from the controls' spread in two terms
     fitted_boundaries: bool = True          # ... and the per-event positive and negative boundaries from it too
     proportion_check: bool = True           # phase one: a lean the source's cells do not share loses its trust
@@ -609,15 +621,16 @@ class FixSettings:
     residual_margin: float = 0.0            # relative tolerance of the 'no_increase' and 'decrease' gates
     restricted_folds: int = 5               # 'restricted': parts the row's events are split into; each is scored by a fit on the rest
     restricted_min_z: float = 3.0           # 'restricted': fall of the held-out residual a candidate needs, in its standard errors
+    residual_ramp: bool = False             # residual gate not 'restricted': that fall scales the row's step, 0 to restricted_min_z
     use_kernel: bool = True                 # compiled pair slopes when built
     pair_kernel: bool = True                # each source's pair slopes in the compiled kernel, events read in place
     n_threads: int = 0                      # kernel threads; 0 = all cores
     keep_history: bool = False
     seed: int = 42
     seed_streams: bool = False              # one generator per purpose and fluorophore, not one shared
-    stable_draws: bool = False              # subsamples and splits follow one fixed random order of the events
-    glasso_share: bool = False              # lasso agreement scaled by the share of the lasso's fits that keep the pair
-    eligibility_ramp: bool = False          # a pair's coverage, rise and span tests are ramps about their cuts
+    stable_draws: bool = True               # subsamples and splits follow one fixed random order of the events
+    glasso_share: bool = True               # lasso agreement scaled by the share of the lasso's fits that keep the pair
+    eligibility_ramp: bool = True           # a pair's coverage, rise and span tests are ramps about their cuts
     eligibility_low: float = 0.5            # eligibility_ramp: no trust at this multiple of a cut
     eligibility_high: float = 2.0           # eligibility_ramp: full trust from this multiple
     smooth_updates: bool = True             # smooth_fix: rounds averaged, not one run adopted
@@ -3014,7 +3027,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             if reject is None and not_joint and s.phase_two_fallback == 'reject':
                 reject = 'not.joint'
             leak_before = leak_after = cond_after = resid_change = like = implausible = np.nan
-            restricted_change = restricted_z = np.nan
+            restricted_change = restricted_z = residual_step = np.nan
             taken_out = []
             gate_read = []                                  # (dye, amount of the change along it, share of cells on the line)
             tandem_reason = ''
@@ -3108,7 +3121,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 conditioning, leakage and the residual gate (``row_for``: the candidate fitted on a part of
                 the row's events, for the restricted gate; default the candidate as it is). Returns (reject,
                 trial, like, implausible, cond_after, leak_before, leak_after, resid_change)."""
-                nonlocal restricted_change, restricted_z
+                nonlocal restricted_change, restricted_z, residual_step
                 reject = None
                 trial = None
                 like = implausible = cond_after = leak_before = leak_after = resid_change = np.nan
@@ -3168,16 +3181,26 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                                                np.random.default_rng(leak_seed + 1),
                                                priority=None if draw_order is None else draw_order[positive],
                                                key=leak_key)
-                restricted_change = restricted_z = np.nan
-                if s.residual_gate == 'restricted':
+                restricted_change = restricted_z = residual_step = np.nan
+                ramp = s.residual_ramp and s.residual_gate != 'restricted'
+                if s.residual_gate == 'restricted' or ramp:
                     restricted_change, restricted_z = held_out_change(row_for if row_for is not None else trial[f],
                                                                       design_trial)
+                if ramp and np.isfinite(restricted_z):
+                    # the row goes the share of the way to the candidate that its held-out residual supports
+                    residual_step = float(smoothstep(-restricted_z, 0.0, s.restricted_min_z))
+                    if residual_step < 1.0:
+                        part = spectra_new[f] + residual_step * (trial[f] - spectra_new[f])
+                        trial[f] = part / part.max()
+                        cond_after = condition_number(np.vstack([bg.basis, trial]))
                 if cond_after > s.max_condition_increase * cond_curr:
                     reject = 'conditioning'
                 elif np.isfinite(leak_before) and np.isfinite(leak_after) and \
                         leak_after >= (1.0 + s.leakage_margin) * leak_before:
                     reject = 'leakage'
-                elif np.isfinite(restricted_z) and restricted_z > -s.restricted_min_z:
+                elif ramp and residual_step <= 0.0:
+                    reject = 'residual'
+                elif s.residual_gate == 'restricted' and np.isfinite(restricted_z) and restricted_z > -s.restricted_min_z:
                     reject = 'residual'
                 elif np.isfinite(resid_change) and (
                         (s.residual_gate == 'no_increase' and resid_change > s.residual_margin)
@@ -3209,16 +3232,19 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 change = row / row.max() - spectra_new[f]
                 return change - np.linalg.lstsq(design.T, change, rcond=None)[0] @ design
 
-            def combined_on(events, f=f):
+            def combined_on(events, weight=None, f=f):
                 """(row, weight): phase one's back-solved row of f plus the part of the row re-measured on
                 ``events`` that lies outside the span. With ``combined_part='replicated'`` that part is
                 scaled by the cosine between its two estimates from random halves of the events (0 when they
-                disagree in sign), so detector noise, which does not replicate, adds little."""
+                disagree in sign), so detector noise, which does not replicate, adds little. A ``weight``
+                given is used as it is."""
                 part = extract_raw_signature(
                     residual[events], spectra_new, u[events], f, active, s.intercept, s.multivariate, s.ridge,
                     s.n_levels, s.min_bin_events, s.min_negative_events, background_raw, det_names)
                 if part is None:
                     return backsolved[f], 0.0
+                if weight is not None:
+                    return backsolved[f] + weight * outside_span(part['signature']), weight
                 added, weight = outside_span(part['signature']), 1.0
                 if s.combined_part == 'replicated':
                     if draw_order is None:
@@ -3259,8 +3285,21 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     target, outside_weight = combined_on(idx)
                     outside_size = float(np.linalg.norm(target - backsolved[f]))
                     candidate = 'combined'
+
+                def combined_row_on(events, f=f, weight=outside_weight):
+                    """The combined row of f with its out-of-span part measured on a part of its events, stepped
+                    as the candidate is (the folds of the restricted residual under ``residual_ramp``)."""
+                    stepped = np.maximum(spectra_new[f] + s.step * (combined_on(events, weight)[0] - spectra_new[f]), 0.0)
+                    return stepped / stepped.max() if stepped.max() > 0 else None
+
+                if use_backsolved:
+                    row_for = None
+                elif s.phase_two_adopt == 'combined':
+                    row_for = combined_row_on if s.residual_ramp and s.residual_gate != 'restricted' else None
+                else:
+                    row_for = remeasured_on
                 reject, trial, like, implausible, cond_after, leak_before, leak_after, resid_change = judge(
-                    target, row_for=None if use_backsolved or s.phase_two_adopt == 'combined' else remeasured_on)
+                    target, row_for=row_for)
             # the back-solved row as a second candidate when the re-measured one failed a gate that says
             # nothing against the row itself and phase one's evidence for the row is strong
             if (reject is not None and s.phase_two_rescue == 'backsolved' and reject in s.rescue_reasons
@@ -3300,6 +3339,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             entry.update(af_likeness=like, implausible_frac=implausible, leak_before=leak_before, leak_after=leak_after,
                          condition_after=cond_after, resid_change=resid_change,
                          restricted_change=restricted_change, restricted_z=restricted_z,
+                         residual_step=residual_step,
                          outside_weight=outside_weight, outside_size=outside_size,
                          coexpressed=' | '.join(fnames[g] for g in taken_out),
                          coexpression_read=' | '.join(f'{fnames[g]} {amount:+.4f} {share:.3f}'
