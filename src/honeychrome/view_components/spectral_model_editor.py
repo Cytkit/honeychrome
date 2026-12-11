@@ -1966,7 +1966,7 @@ class SpectralControlsEditor(QFrame):
         gate of its tube gets that gate as a per-sample gate on the tube (shown
         in Raw Data, where it can be edited or reverted) and the unstained
         negative that gave the best spectrum. A control the cleaner switched to another tube of its fluorophore
-        takes that tube, its negative and major channel, and its Pos/Neg gates
+        takes that tube, its particle type, negative and major channel, and its Pos/Neg gates
         are placed on the new tube (the cleaned result is already stored).
         A control with no such tube becomes a library control using the
         reference library profile for its fluorophore on this detector set,
