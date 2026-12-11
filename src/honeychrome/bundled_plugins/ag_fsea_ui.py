@@ -49,7 +49,7 @@ import ag_core
 import ag_fsea
 import ag_fsea_library as fl
 import ag_help_texts
-from ag_widgets import add_concertina_page, make_concertina
+from ag_widgets import add_concertina_page, block_wheel, make_concertina
 from honeychrome.view_components.focus_mode import mark_focus_chrome
 
 log = ag_core.get_logger(__name__)
@@ -202,7 +202,7 @@ class EnrichmentTab(QWidget):
         row = QHBoxLayout(test_widget)
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QLabel("<b>Test:</b>"))
-        self.cb_comparison = QComboBox()
+        self.cb_comparison = block_wheel(QComboBox())
         self.cb_comparison.setToolTip(
             "What the enrichment tests: a comparison between groups, or the trend with a "
             "numeric variable set on the Results page. Run runs the chosen kind (all group "
@@ -240,7 +240,7 @@ class EnrichmentTab(QWidget):
         row.addWidget(b_bundled)
         layout.addLayout(row)
         form = QFormLayout()
-        self.cb_species = QComboBox()
+        self.cb_species = block_wheel(QComboBox())
         for sp in fl.SPECIES:
             self.cb_species.addItem(sp, sp)
         self.cb_species.currentIndexChanged.connect(self._on_species_changed)
@@ -262,7 +262,7 @@ class EnrichmentTab(QWidget):
     def _build_features_page(self, page):
         layout = QVBoxLayout(page)
         form = QFormLayout()
-        self.cb_anchor = QComboBox()
+        self.cb_anchor = block_wheel(QComboBox())
         self.cb_anchor.setToolTip(
             "Abundance features are each population's share of this population, so samples "
             "with different numbers of events, debris or dead cells compare on the same footing.")
@@ -274,7 +274,7 @@ class EnrichmentTab(QWidget):
             chk.toggled.connect(self._on_feature_types_changed)
             self.chk_types[key] = chk
             form.addRow(chk)
-        self.cb_readout = QComboBox()
+        self.cb_readout = block_wheel(QComboBox())
         for key, text in READOUT_LABELS.items():
             self.cb_readout.addItem(text, key)
         self.cb_readout.currentIndexChanged.connect(self._on_readout_changed)
@@ -301,7 +301,7 @@ class EnrichmentTab(QWidget):
         ml = QVBoxLayout(match_page)
         frow = QHBoxLayout()
         frow.addWidget(QLabel("Show:"))
-        self.cb_match_filter = QComboBox()
+        self.cb_match_filter = block_wheel(QComboBox())
         self.cb_match_filter.addItem("All rows", 'all')
         self.cb_match_filter.addItem("Rows that did not match", 'unmatched')
         self.cb_match_filter.currentIndexChanged.connect(self._fill_matches)
@@ -328,20 +328,20 @@ class EnrichmentTab(QWidget):
     def _build_run_page(self, page):
         layout = QVBoxLayout(page)
         form = QFormLayout()
-        self.cb_metric = QComboBox()
+        self.cb_metric = block_wheel(QComboBox())
         for key, text in METRIC_LABELS.items():
             self.cb_metric.addItem(text, key)
         self.cb_metric.currentIndexChanged.connect(self._on_run_settings_changed)
-        self.sb_perm = QSpinBox()
+        self.sb_perm = block_wheel(QSpinBox())
         self.sb_perm.setRange(100, ag_fsea.MAX_N_PERM)
         self.sb_perm.setSingleStep(500)
         self.sb_perm.setToolTip("Sample-label permutations. The smallest p-value a state can "
                                 "reach is about 2 / (permutations + 1).")
         self.sb_perm.valueChanged.connect(self._on_run_settings_changed)
-        self.sb_seed = QSpinBox()
+        self.sb_seed = block_wheel(QSpinBox())
         self.sb_seed.setRange(0, 2_147_483_647)
         self.sb_seed.valueChanged.connect(self._on_run_settings_changed)
-        self.sb_min_set = QSpinBox()
+        self.sb_min_set = block_wheel(QSpinBox())
         self.sb_min_set.setRange(3, 100)
         self.sb_min_set.setToolTip("States with fewer distinct matched features are not tested.")
         self.sb_min_set.valueChanged.connect(self._on_run_settings_changed)
@@ -362,7 +362,7 @@ class EnrichmentTab(QWidget):
             "marker's own background, measured in the sample's populations that are negative "
             "for it, before correlating.")
         self.chk_background.toggled.connect(self._on_run_settings_changed)
-        self.sb_reliability = QDoubleSpinBox()
+        self.sb_reliability = block_wheel(QDoubleSpinBox())
         self.sb_reliability.setRange(0.0, 0.9)
         self.sb_reliability.setSingleStep(0.05)
         self.sb_reliability.setDecimals(2)
@@ -441,7 +441,7 @@ class EnrichmentTab(QWidget):
         layout.addWidget(self.tbl_coherence)
         row = QHBoxLayout()
         row.addWidget(QLabel("State pair:"))
-        self.cb_pair = QComboBox()
+        self.cb_pair = block_wheel(QComboBox())
         self.cb_pair.setToolTip("Two states of the network: each donor's two scores, and their "
                                 "member features' correlations drawn along the gate tree.")
         self.cb_pair.currentIndexChanged.connect(self._on_pair_changed)
@@ -844,7 +844,7 @@ class EnrichmentTab(QWidget):
                 parent = info.get(rec.get('parent_key'), {}).get('label', '')
                 self.tbl_cells.setItem(r, 0, _item(rec.get('label', key), data=key))
                 self.tbl_cells.setItem(r, 1, _item(parent))
-                combo = QComboBox()
+                combo = block_wheel(QComboBox())
                 combo.addItem("—", '')
                 for ct in cell_types:
                     combo.addItem(ct, ct)

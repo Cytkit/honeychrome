@@ -18,6 +18,7 @@ import honeychrome.settings as settings
 from honeychrome.controller_components import experiment_paths
 from honeychrome.controller_components.job_gate import guard_while_busy
 from honeychrome.view_components.busy_cursor import with_busy_cursor
+from honeychrome.view_components.help_toggle_widget import WheelBlocker
 
 
 import numpy as np
@@ -196,10 +197,12 @@ class AppConfigDialog(QDialog):
         # --- Settings Widgets ---
 
         self.hist2dtype_combo = QComboBox()
+        self.hist2dtype_combo.installEventFilter(WheelBlocker(self.hist2dtype_combo))
         self.hist2dtype_combo.addItems(settings.hist2dtypes)
         form.addRow("2D plot type:", self.hist2dtype_combo)
 
         self.colourmap_combo = QComboBox()
+        self.colourmap_combo.installEventFilter(WheelBlocker(self.colourmap_combo))
         self.colourmap_combo.addItems(colourmap_choice)
         form.addRow("Colourmap (visit colorcet.com for definitions):", self.colourmap_combo)
 
@@ -208,6 +211,7 @@ class AppConfigDialog(QDialog):
         self.colourmap_combo.currentTextChanged.connect(self.set_swatch)
 
         self.heatmap_colourmap_combo = QComboBox()
+        self.heatmap_colourmap_combo.installEventFilter(WheelBlocker(self.heatmap_colourmap_combo))
         self.heatmap_colourmap_combo.addItems(heatmap_colourmap_choice)
         form.addRow("Heatmap colour palette (colorcet.com):", self.heatmap_colourmap_combo)
         self.heatmap_swatch = QLabel()
@@ -215,31 +219,37 @@ class AppConfigDialog(QDialog):
         self.heatmap_colourmap_combo.currentTextChanged.connect(self.set_heatmap_swatch)
 
         self.graphics_export_format_combo = QComboBox()
+        self.graphics_export_format_combo.installEventFilter(WheelBlocker(self.graphics_export_format_combo))
         self.graphics_export_format_combo.addItems(graphics_export_formats)
         form.addRow("Graphics Export Format:", self.graphics_export_format_combo)
 
         self.cytometry_plot_size_spin = QSpinBox()
+        self.cytometry_plot_size_spin.installEventFilter(WheelBlocker(self.cytometry_plot_size_spin))
         self.cytometry_plot_size_spin.setRange(100, 600)
         self.cytometry_plot_size_spin.setSingleStep(50)
         form.addRow("Cytometry Plot Size (pixels):", self.cytometry_plot_size_spin)
 
         self.nxn_tile_size_spin = QSpinBox()
+        self.nxn_tile_size_spin.installEventFilter(WheelBlocker(self.nxn_tile_size_spin))
         self.nxn_tile_size_spin.setRange(20, 300)
         self.nxn_tile_size_spin.setSingleStep(10)
         form.addRow("NxN plots tile size (pixels):", self.nxn_tile_size_spin)
 
         self.subsample_number_spin = QSpinBox()
+        self.subsample_number_spin.installEventFilter(WheelBlocker(self.subsample_number_spin))
         self.subsample_number_spin.setRange(1000, 1_000_000)
         self.subsample_number_spin.setSingleStep(1000)
         form.addRow("Number of events to export if 'Subsample' enabled (pixels):", self.subsample_number_spin)
 
         self.max_display_events_spin = QSpinBox()
+        self.max_display_events_spin.installEventFilter(WheelBlocker(self.max_display_events_spin))
         self.max_display_events_spin.setRange(10_000, 2_000_000)
         self.max_display_events_spin.setSingleStep(50_000)
         self.max_display_events_spin.setToolTip('Maximum events shown in cytometry display plots. Does not affect spectral process or unmixing.')
         form.addRow("Max display events:", self.max_display_events_spin)
 
         self.unmixing_cache_gb_spin = QSpinBox()
+        self.unmixing_cache_gb_spin.installEventFilter(WheelBlocker(self.unmixing_cache_gb_spin))
         self.unmixing_cache_gb_spin.setRange(1, 500)
         self.unmixing_cache_gb_spin.setSuffix(" GB")
         self.unmixing_cache_gb_spin.setToolTip('Disk space per experiment for temporary files Honeychrome can make again: unmixed '
@@ -268,33 +278,39 @@ class AppConfigDialog(QDialog):
         self._show_cache_size()
 
         self.histogram_resolution_spin = QSpinBox()
+        self.histogram_resolution_spin.installEventFilter(WheelBlocker(self.histogram_resolution_spin))
         self.histogram_resolution_spin.setRange(50, 400)
         self.histogram_resolution_spin.setSingleStep(50)
         form.addRow("Histogram resolution (bin count):", self.histogram_resolution_spin)
 
         self.density_cutoff_spin = QSpinBox()
+        self.density_cutoff_spin.installEventFilter(WheelBlocker(self.density_cutoff_spin))
         self.density_cutoff_spin.setRange(0, 1000)
         self.density_cutoff_spin.setSingleStep(10)
         form.addRow("Density cutoff (bin value):", self.density_cutoff_spin)
         self.density_cutoff_spin.setToolTip('Bin value threshold for first level of colourmap (below this level is transparent). Set to 0 for 1/255 of maximum value.')
 
         self.spectral_positive_gate_percent_spin = QSpinBox()
+        self.spectral_positive_gate_percent_spin.installEventFilter(WheelBlocker(self.spectral_positive_gate_percent_spin))
         self.spectral_positive_gate_percent_spin.setRange(0, 50)
         self.spectral_positive_gate_percent_spin.setSingleStep(1)
         form.addRow("Spectral control positive gate (brightest % of events):", self.spectral_positive_gate_percent_spin)
 
         self.spectral_negative_gate_percent_spin = QSpinBox()
+        self.spectral_negative_gate_percent_spin.installEventFilter(WheelBlocker(self.spectral_negative_gate_percent_spin))
         self.spectral_negative_gate_percent_spin.setRange(0, 50)
         self.spectral_negative_gate_percent_spin.setSingleStep(1)
         form.addRow("Spectral control negative gate (brightest % of events):", self.spectral_negative_gate_percent_spin)
 
         self.spectral_cleaning_n_candidates_spin = QSpinBox()
+        self.spectral_cleaning_n_candidates_spin.installEventFilter(WheelBlocker(self.spectral_cleaning_n_candidates_spin))
         self.spectral_cleaning_n_candidates_spin.setRange(50, 5000)
         self.spectral_cleaning_n_candidates_spin.setSingleStep(50)
         form.addRow("Control cleaning: candidate pool size (top-N by Major Channel):", self.spectral_cleaning_n_candidates_spin)
         self.spectral_cleaning_n_candidates_spin.setToolTip('Number of brightest events (by Major Channel) considered as cosine-similarity candidates during Clean Controls.')
 
         self.spectral_cleaning_n_spectral_spin = QSpinBox()
+        self.spectral_cleaning_n_spectral_spin.installEventFilter(WheelBlocker(self.spectral_cleaning_n_spectral_spin))
         self.spectral_cleaning_n_spectral_spin.setRange(10, 2000)
         self.spectral_cleaning_n_spectral_spin.setSingleStep(10)
         form.addRow("Control cleaning: events retained (least AF-similar):", self.spectral_cleaning_n_spectral_spin)
@@ -592,14 +608,17 @@ class InstrumentConfigDialog(QDialog):
 
         # --- Settings Widgets ---
         self.trigger_channel_combo = QComboBox()
+        self.trigger_channel_combo.installEventFilter(WheelBlocker(self.trigger_channel_combo))
         self.trigger_channel_combo.addItems(adc_channels)
         form.addRow("Trigger Channel:", self.trigger_channel_combo)
 
         self.width_channel_combo = QComboBox()
+        self.width_channel_combo.installEventFilter(WheelBlocker(self.width_channel_combo))
         self.width_channel_combo.addItems(adc_channels)
         form.addRow("Width Channel:", self.width_channel_combo)
 
         self.height_channel_combo = QComboBox()
+        self.height_channel_combo.installEventFilter(WheelBlocker(self.height_channel_combo))
         self.height_channel_combo.addItems(adc_channels)
         form.addRow("Height Channel:", self.height_channel_combo)
 
@@ -741,6 +760,7 @@ class ExperimentSettings(QDialog):
         form.addRow("Unmixed Samples Folder:", self.unmixed_samples_subdirectory_lineedit)
 
         self.magnitude_ceiling_combo = QComboBox()
+        self.magnitude_ceiling_combo.installEventFilter(WheelBlocker(self.magnitude_ceiling_combo))
         self.magnitude_ceiling_combo.addItems(magnitude_ceilings)
         form.addRow("Magnitude Ceiling of Raw Channels (traditionally a large power of 2):", self.magnitude_ceiling_combo)
 

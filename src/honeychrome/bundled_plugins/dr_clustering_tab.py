@@ -221,6 +221,7 @@ import drc_workspace_canvas
 import drc_workspace_export
 import drc_time_estimate
 import drc_run_align
+from ag_widgets import block_wheel
 import drc_umap_index
 import drc_gating_confirmation
 from transforms_panel import (
@@ -1703,25 +1704,6 @@ class RunManagementTable(CopyableTableWidget):
         return True
 
 
-def _make_scroll_guard(widget):
-    """
-    Return a ``wheelEvent`` handler that only scrolls when the widget
-    already has keyboard focus.
-
-    Assigning this to ``widget.wheelEvent`` prevents accidental value
-    changes when the user scrolls the panel without having clicked a field.
-    The widget must be clicked (or tabbed into) before scroll-wheel input
-    takes effect.
-    """
-    def _handler(event):
-        if widget.hasFocus():
-            # Delegate to the class-level handler so normal behaviour applies
-            type(widget).wheelEvent(widget, event)
-        else:
-            event.ignore()
-    return _handler
-
-
 class ConfigTab(QWidget):
     """
     Tab — Analysis Configuration
@@ -2324,18 +2306,16 @@ class ConfigTab(QWidget):
         self._cl_algo_group.buttonClicked.connect(self._on_cl_algo_changed)
         self._on_cl_algo_changed()   # set initial state
 
-        # Block scroll-wheel on all spinboxes and comboboxes so that
-        # accidental scrolling over a field doesn't silently change values.
-        # The widget must have explicit keyboard focus before wheel events act.
-        # PySide6 findChildren() accepts only a single type, not a tuple.
+        # Spin boxes and combo boxes ignore the mouse wheel, so scrolling the
+        # panel never changes a setting. PySide6 findChildren() accepts only a
+        # single type, not a tuple.
         _scroll_guarded = (
             self.findChildren(QSpinBox)
             + self.findChildren(QDoubleSpinBox)
             + self.findChildren(QComboBox)
         )
         for widget in _scroll_guarded:
-            widget.setFocusPolicy(Qt.StrongFocus)
-            widget.wheelEvent = _make_scroll_guard(widget)
+            block_wheel(widget)
 
     def set_run_lock(self, kind: str, running: bool):
         """
@@ -3424,7 +3404,7 @@ class GroupsStatsTab(QWidget):
         # Run selector row
         run_sel_row = QHBoxLayout()
         run_sel_row.addWidget(QLabel("Run:"))
-        self._run_combo = QComboBox()
+        self._run_combo = block_wheel(QComboBox())
         self._run_combo.setMinimumWidth(320)
         self._run_combo.setToolTip(
             "Select which run to use for statistics (DR runs are shown but "
@@ -3467,7 +3447,7 @@ class GroupsStatsTab(QWidget):
         contrast_row.addWidget(self.radio_pairwise)
         contrast_row.addSpacing(12)
         contrast_row.addWidget(QLabel("Reference:"))
-        self.reference_group_combo = QComboBox()
+        self.reference_group_combo = block_wheel(QComboBox())
         self.reference_group_combo.setMinimumWidth(140)
         self.reference_group_combo.currentTextChanged.connect(self._on_reference_group_changed)
         contrast_row.addWidget(self.reference_group_combo)
@@ -3484,7 +3464,7 @@ class GroupsStatsTab(QWidget):
         self.chk_paired.toggled.connect(self._on_paired_toggled)
         paired_row.addWidget(self.chk_paired)
         paired_row.addWidget(QLabel("Pairing variable:"))
-        self.pairing_variable_combo = QComboBox()
+        self.pairing_variable_combo = block_wheel(QComboBox())
         self.pairing_variable_combo.setMinimumWidth(140)
         self.pairing_variable_combo.setEnabled(False)
         self.pairing_variable_combo.setToolTip(
@@ -3495,7 +3475,7 @@ class GroupsStatsTab(QWidget):
         self.pairing_variable_combo.currentTextChanged.connect(self._on_pairing_variable_changed)
         paired_row.addWidget(self.pairing_variable_combo)
         paired_row.addWidget(QLabel("Individual effect:"))
-        self.pairing_mode_combo = QComboBox()
+        self.pairing_mode_combo = block_wheel(QComboBox())
         for text, key in (("Auto", 'auto'), ("Fixed (paired)", 'fixed'),
                           ("Random (repeated samples)", 'random')):
             self.pairing_mode_combo.addItem(text, key)
@@ -3587,7 +3567,7 @@ class GroupsStatsTab(QWidget):
 
         analysis_row = QHBoxLayout()
         analysis_row.addWidget(QLabel("Analysis:"))
-        self.stats_test_combo = QComboBox()
+        self.stats_test_combo = block_wheel(QComboBox())
         self.stats_test_combo.addItem("Compare groups", 'groups')
         self.stats_test_combo.addItem("Trend with a numeric covariate", 'trend')
         self.stats_test_combo.setToolTip(
@@ -3631,7 +3611,7 @@ class GroupsStatsTab(QWidget):
         config_row.addSpacing(20)
 
         config_row.addWidget(QLabel("FDR ≤"))
-        self.pval_spin = QDoubleSpinBox()
+        self.pval_spin = block_wheel(QDoubleSpinBox())
         self.pval_spin.setRange(0.001, 1.0)
         self.pval_spin.setSingleStep(0.01)
         self.pval_spin.setDecimals(3)
@@ -3644,7 +3624,7 @@ class GroupsStatsTab(QWidget):
         config_row.addWidget(self.pval_spin)
 
         config_row.addWidget(QLabel("Freq/Counts |log₂FC| ≥"))
-        self.fc_spin = QDoubleSpinBox()
+        self.fc_spin = block_wheel(QDoubleSpinBox())
         self.fc_spin.setRange(0.0, 10.0)
         self.fc_spin.setSingleStep(0.1)
         self.fc_spin.setDecimals(2)
@@ -3657,7 +3637,7 @@ class GroupsStatsTab(QWidget):
         config_row.addWidget(self.fc_spin)
 
         config_row.addWidget(QLabel("MFI |Δ| ≥"))
-        self.mfi_fc_spin = QDoubleSpinBox()
+        self.mfi_fc_spin = block_wheel(QDoubleSpinBox())
         self.mfi_fc_spin.setRange(0.0, 1.0e6)
         self.mfi_fc_spin.setSingleStep(0.01)
         self.mfi_fc_spin.setDecimals(3)
@@ -3673,7 +3653,7 @@ class GroupsStatsTab(QWidget):
 
         config_row.addSpacing(20)
         config_row.addWidget(QLabel("FDR:"))
-        self.fdr_scope_combo = QComboBox()
+        self.fdr_scope_combo = block_wheel(QComboBox())
         self.fdr_scope_combo.addItems(["Pooled (all comparisons)", "Per comparison"])
         self.fdr_scope_combo.setToolTip(
             "Which BH-FDR correction feeds the 'significant' flag on the "
@@ -3710,7 +3690,7 @@ class GroupsStatsTab(QWidget):
         method_row.addWidget(self.chk_mfi_hierarchical)
         method_row.addSpacing(20)
         method_row.addWidget(QLabel("Counts test:"))
-        self.counts_method_combo = QComboBox()
+        self.counts_method_combo = block_wheel(QComboBox())
         self.counts_method_combo.addItem(
             "Quasi-likelihood F (negative binomial, homogeneous designs)", 'ql')
         self.counts_method_combo.setToolTip(
@@ -3725,7 +3705,7 @@ class GroupsStatsTab(QWidget):
         method_row.addWidget(self.counts_method_combo)
         method_row.addSpacing(10)
         method_row.addWidget(QLabel("Library size:"))
-        self.normalisation_combo = QComboBox()
+        self.normalisation_combo = block_wheel(QComboBox())
         self.normalisation_combo.addItem("Total events", 'total')
         self.normalisation_combo.addItem("Robust (trimmed)", 'robust')
         self.normalisation_combo.setToolTip(
@@ -3741,19 +3721,19 @@ class GroupsStatsTab(QWidget):
 
         self.trend_box = QGroupBox("Trend")
         trend_form = QFormLayout(self.trend_box)
-        self.trend_var_combo = QComboBox()
+        self.trend_var_combo = block_wheel(QComboBox())
         self.trend_var_combo.setToolTip("Covariates ticked Numeric in the samples table.")
         self.trend_unit_edit = QLineEdit()
         self.trend_unit_edit.setPlaceholderText("e.g. weeks, days")
         self.trend_unit_edit.setToolTip("Unit of the covariate, for the slope and the axes.")
-        self.trend_question_combo = QComboBox()
+        self.trend_question_combo = block_wheel(QComboBox())
         self.trend_question_combo.addItem("Change with the covariate (groups together)", False)
         self.trend_question_combo.addItem("Does the change differ between two groups?", True)
         self.trend_question_combo.setToolTip(
             "The second asks whether the two groups ticked in Groups to Test change "
             "differently (group × trend), the reference group first. With pairing (e.g. "
             "two tissues of one donor) it tests the within-pair difference against the covariate.")
-        self.trend_shape_combo = QComboBox()
+        self.trend_shape_combo = block_wheel(QComboBox())
         for key, text in (('curve', "Smooth curve"), ('line', "Straight line"),
                           ('points', "Time points as groups")):
             self.trend_shape_combo.addItem(text, key)
@@ -3761,17 +3741,17 @@ class GroupsStatsTab(QWidget):
             "Smooth curve: any shape, one p-value for the covariate as a whole (an ANOVA-style "
             "F test). Straight line: a steady rise or fall. Time points as groups: each value is "
             "its own level, for designed time courses (day 0, 3, 7, 14).")
-        self.trend_df_spin = QSpinBox()
+        self.trend_df_spin = block_wheel(QSpinBox())
         self.trend_df_spin.setRange(1, 6)
         self.trend_df_spin.setToolTip(
             "How many bends the curve may make (1 = a straight line, 2 = one bend). Capped at "
             "one per 10 samples.")
-        self.trend_scale_combo = QComboBox()
+        self.trend_scale_combo = block_wheel(QComboBox())
         self.trend_scale_combo.addItem("Linear", 'linear')
         self.trend_scale_combo.addItem("Log2 (value + 1): slope per doubling", 'log2')
         self.trend_scale_combo.setToolTip(
             "Log2 suits time courses sampled on a doubling schedule (day 0, 1, 3, 7, 14, 28).")
-        self.trend_call_combo = QComboBox()
+        self.trend_call_combo = block_wheel(QComboBox())
         for key, text in (('either', "Curve or slope (each at FDR ÷ 2)"), ('curve', "Curve only"),
                           ('slope', "Slope only")):
             self.trend_call_combo.addItem(text, key)
@@ -3779,7 +3759,7 @@ class GroupsStatsTab(QWidget):
             "A cluster is called when the curve test or the slope test is significant, each at "
             "half the FDR so the combined error stays at the FDR set above; or by one test "
             "alone.")
-        self.trend_r2_spin = QDoubleSpinBox()
+        self.trend_r2_spin = block_wheel(QDoubleSpinBox())
         self.trend_r2_spin.setRange(0.0, 1.0)
         self.trend_r2_spin.setDecimals(2)
         self.trend_r2_spin.setSingleStep(0.05)
@@ -3787,7 +3767,7 @@ class GroupsStatsTab(QWidget):
             "Minimum partial R²: the share of the sample-to-sample variation the covariate "
             "explains, after groups and adjustment covariates. In large studies tiny trends "
             "become significant; this keeps them out.")
-        self.trend_patterns_spin = QSpinBox()
+        self.trend_patterns_spin = block_wheel(QSpinBox())
         self.trend_patterns_spin.setRange(0, 10)
         self.trend_patterns_spin.setSpecialValueText("Auto")
         self.trend_patterns_spin.setToolTip(
@@ -3939,7 +3919,7 @@ class GroupsStatsTab(QWidget):
         # ---- Viewing comparison ----
         viewing_row = QHBoxLayout()
         viewing_row.addWidget(QLabel("Viewing comparison:"))
-        self.viewing_comparison_combo = QComboBox()
+        self.viewing_comparison_combo = block_wheel(QComboBox())
         self.viewing_comparison_combo.setMinimumWidth(200)
         self.viewing_comparison_combo.setToolTip(
             "A single Run Statistics click can test several group "
@@ -3988,7 +3968,7 @@ class GroupsStatsTab(QWidget):
         pca_source_row.addWidget(self.pca_chk_loadings)
 
         pca_source_row.addWidget(QLabel("Top N"))
-        self.pca_n_loadings_spin = QSpinBox()
+        self.pca_n_loadings_spin = block_wheel(QSpinBox())
         self.pca_n_loadings_spin.setRange(1, 50)
         self.pca_n_loadings_spin.setValue(self.state.pca_n_loadings)
         self.pca_n_loadings_spin.setFixedWidth(60)
@@ -4017,14 +3997,14 @@ class GroupsStatsTab(QWidget):
 
         pca_appearance_row = QHBoxLayout()
         pca_appearance_row.addWidget(QLabel("Point size"))
-        self.pca_point_size_spin = QSpinBox()
+        self.pca_point_size_spin = block_wheel(QSpinBox())
         self.pca_point_size_spin.setRange(5, 500)
         self.pca_point_size_spin.setValue(int(self.state.pca_point_size))
         self.pca_point_size_spin.setFixedWidth(60)
         pca_appearance_row.addWidget(self.pca_point_size_spin)
 
         pca_appearance_row.addWidget(QLabel("Arrow width"))
-        self.pca_arrow_lw_spin = QDoubleSpinBox()
+        self.pca_arrow_lw_spin = block_wheel(QDoubleSpinBox())
         self.pca_arrow_lw_spin.setRange(0.1, 10.0)
         self.pca_arrow_lw_spin.setSingleStep(0.1)
         self.pca_arrow_lw_spin.setDecimals(1)
@@ -4040,7 +4020,7 @@ class GroupsStatsTab(QWidget):
         self._update_pca_arrow_color_btn()
 
         pca_appearance_row.addWidget(QLabel("Axis font size"))
-        self.pca_axis_fontsize_spin = QSpinBox()
+        self.pca_axis_fontsize_spin = block_wheel(QSpinBox())
         self.pca_axis_fontsize_spin.setRange(6, 24)
         self.pca_axis_fontsize_spin.setValue(self.state.pca_axis_fontsize)
         self.pca_axis_fontsize_spin.setFixedWidth(50)
@@ -4103,7 +4083,7 @@ class GroupsStatsTab(QWidget):
 
         pred_row = QHBoxLayout()
         pred_row.addWidget(QLabel("Comparison:"))
-        self.pred_comparison_combo = QComboBox()
+        self.pred_comparison_combo = block_wheel(QComboBox())
         self.pred_comparison_combo.setMinimumWidth(200)
         pred_row.addWidget(self.pred_comparison_combo)
         pred_row.addSpacing(12)
@@ -4127,7 +4107,7 @@ class GroupsStatsTab(QWidget):
         pred_row.addWidget(self.pred_chk_forest)
         pred_row.addSpacing(12)
         pred_row.addWidget(QLabel("Repeats"))
-        self.pred_repeats_spin = QSpinBox()
+        self.pred_repeats_spin = block_wheel(QSpinBox())
         self.pred_repeats_spin.setRange(1, 50)
         self.pred_repeats_spin.setValue(5)
         self.pred_repeats_spin.setFixedWidth(55)
@@ -4182,7 +4162,7 @@ class GroupsStatsTab(QWidget):
         age_layout.addWidget(age_hint)
         age_row = QHBoxLayout()
         age_row.addWidget(QLabel("Model on:"))
-        self.age_group_combo = QComboBox()
+        self.age_group_combo = block_wheel(QComboBox())
         self.age_group_combo.setMinimumWidth(160)
         self.age_group_combo.setToolTip(
             "The group the model is trained and judged on. Other groups of the trend run can be "
@@ -4202,13 +4182,13 @@ class GroupsStatsTab(QWidget):
             age_row.addWidget(w)
         age_row.addSpacing(12)
         age_row.addWidget(QLabel("Repeats"))
-        self.age_repeats_spin = QSpinBox()
+        self.age_repeats_spin = block_wheel(QSpinBox())
         self.age_repeats_spin.setRange(1, 50)
         self.age_repeats_spin.setValue(5)
         self.age_repeats_spin.setFixedWidth(55)
         age_row.addWidget(self.age_repeats_spin)
         age_row.addWidget(QLabel("Chance shuffles"))
-        self.age_perm_spin = QSpinBox()
+        self.age_perm_spin = block_wheel(QSpinBox())
         self.age_perm_spin.setRange(0, 2000)
         self.age_perm_spin.setSingleStep(50)
         self.age_perm_spin.setValue(drc_predictive.DEFAULT_AGE_PERMUTATIONS)
@@ -5009,7 +4989,7 @@ class GroupsStatsTab(QWidget):
             name_item.setToolTip(sample_path)
             self.table.setItem(row, 0, name_item)
 
-            combo = QComboBox()
+            combo = block_wheel(QComboBox())
             combo.addItems(opts)
             idx = combo.findText(group)
             combo.setCurrentIndex(max(0, idx))
@@ -12891,7 +12871,7 @@ class ClusterAnnotationTab(QWidget):
         # ---- Clustering run selector (shared by both sub-tabs below) ----
         run_row = QHBoxLayout()
         run_row.addWidget(QLabel("Clustering run:"))
-        self.run_combo = QComboBox()
+        self.run_combo = block_wheel(QComboBox())
         self.run_combo.setMinimumWidth(280)
         self.run_combo.setToolTip("Archived clustering run to annotate.")
         self.run_combo.currentIndexChanged.connect(self._on_run_changed)
@@ -12951,7 +12931,7 @@ class ClusterAnnotationTab(QWidget):
 
         viewing_row = QHBoxLayout()
         viewing_row.addWidget(QLabel("Viewing:"))
-        self.violin_channel_combo = QComboBox()
+        self.violin_channel_combo = block_wheel(QComboBox())
         self.violin_channel_combo.setMinimumWidth(200)
         self.violin_channel_combo.setToolTip(
             "Which checked channel's violin plot is currently shown."
@@ -12989,7 +12969,7 @@ class ClusterAnnotationTab(QWidget):
 
         map_row = QHBoxLayout()
         map_row.addWidget(QLabel("DR run:"))
-        self.dr_run_combo = QComboBox()
+        self.dr_run_combo = block_wheel(QComboBox())
         self.dr_run_combo.setFixedWidth(180)
         self.dr_run_combo.setToolTip(
             "Archived DR run to map this clustering run's labels onto."
@@ -13051,7 +13031,7 @@ class ClusterAnnotationTab(QWidget):
 
         suggest_row = QHBoxLayout()
         suggest_row.addWidget(QLabel("MEM threshold:"))
-        self.mem_threshold_spin = QDoubleSpinBox()
+        self.mem_threshold_spin = block_wheel(QDoubleSpinBox())
         self.mem_threshold_spin.setRange(0.5, 10.0)
         self.mem_threshold_spin.setSingleStep(0.5)
         self.mem_threshold_spin.setValue(2.0)
@@ -13063,7 +13043,7 @@ class ClusterAnnotationTab(QWidget):
         suggest_row.addWidget(self.mem_threshold_spin)
 
         suggest_row.addWidget(QLabel("Species:"))
-        self.species_combo = QComboBox()
+        self.species_combo = block_wheel(QComboBox())
         self.species_combo.addItem("Human", "human")
         self.species_combo.addItem("Mouse", "mouse")
         self.species_combo.setToolTip(
@@ -13098,7 +13078,7 @@ class ClusterAnnotationTab(QWidget):
 
         reference_row = QHBoxLayout()
         reference_row.addWidget(QLabel("MEM reference:"))
-        self.mem_reference_combo = QComboBox()
+        self.mem_reference_combo = block_wheel(QComboBox())
         self.mem_reference_combo.addItem("Other clusters", drc_cluster_id.MEM_REFERENCE_CLUSTERS)
         self.mem_reference_combo.addItem("Anchor population", drc_cluster_id.MEM_REFERENCE_ANCHOR)
         self.mem_reference_combo.setToolTip(
@@ -13112,7 +13092,7 @@ class ClusterAnnotationTab(QWidget):
         reference_row.addWidget(self.mem_reference_combo)
         reference_row.addWidget(QLabel("Anchor:"))
         self._anchor_choice = ''
-        self.anchor_combo = QComboBox()
+        self.anchor_combo = block_wheel(QComboBox())
         self.anchor_combo.currentIndexChanged.connect(self._on_anchor_changed)
         self.anchor_combo.setToolTip(
             "The reference population: it must contain the clustered cells.\n"
@@ -13331,7 +13311,7 @@ class ClusterAnnotationTab(QWidget):
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QLabel("Size:"))
-        slider = QSlider(Qt.Horizontal)
+        slider = block_wheel(QSlider(Qt.Horizontal))
         slider.setRange(20, 200)
         slider.setValue(pct)
         slider.setFixedWidth(120)

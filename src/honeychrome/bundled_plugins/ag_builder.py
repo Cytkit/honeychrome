@@ -279,7 +279,7 @@ THRESHOLD_FACTOR_TIP = (
 
 def _threshold_factor_spin(value: float) -> QDoubleSpinBox:
     """Spin box for a threshold factor (ag_core.scale_threshold)."""
-    spin = QDoubleSpinBox()
+    spin = block_wheel(QDoubleSpinBox())
     spin.setRange(*ag_core.THRESHOLD_FACTOR_RANGE)
     spin.setDecimals(2)
     spin.setSingleStep(0.1)
@@ -649,7 +649,7 @@ class GateParamDialog(QDialog):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight)
 
-        self.sb_quantile_trim = QDoubleSpinBox()
+        self.sb_quantile_trim = block_wheel(QDoubleSpinBox())
         self.sb_quantile_trim.setRange(0.0, 0.1)
         self.sb_quantile_trim.setDecimals(4)
         self.sb_quantile_trim.setSingleStep(0.0005)
@@ -659,7 +659,7 @@ class GateParamDialog(QDialog):
         )
         form.addRow("Quantile trim", self.sb_quantile_trim)
 
-        self.sb_axis_lo = QDoubleSpinBox()
+        self.sb_axis_lo = block_wheel(QDoubleSpinBox())
         self.sb_axis_lo.setRange(0.0, 1.0)
         self.sb_axis_lo.setDecimals(3)
         self.sb_axis_lo.setSingleStep(0.01)
@@ -675,7 +675,7 @@ class GateParamDialog(QDialog):
         )
         form.addRow("Axis lo (calc crop)", self.sb_axis_lo)
 
-        self.sb_axis_hi = QDoubleSpinBox()
+        self.sb_axis_hi = block_wheel(QDoubleSpinBox())
         self.sb_axis_hi.setRange(0.0, 1.0)
         self.sb_axis_hi.setDecimals(3)
         self.sb_axis_hi.setSingleStep(0.01)
@@ -687,7 +687,7 @@ class GateParamDialog(QDialog):
         )
         form.addRow("Axis hi (calc crop)", self.sb_axis_hi)
 
-        self.sb_tail_fraction = DecadeSpinBox()
+        self.sb_tail_fraction = block_wheel(DecadeSpinBox())
         self.sb_tail_fraction.setValue(float(params.get('tail_fraction',
                                                         ag_core.DEFAULT_TAIL_FRACTION)))
         self.sb_tail_fraction.setToolTip(
@@ -696,7 +696,7 @@ class GateParamDialog(QDialog):
         )
         form.addRow("Tail fraction", self.sb_tail_fraction)
 
-        self.sb_mixture_components = QSpinBox()
+        self.sb_mixture_components = block_wheel(QSpinBox())
         self.sb_mixture_components.setRange(2, 6)
         self.sb_mixture_components.setValue(int(params.get('mixture_components', 2)))
         self.sb_mixture_components.setToolTip(
@@ -710,7 +710,7 @@ class GateParamDialog(QDialog):
         self.sb_threshold_factor = _threshold_factor_spin(ag_core.threshold_factor(params))
         form.addRow("Threshold factor", self.sb_threshold_factor)
 
-        self.sb_width_sd = QDoubleSpinBox()
+        self.sb_width_sd = block_wheel(QDoubleSpinBox())
         self.sb_width_sd.setRange(0.5, 10.0)
         self.sb_width_sd.setDecimals(2)
         self.sb_width_sd.setSingleStep(0.1)
@@ -738,7 +738,7 @@ class GateParamDialog(QDialog):
             self.sb_edge = {}
             for axis in ('x', 'y'):
                 ch = self.gate_def.get(f'gate_marker_{axis}') or axis.upper()
-                sb = DecadeSpinBox()
+                sb = block_wheel(DecadeSpinBox())
                 sb.setValue(float(params.get(f'edge_density_{axis}',
                                              params.get('edge_density',
                                                         ag_core.DEFAULT_EDGE_DENSITY))))
@@ -761,7 +761,7 @@ class GateParamDialog(QDialog):
     def _add_slope_rows(self, params: dict, add_row):
         """Negatives, main body, slices and events per slice of a sloped
         threshold."""
-        self.cb_slope_negatives = QComboBox()
+        self.cb_slope_negatives = block_wheel(QComboBox())
         for value, text in ((ag_core.SLOPE_NEGATIVES_MAIN, 'Main population'),
                             (ag_core.SLOPE_NEGATIVES_RARE, 'Rare population')):
             self.cb_slope_negatives.addItem(text, value)
@@ -776,7 +776,7 @@ class GateParamDialog(QDialog):
             "negative, and the one furthest up this channel is traced, so a spillover stream "
             "leaning beside the main population stays on the negative side.")
         add_row("Sloped: negatives", self.cb_slope_negatives)
-        self.sb_slope_body = QDoubleSpinBox()
+        self.sb_slope_body = block_wheel(QDoubleSpinBox())
         self.sb_slope_body.setRange(0.0, 0.2)
         self.sb_slope_body.setDecimals(3)
         self.sb_slope_body.setSingleStep(0.005)
@@ -785,13 +785,13 @@ class GateParamDialog(QDialog):
             "Sloped threshold: the lower edge is traced over the negatives' main body on the "
             "other channel, from this quantile to 1 minus it (0.02: 2% to 98%).")
         add_row("Sloped: main body", self.sb_slope_body)
-        self.sb_slope_slices = QSpinBox()
+        self.sb_slope_slices = block_wheel(QSpinBox())
         self.sb_slope_slices.setRange(ag_core.SLOPE_MIN_SLICES, 100)
         self.sb_slope_slices.setValue(int(params.get('slope_slices', ag_core.DEFAULT_SLOPE_SLICES)))
         self.sb_slope_slices.setToolTip(
             "Sloped threshold: the number of slices of equal width the main body is cut into.")
         add_row("Sloped: slices", self.sb_slope_slices)
-        self.sb_slope_min = QSpinBox()
+        self.sb_slope_min = block_wheel(QSpinBox())
         self.sb_slope_min.setRange(ag_core.MIN_EVENTS, 100000)
         self.sb_slope_min.setSingleStep(50)
         self.sb_slope_min.setValue(int(params.get('slope_min_events',
@@ -819,8 +819,8 @@ class GateParamDialog(QDialog):
 
         # Algorithm combos
         grid.addWidget(QLabel("Algorithm"), 1, 0)
-        self.cb_algo_x = QComboBox()
-        self.cb_algo_y = QComboBox()
+        self.cb_algo_x = block_wheel(QComboBox())
+        self.cb_algo_y = block_wheel(QComboBox())
         axis_algos = [a for a in ag_core.ALGORITHMS_BY_GATE_TYPE['2dsep']
                       if a != ag_core.ALGORITHM_IMPORTED]
         for cb, key in ((self.cb_algo_x, 'algorithm_x'),
@@ -838,8 +838,8 @@ class GateParamDialog(QDialog):
 
         # Tail fraction
         grid.addWidget(QLabel("Tail fraction"), 2, 0)
-        self.sb_tail_x = DecadeSpinBox()
-        self.sb_tail_y = DecadeSpinBox()
+        self.sb_tail_x = block_wheel(DecadeSpinBox())
+        self.sb_tail_y = block_wheel(DecadeSpinBox())
         for sb, key in ((self.sb_tail_x, 'tail_fraction_x'),
                         (self.sb_tail_y, 'tail_fraction_y')):
             sb.setValue(float(params.get(key, params.get('tail_fraction',
@@ -849,8 +849,8 @@ class GateParamDialog(QDialog):
 
         # Mixture components
         grid.addWidget(QLabel("Mixture components"), 3, 0)
-        self.sb_mix_x = QSpinBox()
-        self.sb_mix_y = QSpinBox()
+        self.sb_mix_x = block_wheel(QSpinBox())
+        self.sb_mix_y = block_wheel(QSpinBox())
         for sb, key in ((self.sb_mix_x, 'mixture_components_x'),
                         (self.sb_mix_y, 'mixture_components_y')):
             sb.setRange(2, 6)
@@ -872,7 +872,7 @@ class GateParamDialog(QDialog):
 
         # Quantile trim (shared — one row)
         grid.addWidget(QLabel("Quantile trim"), 4, 0)
-        self.sb_quantile_trim = QDoubleSpinBox()
+        self.sb_quantile_trim = block_wheel(QDoubleSpinBox())
         self.sb_quantile_trim.setRange(0.0, 0.1)
         self.sb_quantile_trim.setDecimals(4)
         self.sb_quantile_trim.setSingleStep(0.0005)
@@ -882,8 +882,8 @@ class GateParamDialog(QDialog):
 
         # Axis crop window for the calculation (R region.xmin/xmax/ymin/ymax)
         grid.addWidget(QLabel("Axis lo (calc crop)"), 5, 0)
-        self.sb_axis_lo_x = QDoubleSpinBox()
-        self.sb_axis_lo_y = QDoubleSpinBox()
+        self.sb_axis_lo_x = block_wheel(QDoubleSpinBox())
+        self.sb_axis_lo_y = block_wheel(QDoubleSpinBox())
         for sb, key, axis in ((self.sb_axis_lo_x, 'axis_lo_x', 'x'),
                               (self.sb_axis_lo_y, 'axis_lo_y', 'y')):
             sb.setRange(0.0, 1.0)
@@ -900,8 +900,8 @@ class GateParamDialog(QDialog):
         grid.addWidget(self.sb_axis_lo_y, 5, 2)
 
         grid.addWidget(QLabel("Axis hi (calc crop)"), 6, 0)
-        self.sb_axis_hi_x = QDoubleSpinBox()
-        self.sb_axis_hi_y = QDoubleSpinBox()
+        self.sb_axis_hi_x = block_wheel(QDoubleSpinBox())
+        self.sb_axis_hi_y = block_wheel(QDoubleSpinBox())
         for sb, key in ((self.sb_axis_hi_x, 'axis_hi_x'),
                         (self.sb_axis_hi_y, 'axis_hi_y')):
             sb.setRange(0.0, 1.0)
@@ -1112,7 +1112,7 @@ class GateEditDialog(QDialog):
         form.addRow("Gate name", self.le_name)
 
         # --- Gate type ---
-        self.cb_type = QComboBox()
+        self.cb_type = block_wheel(QComboBox())
         self.cb_type.addItems(list(GATE_TYPES))
         current_type = self.gate_def.get('gate_type', 'free')
         idx = self.cb_type.findText(current_type)
@@ -1134,8 +1134,8 @@ class GateEditDialog(QDialog):
         self.cb_include_all_channels.setChecked(True)
         self.cb_include_all_channels.toggled.connect(self._populate_axis_combos)
 
-        self.cb_marker_x = QComboBox()
-        self.cb_marker_y = QComboBox()
+        self.cb_marker_x = block_wheel(QComboBox())
+        self.cb_marker_y = block_wheel(QComboBox())
         self._populate_axis_combos()
 
         self.lbl_marker_x = QLabel("X-axis channel")
@@ -1145,7 +1145,7 @@ class GateEditDialog(QDialog):
 
         # 1dsep only: which plot axis carries the separation parameter.
         self.lbl_sep_axis = QLabel("Separation drawn on")
-        self.cb_sep_axis = QComboBox()
+        self.cb_sep_axis = block_wheel(QComboBox())
         self.cb_sep_axis.addItem("X axis", 'x')
         self.cb_sep_axis.addItem("Y axis", 'y')
         sep_axis = self.gate_def.get('sep_axis') or (
@@ -1163,7 +1163,7 @@ class GateEditDialog(QDialog):
         self.cb_marker_x.currentIndexChanged.connect(self._sync_side_pickers)
 
         # --- Parent gate and population ---
-        self.cb_parent_gate = QComboBox()
+        self.cb_parent_gate = block_wheel(QComboBox())
         self.cb_parent_gate.addItem("(root)")
         for g in self.state.gate_definitions:
             name = g.get('gate_name')
@@ -1177,18 +1177,18 @@ class GateEditDialog(QDialog):
         self.cb_parent_gate.currentTextChanged.connect(self._populate_parent_popul_combo)
         form.addRow("Parent gate", self.cb_parent_gate)
 
-        self.cb_parent_popul = QComboBox()
+        self.cb_parent_popul = block_wheel(QComboBox())
         self._populate_parent_popul_combo()
         form.addRow("Parent population", self.cb_parent_popul)
 
         # --- Algorithm ---
-        self.cb_algorithm = QComboBox()
+        self.cb_algorithm = block_wheel(QComboBox())
         self._populate_algorithm_combo()
         self.cb_type.currentTextChanged.connect(self._populate_algorithm_combo)
         form.addRow("Algorithm", self.cb_algorithm)
 
         # --- Origin gate (only meaningful for replicate type) ---
-        self.cb_origin_gate = QComboBox()
+        self.cb_origin_gate = block_wheel(QComboBox())
         self.cb_origin_gate.addItem("(none)")
         for g in self.state.gate_definitions:
             name = g.get('gate_name')
@@ -1524,7 +1524,7 @@ class GateEditDialog(QDialog):
         name_item.setData(_ORIGINAL_NAME_ROLE, str(name))
         self.tbl_populations.setItem(row, 0, name_item)
         self.tbl_populations.setItem(row, 1, QTableWidgetItem(str(label)))
-        sb = QSpinBox()
+        sb = block_wheel(QSpinBox())
         sb.setRange(1, 8)
         sb.setValue(int(pos))
         self.tbl_populations.setCellWidget(row, 2, sb)
@@ -2066,11 +2066,11 @@ class SplitGateDialog(QDialog):
             self.tbl.setItem(r, 0, QTableWidgetItem(str(r + 1)))
             self.tbl.setItem(r, 1, QTableWidgetItem(f"{self._label(ch)} (sep)"))
             algo = algorithm_combo(self._algorithms, choice['algorithm'], ag_core.algorithm_colour)
-            view = QComboBox()
+            view = block_wheel(QComboBox())
             view.addItem(f"{self._label(other)} (view)", other)
             view.addItem("Histogram", None)
             view.setCurrentIndex(0 if choice['view'] else 1)
-            axis = QComboBox()
+            axis = block_wheel(QComboBox())
             axis.addItem("X axis", 'x')
             axis.addItem("Y axis", 'y')
             axis.setCurrentIndex(1 if choice['sep_axis'] == 'y' else 0)
@@ -4873,7 +4873,7 @@ class GateDetailWidget(QDialog):
             entry = self._current_boundary_entry()
             tx = (entry.get('threshold_x') if entry else None) or 0.0
             lbl = QLabel("Threshold:")
-            self._sb_threshold = QDoubleSpinBox()
+            self._sb_threshold = block_wheel(QDoubleSpinBox())
             self._sb_threshold.setRange(-1e6, 1e6)
             self._sb_threshold.setDecimals(4)
             self._sb_threshold.setSingleStep(0.01)
@@ -6759,7 +6759,7 @@ class ReviewTab(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(HelpToggleWidget(text=ag_help_texts.BUILDER_REVIEW, scrolling=True))
         row = QHBoxLayout()
-        self.combo_pop = QComboBox()
+        self.combo_pop = block_wheel(QComboBox())
         self.combo_pop.setMinimumWidth(220)
         self.lbl_sample = QLabel("")
         self.lbl_sample.setToolTip("The sample the gates are reviewed on: the one selected in "
@@ -6887,6 +6887,12 @@ class ReviewTab(QWidget):
             "selects several. Red: unconverted; amber: untrained; green: trained; "
             "⚠: flagged.")
         self.pop_tree.setExpandsOnDoubleClick(False)
+        # The column is as wide as its longest label rather than the panel, so
+        # deep or long population names scroll sideways instead of being cut short.
+        pop_header = self.pop_tree.header()
+        pop_header.setStretchLastSection(False)
+        pop_header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.pop_tree.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.pop_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.pop_tree.customContextMenuRequested.connect(self._on_tree_menu)
         tree_layout.addWidget(self.pop_tree, stretch=1)
@@ -7696,6 +7702,9 @@ class ReviewTab(QWidget):
                 self._add_mixture_controls(row, pd, axis)
             if current == ag_core.ALGORITHM_REPLICATE:
                 self._add_source_controls(row, pd, axis)
+            if current == 'not_debris':
+                self._add_threshold_factor(row, pd, axis)
+                self._add_debris_fsc_weight(row, pd)
             if current == 'cells':
                 self._add_debris_controls(row, pd)
                 row.addStretch()
@@ -7844,6 +7853,40 @@ class ReviewTab(QWidget):
             return
         self._adopt_layout(g)
         g.setdefault('gate_param', {})['debris_algorithm'] = algorithm
+        self._after_config_change(g)
+
+    def _add_debris_fsc_weight(self, row, g: dict):
+        """Shape of a 'not_debris' gate's curve: the weight of forward
+        scatter against side scatter."""
+        gp = g.get('gate_param') or {}
+        spin = block_wheel(QDoubleSpinBox())
+        spin.setRange(*ag_core.DEBRIS_FSC_WEIGHT_RANGE)
+        spin.setDecimals(2)
+        spin.setSingleStep(0.05)
+        spin.setKeyboardTracking(False)
+        spin.setValue(float(gp.get('debris_fsc_weight', ag_core.DEFAULT_DEBRIS_FSC_WEIGHT)))
+        x_label = self._axis_label(g.get('gate_marker_x'))
+        y_label = self._axis_label(g.get('gate_marker_y'))
+        spin.setToolTip(
+            f"Shape of the debris curve, {x_label}^w x {y_label}^(2-w) = constant. 1 (default): "
+            f"both count equally. Above 1 the curve turns towards a cut on {x_label}, keeping "
+            f"fewer events low on {x_label}; below 1 towards a cut on {y_label}, keeping more "
+            f"events low on {x_label} but higher on {y_label}. The factor moves the curve out "
+            "from the corner (above 1) or in towards it (below 1).")
+        spin.valueChanged.connect(
+            lambda v, n=g['gate_name']: self._on_debris_fsc_weight(n, v))
+        row.addWidget(QLabel(f"{x_label} weight:"))
+        row.addWidget(spin)
+
+    def _on_debris_fsc_weight(self, gate_name: str, value: float):
+        g = self.state.gate_by_name(gate_name)
+        if g is None:
+            return
+        gp = g.setdefault('gate_param', {})
+        if float(value) == ag_core.DEFAULT_DEBRIS_FSC_WEIGHT:
+            gp.pop('debris_fsc_weight', None)
+        else:
+            gp['debris_fsc_weight'] = float(value)
         self._after_config_change(g)
 
     def _add_edge_density(self, row, g: dict):

@@ -2419,7 +2419,7 @@ class ResultsTab(QWidget):
         cmp_row = QHBoxLayout(cmp_widget)
         cmp_row.setContentsMargins(0, 0, 0, 0)
         cmp_row.addWidget(QLabel("<b>Comparison:</b>"))
-        self.cb_comparison = QComboBox()
+        self.cb_comparison = block_wheel(QComboBox())
         self.cb_comparison.currentIndexChanged.connect(self._on_comparison_changed)
         cmp_row.addWidget(self.cb_comparison, stretch=1)
         outer.addWidget(cmp_widget)
@@ -2588,7 +2588,7 @@ class ResultsTab(QWidget):
                 name.setData(Qt.UserRole, key)
                 name.setToolTip(key)
                 self.samples_table.setItem(r, 0, name)
-                combo = QComboBox()
+                combo = block_wheel(QComboBox())
                 combo.addItem("—", '')
                 for g in st.group_names:
                     combo.addItem(g, g)
@@ -2976,7 +2976,7 @@ class ResultsTab(QWidget):
         defaults_row.addStretch()
         form.addRow(defaults_row)
 
-        self.cb_test = QComboBox()
+        self.cb_test = block_wheel(QComboBox())
         for key, text in STATS_TESTS.items():
             self.cb_test.addItem(text, key)
         self.cb_test.setToolTip(
@@ -3011,7 +3011,7 @@ class ResultsTab(QWidget):
             "tests, the sample PCA and the predictive analysis. Needs an unstained cell control "
             "in the experiment; it is measured through the scatter gates when statistics are "
             "first run after gating.")
-        self.sb_min_events = QSpinBox()
+        self.sb_min_events = block_wheel(QSpinBox())
         self.sb_min_events.setRange(1, 1_000_000)
         self.sb_min_events.setToolTip(
             "A sample's marker medians for a population are used only when the population "
@@ -3019,13 +3019,13 @@ class ResultsTab(QWidget):
             "median event count across samples is at least "
             f"{ag_results.DEFAULT_MIN_MEDIAN_MARKER_EVENTS} and at least "
             f"{ag_results.MIN_SAMPLES_PER_GROUP} samples of every group pass.")
-        self.sb_min_parent = QSpinBox()
+        self.sb_min_parent = block_wheel(QSpinBox())
         self.sb_min_parent.setRange(0, 1_000_000)
         self.sb_min_parent.setToolTip(
             "A population's frequency is measured in a sample only when its parent has at "
             "least this many events there; other samples are left out of that population's "
             "test. A fraction of a handful of events mostly reflects gating noise.")
-        self.cb_counts_reference = QComboBox()
+        self.cb_counts_reference = block_wheel(QComboBox())
         self.cb_counts_reference.addItem("Anchor population", 'anchor')
         self.cb_counts_reference.addItem("Parent population", 'parent')
         self.cb_counts_reference.setToolTip(
@@ -3033,7 +3033,7 @@ class ResultsTab(QWidget):
             "cells (the model's anchor population)? A large change in one abundant population "
             "moves every other population too. Parent: the frequency test's question, within "
             "the parent.")
-        self.cb_counts_method = QComboBox()
+        self.cb_counts_method = block_wheel(QComboBox())
         self.cb_counts_method.addItem("Moderated log odds (recommended)", 'moderated')
         self.cb_counts_method.addItem(
             "Quasi-likelihood F (negative binomial, homogeneous designs)", 'ql')
@@ -3062,7 +3062,7 @@ class ResultsTab(QWidget):
 
         self.trend_box = QGroupBox("Trend")
         trend_form = QFormLayout(self.trend_box)
-        self.cb_trend_var = QComboBox()
+        self.cb_trend_var = block_wheel(QComboBox())
         self.cb_trend_var.setToolTip("Covariates ticked Numeric on the Groups page.")
         self.le_trend_unit = QLineEdit()
         self.le_trend_unit.setPlaceholderText("e.g. weeks, days")
@@ -3072,38 +3072,38 @@ class ResultsTab(QWidget):
         self.list_trend_groups.setToolTip(
             "Groups whose samples are tested. Samples without a value for the variable are "
             "left out.")
-        self.cb_trend_question = QComboBox()
+        self.cb_trend_question = block_wheel(QComboBox())
         self.cb_trend_question.addItem("Change with the variable (groups ticked together)", False)
         self.cb_trend_question.addItem("Does the change differ between two groups?", True)
         self.cb_trend_question.setToolTip(
             "The second asks whether two ticked groups change differently (group × trend); "
             "the reference group is the first. With pairing (e.g. two tissues of one donor) "
             "it tests the within-pair difference against the variable.")
-        self.cb_trend_shape = QComboBox()
+        self.cb_trend_shape = block_wheel(QComboBox())
         for key, text in TREND_SHAPE_LABELS.items():
             self.cb_trend_shape.addItem(text, key)
         self.cb_trend_shape.setToolTip(
             "Smooth curve: any shape, one p-value for the variable as a whole (an ANOVA-style F "
             "test). Straight line: a steady rise or fall. Time points as groups: each value is "
             "its own level, for designed time courses (day 0, 3, 7, 14).")
-        self.sb_trend_df = QSpinBox()
+        self.sb_trend_df = block_wheel(QSpinBox())
         self.sb_trend_df.setRange(1, TREND_MAX_DF)
         self.sb_trend_df.setToolTip(
             "How many bends the curve may make (1 = a straight line, 2 = one bend). Capped at "
             "one per 10 samples.")
-        self.cb_trend_scale = QComboBox()
+        self.cb_trend_scale = block_wheel(QComboBox())
         for key, text in TREND_SCALE_LABELS.items():
             self.cb_trend_scale.addItem(text, key)
         self.cb_trend_scale.setToolTip(
             "Log2 suits time courses sampled on a doubling schedule (day 0, 1, 3, 7, 14, 28).")
-        self.cb_trend_call = QComboBox()
+        self.cb_trend_call = block_wheel(QComboBox())
         for key, text in TREND_CALL_LABELS.items():
             self.cb_trend_call.addItem(text, key)
         self.cb_trend_call.setToolTip(
             "A population is called when the curve test or the slope test is significant, each "
             "at half the FDR so the combined error stays at the FDR set below; or by one test "
             "alone.")
-        self.sb_trend_r2 = QDoubleSpinBox()
+        self.sb_trend_r2 = block_wheel(QDoubleSpinBox())
         self.sb_trend_r2.setRange(0.0, 1.0)
         self.sb_trend_r2.setDecimals(2)
         self.sb_trend_r2.setSingleStep(0.05)
@@ -3111,7 +3111,7 @@ class ResultsTab(QWidget):
             "Minimum partial R²: the share of the sample-to-sample variation the variable "
             "explains, after groups and adjustment covariates. In large studies tiny trends "
             "become significant; this keeps them out.")
-        self.sb_trend_patterns = QSpinBox()
+        self.sb_trend_patterns = block_wheel(QSpinBox())
         self.sb_trend_patterns.setRange(0, 10)
         self.sb_trend_patterns.setSpecialValueText("Auto")
         self.sb_trend_patterns.setToolTip(
@@ -3131,12 +3131,12 @@ class ResultsTab(QWidget):
         trend_form.addRow(self.lbl_trend_check)
         form.addRow(self.trend_box)
 
-        self.cb_mode = QComboBox()
+        self.cb_mode = block_wheel(QComboBox())
         for key, text in CONTRAST_MODES.items():
             self.cb_mode.addItem(text, key)
-        self.cb_reference = QComboBox()
-        self.cb_pairing = QComboBox()
-        self.cb_pairing_mode = QComboBox()
+        self.cb_reference = block_wheel(QComboBox())
+        self.cb_pairing = block_wheel(QComboBox())
+        self.cb_pairing_mode = block_wheel(QComboBox())
         for text, key in (("Auto", 'auto'), ("Fixed (paired)", 'fixed'),
                           ("Random (repeated samples)", 'random')):
             self.cb_pairing_mode.addItem(text, key)
@@ -3161,17 +3161,17 @@ class ResultsTab(QWidget):
         form.addRow("Individual effect:", self.cb_pairing_mode)
         form.addRow("Adjust for:", self.list_adjust)
 
-        self.sb_pval = QDoubleSpinBox()
+        self.sb_pval = block_wheel(QDoubleSpinBox())
         self.sb_pval.setRange(0.0001, 1.0)
         self.sb_pval.setDecimals(4)
         self.sb_pval.setSingleStep(0.01)
-        self.sb_fc = QDoubleSpinBox()
+        self.sb_fc = block_wheel(QDoubleSpinBox())
         self.sb_fc.setRange(0.0, 10.0)
         self.sb_fc.setDecimals(2)
         self.sb_fc.setSingleStep(0.1)
         self.sb_fc.setToolTip("|log2 odds ratio| for frequencies and moderated counts, "
                               "|log2 fold change| for negative-binomial counts.")
-        self.sb_marker = QDoubleSpinBox()
+        self.sb_marker = block_wheel(QDoubleSpinBox())
         self.sb_marker.setRange(0.0, 1.0)
         self.sb_marker.setDecimals(3)
         self.sb_marker.setSingleStep(0.01)
@@ -3179,7 +3179,7 @@ class ResultsTab(QWidget):
         self.chk_treat = QCheckBox("Test against the thresholds (TREAT)")
         self.chk_treat.setToolTip("On: p-values test |effect| > threshold. "
                                   "Off: p-values test effect ≠ 0 and thresholds only filter.")
-        self.cb_fdr = QComboBox()
+        self.cb_fdr = block_wheel(QComboBox())
         for key, text in FDR_SCOPES.items():
             self.cb_fdr.addItem(text, key)
         self.chk_exclude_flagged = QCheckBox("Leave out flagged samples")
@@ -4476,7 +4476,7 @@ class ResultsTab(QWidget):
         self.chk_pca_freq = QCheckBox("Frequencies")
         self.chk_pca_counts = QCheckBox("Counts")
         self.chk_pca_markers = QCheckBox("Marker medians")
-        self.sb_pca_loadings = QSpinBox()
+        self.sb_pca_loadings = block_wheel(QSpinBox())
         self.sb_pca_loadings.setRange(1, 50)
         self.sb_pca_loadings.setToolTip("Number of loadings (arrows) shown: the longest.")
         self.btn_pca = QPushButton("Show Sample PCA")
@@ -4500,7 +4500,7 @@ class ResultsTab(QWidget):
         dl.addWidget(dnote)
         drow = QHBoxLayout()
         drow.addWidget(QLabel("Comparison:"))
-        self.cb_pred_comparison = QComboBox()
+        self.cb_pred_comparison = block_wheel(QComboBox())
         drow.addWidget(self.cb_pred_comparison, stretch=1)
         dl.addLayout(drow)
         orow = QHBoxLayout()
@@ -4508,7 +4508,7 @@ class ResultsTab(QWidget):
         self.chk_pred_markers = QCheckBox("Marker medians")
         self.chk_pred_lasso = QCheckBox("Lasso")
         self.chk_pred_forest = QCheckBox("Random forest")
-        self.sb_pred_repeats = QSpinBox()
+        self.sb_pred_repeats = block_wheel(QSpinBox())
         self.sb_pred_repeats.setRange(1, 50)
         self.sb_pred_repeats.setToolTip("Repeats of the outer cross-validation.")
         for w in (self.chk_pred_freq, self.chk_pred_markers, self.chk_pred_lasso,
@@ -4550,7 +4550,7 @@ class ResultsTab(QWidget):
         al.addWidget(anote)
         arow = QHBoxLayout()
         arow.addWidget(QLabel("Model on:"))
-        self.cb_age_group = QComboBox()
+        self.cb_age_group = block_wheel(QComboBox())
         self.cb_age_group.setToolTip(
             "The group the model is trained and judged on. Other groups of the trend run can be "
             "predicted by the final model (not cross-validated); that is only meaningful for "
@@ -4566,10 +4566,10 @@ class ResultsTab(QWidget):
             "After fitting on the chosen group, predict every sample of the other groups, "
             "including groups left out of the trend run and samples without a value of the "
             "variable.")
-        self.sb_age_repeats = QSpinBox()
+        self.sb_age_repeats = block_wheel(QSpinBox())
         self.sb_age_repeats.setRange(1, 50)
         self.sb_age_repeats.setToolTip("Repeats of the outer cross-validation.")
-        self.sb_age_perm = QSpinBox()
+        self.sb_age_perm = block_wheel(QSpinBox())
         self.sb_age_perm.setRange(0, 2000)
         self.sb_age_perm.setSingleStep(50)
         self.sb_age_perm.setToolTip(
