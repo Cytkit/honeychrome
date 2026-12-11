@@ -1078,13 +1078,20 @@ def stable_subsample(members: np.ndarray, size: int, priority: np.ndarray, key: 
     [0, 1) per index, drawn once; ``key`` turns that order, so each purpose
     and fluorophore reads its own from the one array. A set that gains or
     loses a member changes its subsample by at most one member, where a
-    fresh draw from the changed set would replace all of it.
+    fresh draw from the changed set would replace all of it. Only the
+    members near the front of the order are ranked: those below a cut six
+    standard deviations above the subsample's share of the set (all of
+    them in the rare case that this leaves too few).
     """
     size = int(size)
     if members.size <= size:
         return members
-    order = np.mod(priority[members] + key * _ORDER_TURN, 1.0)
-    return np.sort(members[np.argpartition(order, size - 1)[:size]])
+    order = priority[members] + key * _ORDER_TURN
+    order -= np.floor(order)
+    front = np.flatnonzero(order < (size + 6.0 * np.sqrt(size)) / members.size)
+    if front.size < size:
+        front = np.arange(members.size)
+    return np.sort(members[front[np.argpartition(order[front], size - 1)[:size]]])
 
 
 def stable_parts(priority: np.ndarray, parts: int, key: int = 0) -> np.ndarray:
@@ -1771,8 +1778,9 @@ def glasso_row(X: np.ndarray, y: np.ndarray, s: FixSettings, half: np.ndarray | 
     some = np.flatnonzero(kept_in > 0)
     extra = np.isin(some, support, invert=True)
     if extra.any():
-        design = np.column_stack([np.ones(len(y)), X[:, some]])
-        beta[some[extra]] = np.linalg.lstsq(design, y, rcond=None)[0][1:][extra]
+        centred = X[:, some] - X[:, some].mean(axis=0)
+        fitted = np.linalg.lstsq(centred.T @ centred, centred.T @ (y - y.mean()), rcond=None)[0]
+        beta[some[extra]] = fitted[extra]
     return beta, float(grid[li]), kept_in
 
 
