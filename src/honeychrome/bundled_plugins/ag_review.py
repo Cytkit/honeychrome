@@ -611,31 +611,35 @@ def _shape_extent(gate_def: dict, pop: str, channel: str):
 
 
 def axis_cuts(gate_def: dict, parent: np.ndarray, index: dict) -> dict:
-    """{axis: share of the parent's events within the drawn shape's band on
-    the other axis that the shape's edges on this axis leave out}, for a
-    2dsep gate drawn as a single shape; {} otherwise."""
-    if gate_def.get('gate_type') != '2dsep' or len(gate_def.get('populations') or {}) != 1 \
-            or not has_drawn_shape(gate_def):
+    """{axis: the largest share, over the gate's drawn shapes, of the
+    parent's events within a shape's band on the other axis that the
+    shape's edges on this axis leave out}, for a 2dsep gate with drawn
+    shapes; {} otherwise. An axis is left out when a shape's band holds
+    fewer than 20 events."""
+    pops = list(gate_def.get('populations') or {})
+    if gate_def.get('gate_type') != '2dsep' or not pops or not has_drawn_shape(gate_def):
         return {}
-    pop = next(iter(gate_def['populations']))
     chans = {a: ag_core.axis_channel(gate_def, a) for a in ('x', 'y')}
-    ext = {a: _shape_extent(gate_def, pop, ch) for a, ch in chans.items()}
-    if any(e is None for e in ext.values()) or any(ch not in index for ch in chans.values()):
+    if any(ch not in index for ch in chans.values()):
         return {}
-    inside = {a: (parent[:, index[chans[a]]] >= ext[a][0]) & (parent[:, index[chans[a]]] <= ext[a][1])
-              for a in ('x', 'y')}
-    out = {}
-    for a, other in (('x', 'y'), ('y', 'x')):
-        band = inside[other]
-        if int(band.sum()) >= 20:
-            out[a] = 1.0 - float(inside[a][band].mean())
-    return out
+    cuts = {'x': [], 'y': []}
+    for pop in pops:
+        ext = {a: _shape_extent(gate_def, pop, ch) for a, ch in chans.items()}
+        if any(e is None for e in ext.values()):
+            return {}
+        inside = {a: (parent[:, index[chans[a]]] >= ext[a][0])
+                  & (parent[:, index[chans[a]]] <= ext[a][1]) for a in ('x', 'y')}
+        for a, other in (('x', 'y'), ('y', 'x')):
+            band = inside[other]
+            cuts[a].append(1.0 - float(inside[a][band].mean()) if int(band.sum()) >= 20 else None)
+    return {a: max(v) for a, v in cuts.items() if v and all(c is not None for c in v)}
 
 
 def separating_axis_dropped(gate_def: dict, parent: np.ndarray, index: dict) -> str | None:
-    """The axis of a single-shape 2dsep gate that separates nothing (see
-    axis_cuts and SEPARATES_MIN), or None. When both qualify, the one
-    leaving out fewer events."""
+    """The axis of a 2dsep gate whose drawn edges separate nothing: none of
+    the shapes' edges on it leave out more than SEPARATES_MIN of the events
+    in the shape's band on the other axis (see axis_cuts), or None. When
+    both qualify, the one leaving out fewer events."""
     cuts = axis_cuts(gate_def, parent, index)
     if len(cuts) != 2:
         return None
@@ -856,8 +860,8 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
     else a dict with:
 
     definition        the gate the proposal applies to: the gate itself,
-                      or as 1dsep when an axis of a single drawn shape
-                      separates nothing (drop_axis);
+                      or as 1dsep when the drawn edges on an axis separate
+                      nothing (drop_axis);
     drop_axis         that axis, or None;
     positive          {axis: fraction of the parent on the positive side}
                       of the shapes as drawn (positive_fractions);

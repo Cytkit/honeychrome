@@ -431,6 +431,9 @@ class GatingModelState:
         Transforms tab.
     transform_view
         Channels shown on the Transforms tab (PopulationTransformsPanel.view).
+    transform_samples
+        Samples ticked on the Transforms tab; empty for the default (the
+        training samples, else the samples ticked to gate).
     model_transforms
         {channel: transform parameters} of the last saved model loaded, on
         this experiment's channels (the transforms it was trained in);
@@ -454,6 +457,7 @@ class GatingModelState:
     training_progress: dict = field(default_factory=dict)
     transform_population: str = ''
     transform_view: dict = field(default_factory=dict)
+    transform_samples: list = field(default_factory=list)
     model_transforms: dict = field(default_factory=dict)
     transforms_custom: bool = False
 
@@ -2177,8 +2181,8 @@ class UnmixedGatePickerDialog(QDialog):
     *build(merge_siblings)* converts the hierarchy as Import from Unmixed
     Data does (``(gate_defs, report)``, names already unique against the
     model). The converted gates are shown as a tree to tick; sibling gates
-    drawn on the same parameters stay separate gates unless "Combine
-    sibling gates" is ticked. Gates already in the model are marked: every
+    drawn on the same parameters become one gate while "Combine sibling
+    gates" is ticked (the default), else separate gates. Gates already in the model are marked: every
     population of the gate matches a model population converted from the
     same hierarchy population, or one with the same path of population
     names.
@@ -2217,6 +2221,7 @@ class UnmixedGatePickerDialog(QDialog):
         intro.setWordWrap(True)
         outer.addWidget(intro)
         self.chk_merge = QCheckBox("Combine sibling gates drawn on the same parameters")
+        self.chk_merge.setChecked(True)
         self.chk_merge.setToolTip(
             "Sibling gates drawn on the same pair of parameters (CD4 and CD8, quadrants) "
             "become one gate with one population each. Off, each drawn gate is a gate of "
@@ -7727,8 +7732,9 @@ class ReviewTab(QWidget):
         if drop:
             ch = self._axis_label(ag_core.axis_channel(g, drop))
             keep = self._axis_label(pd.get('gate_marker_x'))
-            notes.append(f"Converts to 1dsep on {keep}: the shape's {ch} edges leave out at most "
-                         f"{100 * ag_review.SEPARATES_MIN:.0f}% of the events in its {keep} band.")
+            notes.append(f"Converts to 1dsep on {keep}: the drawn {ch} edges leave out at most "
+                         f"{100 * ag_review.SEPARATES_MIN:.0f}% of the events in each shape's "
+                         f"{keep} band.")
         if evidence.get('split'):
             first, second = evidence['split']
             notes.append(f"Convert splits this gate into sequential 1dsep gates: "
@@ -9501,7 +9507,8 @@ class BuilderPages(QObject):
             controller, self.tf, self._transform_samples,
             help_text=ag_help_texts.BUILDER_TRANSFORMS,
             reset_label="Reset to the experiment's transforms", reset=self._reset_transforms,
-            apply_label="Apply the model's transforms", apply=self._apply_model_transforms)
+            apply_label="Apply the model's transforms", apply=self._apply_model_transforms,
+            default_samples_label="training samples, else those ticked to gate")
         self.hierarchy_tab = HierarchyTab(self.state, bus, controller, tf=self.tf)
         self.review_tab    = ReviewTab(self.state, bus, controller, tf=self.tf)
         self.train_tab     = TrainTab(self.state, bus, controller, tf=self.tf,
@@ -9530,6 +9537,8 @@ class BuilderPages(QObject):
         self.transforms_tab.transformsChanged.connect(self._on_axis_transformed)
         self.transforms_tab.populationChanged.connect(
             lambda name: setattr(self.state, 'transform_population', name))
+        self.transforms_tab.samplesChanged.connect(
+            lambda keys: setattr(self.state, 'transform_samples', list(keys)))
         self.train_tab.trained.connect(self._write_session)
         self.train_tab.boundaries_changed.connect(self._write_session)
         self.train_tab.trained.connect(self.modelTrained)
@@ -9797,6 +9806,7 @@ class BuilderPages(QObject):
             if view is not None:
                 self.state.transform_view = view
             s.setValue('transform_view_json', json.dumps(self.state.transform_view))
+            s.setValue('transform_samples_json', json.dumps(list(self.state.transform_samples)))
             s.setValue('model_transforms_json',
                        json.dumps(ag_core.to_jsonable(self.state.model_transforms)))
             s.setValue('transforms_custom', bool(self.state.transforms_custom))
@@ -9849,11 +9859,15 @@ class BuilderPages(QObject):
         self.state.transform_population = str(s.value('transform_population', '') or '')
         view = _settings_json(s.value('transform_view_json', ''), None)
         self.state.transform_view = view if isinstance(view, dict) else {}
+        samples = _settings_json(s.value('transform_samples_json', ''), None)
+        self.state.transform_samples = ([str(k) for k in samples]
+                                        if isinstance(samples, list) else [])
         model_tf = _settings_json(s.value('model_transforms_json', ''), None)
         self.state.model_transforms = model_tf if isinstance(model_tf, dict) else {}
         if s.value('transforms_custom', None) not in (None, ''):
             custom = _settings_bool(s.value('transforms_custom', None), False)
         self.transforms_tab.set_view(self.state.transform_view)
+        self.transforms_tab.set_sample_selection(self.state.transform_samples)
         self._load_session(have_gates=isinstance(gate_defs, list))
         ag_flowjo.upgrade_gate_definitions(self.state.gate_definitions)
         ag_core.migrate_retired_algorithms(self.state.gate_definitions,

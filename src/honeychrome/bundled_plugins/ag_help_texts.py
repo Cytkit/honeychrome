@@ -146,14 +146,23 @@ positive population sits clearly to the right of it.</p>
 main window's plots.</li>
 <li>The model is trained in these scales, saves them, and the Run page
 gates samples in them.</li>
-<li>The population's events are pooled from the training samples (or, with
-none chosen, the samples ticked on the Run page). About 30,000 events are
-used in all, an equal share from each sample. Each sample is unmixed and
-gated as the main window does.</li>
+<li>The population's events are pooled from the samples chosen with the
+<b>Samples</b> button: tick single samples or whole folders, filter by name,
+and use All, None or Invert. By default up to six of the training samples
+are used (or, with none chosen, of the samples ticked on the Run page).
+About 30,000 events are used in all, an equal share from each sample and at
+least 2,000 per sample. Each sample is unmixed and gated as the main window
+does.</li>
 <li>The upper half of an axis changes the displayed range. Axes dragged on
 the Import/Setup and Hierarchy plots change the same scales.</li>
 <li><b>Auto-transform</b> sets W for every logicle channel from the events
-shown (Parks, Roederer and Moore 2006).</li>
+shown (Parks, Roederer and Moore 2006). W is set by how far the negative
+events spread below zero, measured in each sample separately (the 5th
+percentile of its negative events) and then taking the median over the
+samples. A sample only counts when at least 1% of its events are below
+zero: in a channel where nearly every cell is positive, the few negative
+events are outliers that would make W far too wide and squash the data. A
+channel with no such sample keeps its W.</li>
 <li><b>Reset to the experiment's transforms</b> returns to the main
 window's scales.</li>
 <li><b>Apply the model's transforms</b> uses the scales a saved model was
@@ -467,14 +476,16 @@ positive side, else <i>tail</i>.</li>
 <li><b>2dsep</b>: the combination of these candidates on the two axes that
 reproduces the drawn shapes best.</li>
 <li>Sibling gates drawn on the same two parameters become one gate with a
-population each: <i>2dsep</i>, or <i>1dsep</i> on the fluorescence
-parameter when the other is scatter. They take the quadrants that best
-match their shapes: a gate spanning both sides of a threshold keeps both
-(for example <i>CD14−</i> drawn over the whole height of the plot).</li>
-<li>A single shape on two fluorescence parameters whose edges on one
-parameter leave out at most 1% of the parent's events converts to
+population each: <i>2dsep</i>, also when one parameter is scatter (for
+example CD16 against SSC). They take the quadrants that best match their
+shapes: a gate spanning both sides of a threshold keeps both (for example
+<i>CD14−</i> drawn over the whole height of the plot).</li>
+<li>A 2dsep gate whose drawn edges on one parameter leave out at most 1% of
+the events in each shape's band on the other parameter converts to
 <i>1dsep</i> on the other parameter (for example a CD3 rectangle spanning
-the whole CD20 range).</li>
+the whole CD20 range). Edges that leave out more, such as a side scatter
+edge that keeps lymphocytes out of a granulocyte gate, keep the gate
+<i>2dsep</i>.</li>
 <li>A 2dsep gate with one population on a whole side of one parameter and
 one population in each quadrant of the other side is <b>split</b> into
 sequential 1dsep gates when converted: that parameter first (its other side

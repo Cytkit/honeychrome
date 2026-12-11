@@ -3437,13 +3437,13 @@ def normalize_model(model: dict, copy: bool = True,
         keyed=((m.get('application') or {}).get('mode_per_gate'),
                (m.get('training_summary') or {}).get('gate_fingerprints')))
     if slashed:
-        shown = ", ".join(slashed[:8]) + (f" and {len(slashed) - 8} more" if len(slashed) > 8 else '')
+        shown = _name_summary(slashed)
         warnings.append(
             f"{len(slashed)} gate(s) had '/' in their gate or population names, where it "
             f"separates gate and population. It is now '\u2215' (division slash), which looks "
             f"the same: {shown}. Results gated with the old names need gating again.")
     if repaired:
-        shown = ", ".join(repaired[:8]) + (f" and {len(repaired) - 8} more" if len(repaired) > 8 else '')
+        shown = _name_summary(repaired)
         warnings.append(
             f"The statistics parents of {len(repaired)} gate(s) ended in '/' and named no "
             f"population, so their frequencies were divided by all events. They now name the "
@@ -3481,12 +3481,23 @@ def normalize_model(model: dict, copy: bool = True,
         warnings.append(
             "The 'ellipse' algorithm is no longer offered; these gates now use 'cells' "
             "and their stored ellipses were converted to 10-vertex polygons (train again "
-            "to calculate them with 'cells'): " + ", ".join(retired))
+            "to calculate them with 'cells'): " + _name_summary(retired))
     untrained = [g['gate_name'] for g in gate_defs
                  if g['gate_name'] not in m['trained_boundaries']]
-    if untrained:
-        warnings.append("Untrained gate(s): " + ", ".join(untrained))
+    if untrained and len(untrained) == len(gate_defs):
+        warnings.append(f"None of the {len(gate_defs)} gates is trained yet; train the model "
+                        "to calculate them.")
+    elif untrained:
+        warnings.append(f"{len(untrained)} of {len(gate_defs)} gates are untrained (train the "
+                        f"model to calculate them): {_name_summary(untrained)}.")
     return m, warnings
+
+
+def _name_summary(names: list, shown: int = 8) -> str:
+    """The first *shown* names, then how many more there are, so a long list
+    stays one line in a message."""
+    head = ", ".join(names[:shown])
+    return head + (f" and {len(names) - shown} more" if len(names) > shown else '')
 
 
 def simplify_templates(gate_defs: list[dict]) -> int:

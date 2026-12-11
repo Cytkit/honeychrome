@@ -224,8 +224,8 @@ import drc_run_align
 import drc_umap_index
 import drc_gating_confirmation
 from transforms_panel import (
-    TransformInspector, pool_population_events, transform_from_params,
-    transform_params as _transform_params,
+    SampleSelector, TransformInspector, pool_population_events, skipped_channels_note,
+    split_by_counts, transform_from_params, transform_params as _transform_params,
 )
 
 _log = drc_logging.get_logger(__name__)
@@ -864,6 +864,8 @@ class PipelineState:
     #                 'id': int, 'limits': [float, float]}}
     saved_transforms: dict = field(default_factory=dict)
     # {channel_name: transforms_panel.transform_params() dict}
+    transform_sample_keys: list[str] = field(default_factory=list)
+    # Samples ticked for Auto-transform; empty = the training samples.
 
     # --- Dimensionality reduction ---
     trained_reducers: dict[str, Any] = field(default_factory=dict)
@@ -2819,6 +2821,14 @@ class TransformTab(TransformInspector):
         self.gate_tree.selectionChanged.connect(self._on_gate_tree_changed)
         gate_box_layout.addWidget(self.gate_tree)
         layout.addWidget(gate_box)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Auto-transform from:"))
+        self.sample_selector = SampleSelector(self.controller, "training samples")
+        self.sample_selector.changed.connect(
+            lambda keys: setattr(self.state, 'transform_sample_keys', list(keys)))
+        row.addWidget(self.sample_selector)
+        row.addStretch()
+        layout.addLayout(row)
 
     def _extend_toolbar(self, toolbar):
         self.reload_btn = QPushButton("↺ Reload from experiment")
@@ -2880,6 +2890,7 @@ class TransformTab(TransformInspector):
         hierarchy = self.controller.unmixed_gating.get_gate_hierarchy(output='dict')
         self.gate_tree.set_hierarchy(hierarchy)
         self.gate_tree.set_checked_names(self.state.selected_gates)
+        self.sample_selector.set_keys(self.state.transform_sample_keys)
 
         # Local copies of the controller's Transform objects, set to the saved
         # parameters.  Rebuilt on request or for a different experiment only,
@@ -2997,13 +3008,22 @@ class TransformTab(TransformInspector):
 
     def auto_transform_data(self):
         """
-        Events for Auto-transform, pooled across ALL selected training
-        samples (a more robust estimate than the currently loaded sample
-        alone, and appropriate for the whole dataset): about
-        TRANSFORM_TARGET_EVENTS gated events in all, an equal share from
-        each sample. The currently loaded sample when no training samples
-        are selected.
+        Events for Auto-transform from the samples ticked in the sample
+        selector, else ALL selected training samples (a more robust
+        estimate than the currently loaded sample alone, and appropriate
+        for the whole dataset): about TRANSFORM_TARGET_EVENTS gated events
+        in all, an equal share from each sample, kept per sample. The
+        currently loaded sample when neither is set.
         """
+        picked = self.sample_selector.keys()
+        if picked:
+            QApplication.setOverrideCursor(Qt.BusyCursor)
+            QApplication.processEvents()
+            try:
+                pooled = self._load_all_training_samples(picked)
+            finally:
+                QApplication.restoreOverrideCursor()
+            return pooled, f"{len(picked)} selected sample(s)"
         training_paths = self._get_training_sample_full_paths()
         if not training_paths:
             if self._raw_data:
@@ -3019,12 +3039,14 @@ class TransformTab(TransformInspector):
         QApplication.setOverrideCursor(Qt.BusyCursor)
         QApplication.processEvents()
         try:
-            pooled = self._load_all_training_samples(training_paths)
+            keys = [sample_key_for_path(self.controller.experiment_dir, path)
+                    for path in training_paths]
+            pooled = self._load_all_training_samples(keys)
         finally:
             QApplication.restoreOverrideCursor()
         return pooled, f"{len(training_paths)} training sample(s)"
 
-    def _after_auto_transform(self, n_updated: int, source_note: str):
+    def _after_auto_transform(self, n_updated: int, source_note: str, skipped=()):
         """Report the computed W values."""
         QMessageBox.information(
             self, "Auto-Transform",
@@ -3032,7 +3054,7 @@ class TransformTab(TransformInspector):
             f"using the Parks & Moore method (5th percentile of the negative events).\n\n"
             f"These transforms are kept with this analysis and are not written "
             f"to the experiment.  Reload from experiment restores the "
-            f"transforms defined in Unmixed Data."
+            f"transforms defined in Unmixed Data." + skipped_channels_note(skipped)
         )
 
     def _get_training_sample_full_paths(self) -> list[Path]:
@@ -3062,12 +3084,10 @@ class TransformTab(TransformInspector):
             print(f"[DR TransformTab] Could not resolve training sample paths: {e}")
             return []
 
-    def _load_all_training_samples(
-        self, full_paths: list[Path]
-    ) -> dict[str, list[np.ndarray]]:
+    def _load_all_training_samples(self, keys: list[str]) -> dict[str, list[np.ndarray]]:
         """
-        Gated, unmixed events pooled from the training samples, as
-        {channel: [pooled array]}.
+        Gated, unmixed events of the samples *keys* (sample keys), as
+        {channel: [one array per sample]}.
 
         Each sample contributes an equal share of about
         TRANSFORM_TARGET_EVENTS gated events (see
@@ -3089,7 +3109,6 @@ class TransformTab(TransformInspector):
             return result
 
         selected_gates = [g for g in (self.state.selected_gates or []) if g != 'root']
-        keys = [sample_key_for_path(self.controller.experiment_dir, path) for path in full_paths]
         try:
             snap = snapshot_unmix_state(self.controller, keys, include_qc=False)
             sample_gating = SampleGating.from_controller(self.controller) if selected_gates else None
@@ -3103,9 +3122,9 @@ class TransformTab(TransformInspector):
 
         for i, ch in enumerate(channel_names):
             if i < pooled.shape[1]:
-                result[ch].append(pooled[:, i])
+                result[ch] = split_by_counts(pooled[:, i], counts)
         print(f"[DR TransformTab] Auto-transform: {len(pooled):,} gated events from "
-              f"{len(counts)} training sample(s)")
+              f"{len(counts)} sample(s)")
         return result
 
 
@@ -15914,6 +15933,7 @@ class PluginWidget(QWidget):
             if self.state.saved_transforms:
                 import json
                 s.setValue('saved_transforms', json.dumps(self.state.saved_transforms))
+            s.setValue('transform_sample_keys', list(self.state.transform_sample_keys))
             # Config tab: DR algorithm and hyperparameters
             ct = self.config_tab
             if hasattr(ct, '_dr_algo_group'):
@@ -16343,6 +16363,7 @@ class PluginWidget(QWidget):
                 loaded_transforms = {}
             self.state.saved_transforms = (
                 loaded_transforms if isinstance(loaded_transforms, dict) else {})
+            self.state.transform_sample_keys = _qs_list(s, 'transform_sample_keys')
             # DR algorithm and hyperparameters
             self._pending_dr_algo          = s.value('dr_algo', '')
             self._pending_umap_n_neighbors = s.value('umap_n_neighbors', None)

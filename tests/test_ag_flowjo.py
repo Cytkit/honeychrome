@@ -390,15 +390,15 @@ def _piece_for(dims, kind='rectangle', name='g'):
     return fj.build_gate_definitions(src, mapping, exp, native_display=True)[0][0]
 
 
-def test_single_gate_fluorescence_against_scatter_is_1dsep_on_fluorescence():
+def test_single_gate_fluorescence_against_scatter_is_2dsep_by_sign():
     g = _piece_for([('FSC-A', 0.2, 0.9), ('APC', 0.02, 0.3)])
-    assert g['gate_type'] == '1dsep' and g['proposed_algorithm'] == 'mixture'
-    assert (g['gate_marker_x'], g['gate_marker_y'], g['sep_axis']) == ('APC', 'FSC-A', 'y')
-    assert g['populations']['g']['region'] == ag_core.REGION_BELOW
+    assert g['gate_type'] == '2dsep' and g['proposed_algorithm'] == 'mixture'
+    assert (g['gate_marker_x'], g['gate_marker_y']) == ('FSC-A', 'APC')
+    assert g['populations']['g']['region'] == 'x+y-'
     assert ag_core.plot_channels(g) == ('FSC-A', 'APC')
     g = _piece_for([('APC', 0.4, 0.9), ('SSC-A', 0.0, 1.0)])
-    assert (g['gate_marker_x'], g['gate_marker_y'], g['sep_axis']) == ('APC', 'SSC-A', 'x')
-    assert g['populations']['g']['region'] == ag_core.REGION_ABOVE
+    assert (g['gate_marker_x'], g['gate_marker_y']) == ('APC', 'SSC-A')
+    assert g['populations']['g']['region'] == 'x+y-'
 
 
 def test_single_gate_on_two_fluorescence_channels_is_2dsep_by_sign():
@@ -485,10 +485,10 @@ def test_imported_algorithm_without_template_is_empty():
     assert ag_core.GateCalculator().calculate(np.zeros((50, 1)), g, {'A': 0}) == {}
 
 
-def test_imported_shape_needs_its_view_channel():
+def test_imported_shape_needs_both_its_channels():
     g = _piece_for([('FSC-A', 0.2, 0.9), ('APC', 0.02, 0.3)])
     assert ag_core.GateCalculator().calculate(np.zeros((50, 1)), g, {'APC': 0}) == {}
-    assert ag_core.referenced_channels(g) == ['APC', 'FSC-A']
+    assert ag_core.referenced_channels(g) == ['FSC-A', 'APC']
 
 
 def test_remap_model_converts_shape_templates(source, mapping):
@@ -613,10 +613,10 @@ def test_hierarchy_scatter_rectangles_keep_all_sides_and_names():
 
 def test_hierarchy_children_sit_in_the_drawn_population():
     by, _, _ = _kit_defs()
-    # viable is drawn on scatter x fluorescence: a 1dsep on APC, drawn on y.
+    # viable is drawn on scatter x fluorescence: a 2dsep, APC negative.
     viable = by['viable']
-    assert viable['gate_type'] == '1dsep' and viable['sep_axis'] == 'y'
-    assert viable['populations']['viable']['region'] == ag_core.REGION_BELOW
+    assert viable['gate_type'] == '2dsep'
+    assert viable['populations']['viable']['region'] == 'x+y-'
     assert (by['CD3']['parent_gate'], by['CD3']['parent_popul']) == ('viable', 'viable')
     assert (by['Singlets']['parent_gate'], by['Cells']['parent_gate']) == (None, 'Singlets')
     assert (by['viable']['parent_gate'], by['viable']['parent_popul']) == ('Cells', 'Cells')
@@ -848,12 +848,20 @@ def test_layout_gives_an_l_shape_three_quadrants():
         'NK': 'x+y-|x-y+|x+y+', 'non-NK': 'x-y-'}
 
 
-def test_layout_drops_a_parameter_that_separates_nothing():
+def test_layout_keeps_a_parameter_that_separates_no_two_shapes():
+    # Whether the APC threshold leaves out events is for the review sample.
     g = _siblings({'Pos': _box(0.35, 0.8, 0.25, 0.7), 'Neg': _box(0.05, 0.3, 0.05, 0.7)})
-    assert g['gate_type'] == '1dsep'
-    assert (g['gate_marker_x'], g['gate_marker_y'], g['sep_axis']) == ('PE', 'APC', 'x')
+    assert g['gate_type'] == '2dsep'
     assert {p: v['region'] for p, v in g['populations'].items()} == {
-        'Pos': ag_core.REGION_ABOVE, 'Neg': ag_core.REGION_BELOW}
+        'Pos': 'x+y+', 'Neg': 'x-y-|x-y+'}
+
+
+def test_layout_of_siblings_against_scatter_is_2dsep():
+    g = _siblings({'CD16+': _box(0.6, 0.9, 0.1, 0.4), 'CD16-': _box(0.05, 0.5, 0.2, 0.55)},
+                  x='APC', y='SSC-A')
+    assert g['gate_type'] == '2dsep'
+    assert (g['gate_marker_x'], g['gate_marker_y']) == ('APC', 'SSC-A')
+    assert {ag_core.region_sign(v['region'], 'x') for v in g['populations'].values()} == {'+', '-'}
 
 
 def test_layout_keeps_opposite_corners_two_dimensional():

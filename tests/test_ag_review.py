@@ -796,6 +796,29 @@ def test_single_shape_axis_that_cuts_nothing_converts_to_1dsep():
     assert ag_review.separating_axis_dropped(narrow, data, index) is None
 
 
+def test_sibling_shapes_keep_an_axis_whose_edges_leave_out_events():
+    rng = np.random.default_rng(2)
+    n = 6000
+    kind = rng.choice(3, n, p=[0.6, 0.35, 0.05])
+    cd16 = np.where(kind == 1, rng.normal(0.75, 0.05, n), rng.normal(0.2, 0.05, n))
+    ssc = np.where(kind == 0, rng.normal(0.15, 0.04, n), rng.normal(0.7, 0.06, n))
+    data, index = np.column_stack([cd16, ssc]), {'CD16': 0, 'SSC': 1}
+    regions = {'Neut': 'x+y+', 'Eos': 'x-y+'}
+    gran = _drawn('Gran', '2dsep', 'CD16', 'SSC',
+                  {'Neut': _rect(0.55, 1.0, 0.4, 1.0), 'Eos': _rect(0.0, 0.45, 0.5, 1.0)},
+                  regions=regions)
+    assert ag_review.axis_cuts(gran, data, index)['y'] > 0.5
+    assert ag_review.separating_axis_dropped(gran, data, index) is None
+    whole = _drawn('Gran', '2dsep', 'CD16', 'SSC',
+                   {'Neut': _rect(0.55, 1.0, -0.2, 1.2), 'Eos': _rect(-0.2, 0.45, -0.2, 1.2)},
+                   regions=regions)
+    assert ag_review.separating_axis_dropped(whole, data, index) == 'y'
+    one = ag_review.without_axis(whole, 'y')
+    assert (one['gate_type'], one['gate_marker_x']) == ('1dsep', 'CD16')
+    assert {p: v['region'] for p, v in one['populations'].items()} == {
+        'Neut': 'above', 'Eos': 'below'}
+
+
 def _marker_tree(values):
     """Cells (all events) → Sub (all events) → M+ histogram on M drawn from 0.3."""
     n = len(values)
