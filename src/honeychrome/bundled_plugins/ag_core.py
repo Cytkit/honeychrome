@@ -132,12 +132,12 @@ ALGORITHM_REPLICATE = 'replicate'
 
 # Offered in order of preference.
 ALGORITHMS_BY_GATE_TYPE: dict[str, list[str]] = {
-    'singlets':  ['singlets', ALGORITHM_IMPORTED],
+    'singlets':  ['singlets', 'singlets_mixture', ALGORITHM_IMPORTED],
     '1dsep':     ['mixture', 'tail', ALGORITHM_REPLICATE, 'otsu', 'bimodal', 'kde_min',
                   ALGORITHM_IMPORTED],
     '2dsep':     ['mixture', 'tail', ALGORITHM_REPLICATE, 'otsu', 'bimodal', 'kde_min',
                   ALGORITHM_IMPORTED],
-    'free':      ['cells', 'all', ALGORITHM_IMPORTED],
+    'free':      ['cells', 'not_debris', 'all', ALGORITHM_IMPORTED],
     'replicate': ['replicate'],
 }
 # Algorithms that calculate a threshold from data (replicate sources use one),
@@ -187,6 +187,25 @@ DEFAULT_DEBRIS_MIXTURE_COMPONENTS = 3  # debris cut: mixture components (debris,
 DEFAULT_DEBRIS_MIXTURE_CUT = 'upper'   # debris cut: mixture crossover between the two highest components
 SCALE_TOP = 1.0                      # top of scale on the display scale (the instrument's T)
 DEFAULT_DEBRIS_VALLEY_MAX = 0.5      # debris cut: highest valley density, fraction of the lower peak
+# not_debris: mixture components tried on log forward + log side scatter, and
+# how far (log10 units) below the main cell component a component's mean must
+# lie to count as debris.
+NOT_DEBRIS_MAX_COMPONENTS = 5
+DEFAULT_DEBRIS_GAP = 0.8
+# not_debris: weight of forward scatter in the curve FSC^w x SSC^(2-w) =
+# constant (1: equal weights; towards 2 the curve becomes a forward-scatter
+# cut, towards 0 a side-scatter cut), and its allowed range.
+DEFAULT_DEBRIS_FSC_WEIGHT = 1.0
+DEBRIS_FSC_WEIGHT_RANGE = (0.25, 1.75)
+# singlets_mixture: mixture components tried on log(height / area); a
+# component is a singlet population when it holds at least
+# SINGLET_MIN_WEIGHT of the events and its ratio is within a factor
+# SINGLET_RATIO_STEP of the largest population's (doublets sit near half).
+SINGLET_MAX_COMPONENTS = 4
+SINGLET_MIN_WEIGHT = 0.05
+SINGLET_RATIO_STEP = 1.4
+# Events the scatter mixtures are fitted on (a seeded subsample).
+SCATTER_FIT_EVENTS = 20000
 # Tail fraction of kde_min's fallback when the density has a single peak.
 KDE_MIN_FALLBACK_TAIL = 0.01
 # The tail algorithm takes as the negative population the tallest density
@@ -1838,7 +1857,14 @@ class GateCalculator:
         events, default 0.0005). The gate removes doublets only: debris and
         dead cells on the diagonal stay in it, for the scatter gates to
         separate. Saturated events and events at or below zero on the area
-        channel are left out of the fit."""
+        channel are left out of the fit.
+
+        The 'singlets_mixture' algorithm instead takes the band from the
+        populations on the height-to-area ratio (singlet_ratio_band), so
+        populations with different ratios (neutrophils and lymphocytes)
+        are not mistaken for spread, and runs it from the lowest event to
+        the saturation cut or the top of the axis. It needs debris removed
+        upstream (a 'not_debris' gate)."""
         import statsmodels.api as sm
         from scipy.stats import norm
         gp = gate_def.get('gate_param', {}) or {}
@@ -1864,6 +1890,17 @@ class GateCalculator:
         if len(xy) < 50:
             return {}
         x, y = xy[:, 0], xy[:, 1]
+        pop = next(iter(gate_def.get('populations') or {'in': {}}))
+        if gate_def.get('algorithm') == 'singlets_mixture':
+            lo_r, hi_r = singlet_ratio_band(x, y, width_sd)
+            x_left = float(x.min())
+            x_right = x_pile if x_pile is not None else self._limits(gate_def['gate_marker_x'],
+                                                                      full_x)[1]
+            poly = [[x_left, lo_r * x_left], [x_right, lo_r * x_right],
+                    [x_right, hi_r * x_right], [x_left, hi_r * x_left],
+                    [x_left, lo_r * x_left]]
+            return {pop: {'boundary': [[float(a), float(b)] for a, b in poly],
+                          'threshold_x': None, 'threshold_y': None, 'region': REGION_INSIDE}}
 
         ratio = y / x
         fit = sm.RLM(ratio, np.ones_like(ratio), M=sm.robust.norms.HuberT()).fit(maxiter=100)
@@ -1892,7 +1929,6 @@ class GateCalculator:
             [x_left, line(x_left) + half(x_left)],
             [x_left, line(x_left) - half(x_left)],
         ]
-        pop = next(iter(gate_def.get('populations') or {'in': {}}))
         return {pop: {'boundary': [[float(a), float(b)] for a, b in poly],
                       'threshold_x': None, 'threshold_y': None, 'region': REGION_INSIDE}}
 
@@ -2069,6 +2105,8 @@ class GateCalculator:
         y_ch = gate_def.get('gate_marker_y')
         if gate_def.get('algorithm') == 'cells' and y_ch:
             return self._calc_cells(data, gate_def, channel_index, pop)
+        if gate_def.get('algorithm') == 'not_debris' and y_ch:
+            return self._calc_not_debris(data, gate_def, channel_index, pop)
         if not y_ch:
             col = trim_quantiles(data[:, ix], q)
             if len(col) < MIN_EVENTS:
@@ -2147,6 +2185,160 @@ class GateCalculator:
         (x0, x1), (y0, y1) = bounds
         return {pop: {'boundary': _rect(x0, x1, y0, y1), 'threshold_x': None,
                       'threshold_y': None, 'region': REGION_INSIDE}}
+
+
+    def _calc_not_debris(self, data, gate_def, channel_index, pop) -> dict:
+        """Everything but the debris corner of a forward against side
+        scatter plot: the events above the curve FSC^w x SSC^(2-w) =
+        constant placed by not_debris_cut, out to the axis limits (or just
+        below a saturated pile). Cells are kept wherever they sit on forward
+        scatter, so a population that moves between samples (neutrophils in
+        fixed whole blood) is not cut by a forward-scatter threshold. With
+        no debris population the gate is the whole plot.
+
+        The cut is placed with equal weights (w = 1); its pivot is the
+        point on that curve at the median log forward-to-side ratio of the
+        events near it. ``debris_fsc_weight`` (w, default
+        DEFAULT_DEBRIS_FSC_WEIGHT, within DEBRIS_FSC_WEIGHT_RANGE) turns the
+        curve about the pivot, changing its shape only: above 1 it leans
+        towards a cut on forward scatter, below 1 towards a cut on side
+        scatter. ``threshold_factor`` then moves the curve out from the
+        corner (above 1) or in towards it (below 1) by that factor on both
+        axes."""
+        gp = gate_def.get('gate_param', {}) or {}
+        chans = [gate_def['gate_marker_x'], gate_def['gate_marker_y']]
+        xy = data[:, [channel_index[c] for c in chans]]
+        if len(xy) < 50:
+            return {}
+        sat_fraction = float(gp.get('saturation_fraction', 0.0005))
+        piles = [saturation_cut(xy[:, k], sat_fraction) for k in range(2)]
+        lims = []
+        for k, ch in enumerate(chans):
+            lo, hi = self._limits(ch, xy[:, k])
+            if piles[k] is not None:
+                hi = min(hi, piles[k])
+            lims.append((lo, hi))
+        on = (xy[:, 0] > 0) & (xy[:, 1] > 0) & (xy[:, 0] < lims[0][1]) & (xy[:, 1] < lims[1][1])
+        if int(on.sum()) < 50:
+            return {}
+        lx, ly = np.log10(xy[on, 0]), np.log10(xy[on, 1])
+        s = lx + ly
+        cut = not_debris_cut(s, float(gp.get('debris_gap', DEFAULT_DEBRIS_GAP)))
+        (x0, x1), (y0, y1) = lims
+        if cut is None:
+            return {pop: {'boundary': _rect(x0, x1, y0, y1), 'threshold_x': None,
+                          'threshold_y': None, 'region': REGION_INSIDE}}
+        near = np.abs(s - cut) <= 0.1
+        d = float(np.median((lx - ly)[near] if near.sum() >= 20 else lx - ly))
+        wx = float(np.clip(float(gp.get('debris_fsc_weight', DEFAULT_DEBRIS_FSC_WEIGHT)),
+                           *DEBRIS_FSC_WEIGHT_RANGE))
+        wy = 2.0 - wx
+        cut = wx * (cut + d) / 2.0 + wy * (cut - d) / 2.0
+        cut += (wx + wy) * np.log10(threshold_factor(gp, ''))
+
+        def curve_y(v):
+            return 10.0 ** ((cut - wx * np.log10(v)) / wy)
+
+        def curve_x(v):
+            return 10.0 ** ((cut - wy * np.log10(v)) / wx)
+
+        floor = 1e-6 * max(x1, y1)
+        xa = max(x0, curve_x(y1), floor)
+        xb = min(x1, curve_x(max(y0, floor)))
+        if not xb > xa:
+            return {pop: {'boundary': _rect(x0, x1, y0, y1), 'threshold_x': None,
+                          'threshold_y': None, 'region': REGION_INSIDE}}
+        xs = np.geomspace(xa, xb, CURVE_POINTS)
+        poly = [[float(v), float(curve_y(v))] for v in xs]
+        if xb < x1:
+            poly.append([float(x1), float(curve_y(xb))])
+        poly += [[float(x1), float(y1)], [float(xa), float(y1)], poly[0]]
+        return {pop: {'boundary': poly, 'threshold_x': None, 'threshold_y': None,
+                      'region': REGION_INSIDE}}
+
+
+def not_debris_cut(s: np.ndarray, gap: float = DEFAULT_DEBRIS_GAP, seed: int = 0) -> float | None:
+    """Cut on *s* = log10(forward scatter) + log10(side scatter) between the
+    debris and the cells, or None when there is no debris population.
+
+    A Gaussian mixture (2 to NOT_DEBRIS_MAX_COMPONENTS components, chosen by
+    BIC) is fitted to *s*. The main cell component is the heaviest of all
+    but the lowest one; every component whose mean lies at least *gap*
+    below it is debris. The cut is the lowest point above the debris means
+    and below the main mean where the debris components' posterior falls
+    below 0.5. On a scatter plot the cut is the curve forward x side =
+    constant, which follows the edge of the debris corner, so cells low on
+    forward scatter but higher on side scatter stay above it.
+    """
+    from sklearn.mixture import GaussianMixture
+    s = np.asarray(s, dtype=float)
+    s = s[np.isfinite(s)]
+    if len(s) < 50:
+        return None
+    rng = np.random.default_rng(seed)
+    sub = s if len(s) <= SCATTER_FIT_EVENTS else rng.choice(s, SCATTER_FIT_EVENTS, replace=False)
+    sub = sub.reshape(-1, 1)
+    best = None
+    for k in range(2, NOT_DEBRIS_MAX_COMPONENTS + 1):
+        gm = GaussianMixture(k, random_state=seed, n_init=2).fit(sub)
+        bic = gm.bic(sub)
+        if best is None or bic < best[0]:
+            best = (bic, gm)
+    gm = best[1]
+    mu, w = gm.means_[:, 0], gm.weights_
+    order = np.argsort(mu)
+    main = max(order[1:], key=lambda j: w[j])
+    debris = [j for j in range(len(mu)) if mu[j] <= mu[main] - gap]
+    if not debris:
+        return None
+    grid = np.linspace(float(np.quantile(s, 0.001)), float(np.quantile(s, 0.999)), 512)
+    post = gm.predict_proba(grid.reshape(-1, 1))[:, debris].sum(axis=1)
+    between = (grid > float(mu[debris].max())) & (grid < float(mu[main])) & (post < 0.5)
+    hits = np.flatnonzero(between)
+    return float(grid[hits[0]]) if len(hits) else None
+
+
+def singlet_ratio_band(area: np.ndarray, height: np.ndarray, width_sd: float = 3.0,
+                       seed: int = 0) -> tuple[float, float]:
+    """(lowest, highest) height-to-area ratio of the singlets.
+
+    A Gaussian mixture (1 to SINGLET_MAX_COMPONENTS components, chosen by
+    BIC) is fitted to log10(height / area). The singlet populations are the
+    heaviest component and any other holding at least SINGLET_MIN_WEIGHT of
+    the events whose ratio is within a factor SINGLET_RATIO_STEP of it;
+    doublets, with about twice the area at the same height, sit near half
+    the ratio and are left out. The band runs from the lowest singlet
+    component's mean minus *width_sd* of its SDs to the highest one's mean
+    plus *width_sd* SDs, so each population's own spread sets the width
+    rather than the distance between populations.
+    """
+    from sklearn.mixture import GaussianMixture
+    area = np.asarray(area, dtype=float)
+    height = np.asarray(height, dtype=float)
+    ok = (area > 0) & (height > 0)
+    lr = np.log10(height[ok] / area[ok])
+    lr = lr[np.isfinite(lr) & (lr > -1.0) & (lr < 0.3)]
+    if len(lr) < 50:
+        return 0.5, 1.2
+    rng = np.random.default_rng(seed)
+    sub = lr if len(lr) <= SCATTER_FIT_EVENTS else rng.choice(lr, SCATTER_FIT_EVENTS, replace=False)
+    sub = sub.reshape(-1, 1)
+    best = None
+    for k in range(1, SINGLET_MAX_COMPONENTS + 1):
+        gm = GaussianMixture(k, random_state=seed, n_init=2).fit(sub)
+        bic = gm.bic(sub)
+        if best is None or bic < best[0]:
+            best = (bic, gm)
+    gm = best[1]
+    mu = gm.means_[:, 0]
+    sd = np.sqrt(gm.covariances_.reshape(len(mu), -1)[:, 0])
+    w = gm.weights_
+    top = mu[int(np.argmax(w))]
+    singlets = [j for j in range(len(mu))
+                if mu[j] >= top - np.log10(SINGLET_RATIO_STEP) and w[j] >= SINGLET_MIN_WEIGHT]
+    lo = min(mu[j] - width_sd * sd[j] for j in singlets)
+    hi = max(mu[j] + width_sd * sd[j] for j in singlets)
+    return float(10.0 ** lo), float(10.0 ** hi)
 
 
 def debris_algorithm(gate_param: dict | None) -> str:

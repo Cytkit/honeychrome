@@ -822,6 +822,67 @@ def test_singlet_band_width_is_not_widened_by_a_doublet_shoulder():
     assert inside[8500:].mean() < 0.2
 
 
+def test_singlets_mixture_keeps_populations_at_two_ratios_and_drops_doublets():
+    rng = np.random.default_rng(11)
+    neut = rng.normal(0.25, 0.04, 5000)
+    lymph = rng.normal(0.45, 0.05, 4000)
+    a = np.concatenate([neut, lymph])
+    h = a * np.concatenate([rng.normal(0.68, 0.025, 5000), rng.normal(0.87, 0.02, 4000)])
+    ad = rng.normal(0.8, 0.08, 800)
+    hd = ad * rng.normal(0.42, 0.03, 800)
+    data = np.column_stack([np.concatenate([a, ad]), np.concatenate([h, hd])])
+    g = _gate('S', 'singlets', 'A', 'H', algorithm='singlets_mixture')
+    res = ag.train_boundaries([g], data, {'A': 0, 'H': 1}, axis_limits={'A': (0, 1), 'H': (0, 1)})
+    inside = res.masks['S']['in']
+    assert inside[:5000].mean() > 0.97 and inside[5000:9000].mean() > 0.97
+    assert inside[9000:].mean() < 0.05
+    poly = np.asarray(res.boundaries['S']['in']['boundary'])
+    assert poly[:, 0].max() == pytest.approx(1.0)
+
+
+def test_not_debris_keeps_cells_low_on_forward_scatter_and_drops_the_debris_corner():
+    rng = np.random.default_rng(12)
+    debris = np.column_stack([rng.lognormal(np.log(0.05), 0.35, 3000),
+                              rng.lognormal(np.log(0.012), 0.4, 3000)])
+    neut = np.column_stack([rng.lognormal(np.log(0.22), 0.12, 4000),
+                            rng.lognormal(np.log(0.18), 0.15, 4000)])
+    lymph = np.column_stack([rng.lognormal(np.log(0.45), 0.08, 4000),
+                             rng.lognormal(np.log(0.05), 0.12, 4000)])
+    data = np.clip(np.vstack([debris, neut, lymph]), 1e-4, 0.99)
+    g = _gate('C', 'free', 'FSC', 'SSC', algorithm='not_debris')
+    res = ag.train_boundaries([g], data, {'FSC': 0, 'SSC': 1},
+                              axis_limits={'FSC': (0, 1), 'SSC': (0, 1)})
+    inside = res.masks['C']['in']
+    assert inside[:3000].mean() < 0.1
+    assert inside[3000:7000].mean() > 0.97 and inside[7000:].mean() > 0.97
+
+
+def test_not_debris_factor_and_weight_move_and_reshape_the_curve():
+    rng = np.random.default_rng(12)
+    debris = np.column_stack([rng.lognormal(np.log(0.05), 0.35, 3000),
+                              rng.lognormal(np.log(0.012), 0.4, 3000)])
+    cells = np.column_stack([rng.lognormal(np.log(0.45), 0.08, 6000),
+                             rng.lognormal(np.log(0.05), 0.12, 6000)])
+    data = np.clip(np.vstack([debris, cells]), 1e-4, 0.99)
+    idx, lims = {'FSC': 0, 'SSC': 1}, {'FSC': (0, 1), 'SSC': (0, 1)}
+
+    def kept(**param):
+        g = _gate('C', 'free', 'FSC', 'SSC', algorithm='not_debris', gate_param=param)
+        return ag.train_boundaries([g], data, idx, axis_limits=lims).masks['C']['in']
+
+    base, out = kept(), kept(threshold_factor=2.0)
+    assert out.sum() < base.sum() and not (out & ~base).any()
+    assert kept(debris_fsc_weight=1.5)[:3000].mean() <= base[:3000].mean() + 0.01
+    assert kept(debris_fsc_weight=1.5)[3000:].mean() > 0.97
+
+
+def test_not_debris_without_debris_keeps_everything():
+    rng = np.random.default_rng(13)
+    cells = np.column_stack([rng.lognormal(np.log(0.45), 0.08, 6000),
+                             rng.lognormal(np.log(0.1), 0.2, 6000)])
+    assert ag.not_debris_cut(np.log10(cells[:, 0]) + np.log10(cells[:, 1])) is None
+
+
 @pytest.mark.numpy_only
 def test_run_gating_stops_when_asked():
     data, idx = _three_channel_data()

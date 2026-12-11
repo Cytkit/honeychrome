@@ -43,7 +43,12 @@ diagonal stay in it and only doublets are removed. Its width is measured
 with a median-based spread, so doublets beside the diagonal do not widen
 it. Events piled at the top of either
 scatter axis (saturated) are left out of the fit; they stay in the gate when
-they fall inside the band.</li>
+they fall inside the band. <b>singlets_mixture</b> instead fits the
+populations on the height-to-area ratio (for example neutrophils and
+lymphocytes, which sit at different ratios) and takes the band from their
+own spread (<i>Singlet width</i> SDs either side), leaving out doublets at
+about half the ratio. It runs to the top of the axis, and needs debris
+removed above it (a <i>not_debris</i> gate).</li>
 <li><b>free</b>: a shape on two scatter channels. The <b>cells</b> algorithm
 draws a rectangle. Its lower side on forward scatter is the <i>debris
 cut</i>, placed by a threshold algorithm (default <i>mixture</i>: three
@@ -51,7 +56,15 @@ Gaussians on log forward scatter, for debris, dead cells and live cells,
 cut where the dead and live cells are equally dense; any threshold
 algorithm can be chosen). Its other sides
 are where the cells' density falls below the <i>fall-off</i> fraction of
-its peak. <b>all</b> takes the convex hull of the parent population.</li>
+its peak. <b>not_debris</b> keeps everything but the debris corner: the
+events above a curve where forward x side scatter is constant, placed from
+a mixture fitted to log forward plus log side scatter. Cells low on forward
+scatter but higher on side scatter (neutrophils in fixed whole blood) stay
+in, wherever they sit. Its <i>factor</i> moves the curve out from the
+corner (above 1) or in towards it (below 1) on both axes, and its forward
+scatter <i>weight</i> changes the curve's shape: above 1 it turns towards a
+forward-scatter cut, below 1 towards a side-scatter cut. <b>all</b> takes the convex hull of the parent
+population.</li>
 <li><b>replicate</b> (gate type): reuses another gate's boundary on a
 different parent.</li>
 <li><b>tail</b>: threshold just above the negative population. The

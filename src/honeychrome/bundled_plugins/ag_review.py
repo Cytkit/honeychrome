@@ -1461,7 +1461,7 @@ SYNC_PARAM_KEYS = (
     'mixture_cut', 'mixture_cut_x', 'mixture_cut_y',
     'threshold_factor', 'threshold_factor_x', 'threshold_factor_y',
     'boundary_shape', 'boundary_shape_x', 'boundary_shape_y', 'slope_slices', 'slope_min_events',
-    'slope_body', 'slope_negatives',
+    'slope_body', 'slope_negatives', 'debris_fsc_weight', 'debris_gap',
 )
 
 
