@@ -15,7 +15,7 @@ from honeychrome.controller_components.spectral_functions import get_profile, ge
 from honeychrome.controller_components.spread_model import raw_layout
 from honeychrome.controller_components.per_sample_gating_functions import SampleGating
 from honeychrome.controller_components.label_matching import match_fluorophore, match_marker, get_fluorophore_db, get_marker_db
-from honeychrome.controller_components.particle_type import is_bead_sample, match_bead_unstained
+from honeychrome.controller_components.particle_type import is_bead_sample, match_bead_unstained, control_tube_path
 from honeychrome.controller_components.unstained_selection import (
     default_cell_unstained, is_unstained_name, select_cell_unstained,
 )
@@ -369,7 +369,7 @@ class ProfileUpdater:
                 or not control.get('sample_name') or not control.get('gate_label')):
             return None
         all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
-        sample_path = all_samples_rev.get(control['sample_name'])
+        sample_path = control_tube_path(self.samples, control)
         if sample_path is None:
             return None
         gating = control_gating(self.controller)
@@ -541,9 +541,11 @@ class ProfileUpdater:
             try:
                 if control['sample_name'] and control['gate_label']:
                     gating_signature = self.gating_signature(control)
-                    all_samples_reverse_lookup = {v: k for k, v in self.samples['all_samples'].items()}
                     tubename = control['sample_name']
-                    sample_path = all_samples_reverse_lookup[tubename]
+                    sample_path = control_tube_path(self.samples, control)
+                    if sample_path is None:
+                        raise ValueError(f'"{tubename}" does not identify one sample of the experiment '
+                                         f'(no sample has that name, or several do and none is the stored file).')
                     nevents = self.samples['all_sample_nevents'][sample_path]
                     if nevents > 0:
                         full_sample_path = str(self.experiment_dir / sample_path)
@@ -1470,8 +1472,8 @@ class SpectralCleaner(QObject):
         """[relative path, size, modification time] of the control's file and
         its negative's, so a file replaced under the same name is cleaned again."""
         all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
-        rel_paths = [all_samples_rev.get(name or '')
-                     for name in (control.get('sample_name'), control.get('universal_negative_name'))]
+        rel_paths = [control_tube_path(self.samples, control),
+                     all_samples_rev.get(control.get('universal_negative_name') or '')]
         return file_records(self.experiment_dir, [path for path in rel_paths if path is not None])
 
     def _gating_fingerprint(self, control: dict, gating=None) -> str:
@@ -1482,7 +1484,7 @@ class SpectralCleaner(QObject):
         base_gate_label, _ = resolve_base_gate(self.raw_gating, self.controller.experiment.process.get('base_gate_priority_order', []))
         all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
         parts = []
-        rel_path = all_samples_rev.get(control.get('sample_name'))
+        rel_path = control_tube_path(self.samples, control)
         if rel_path is not None:
             parts.append(gating.chain_signature(rel_path, [base_gate_label]))
         neg_path = all_samples_rev.get(control.get('universal_negative_name') or '')
@@ -1524,8 +1526,7 @@ class SpectralCleaner(QObject):
         # --- load base-gate fluorescence + scatter events ---
         # Use the base gate (same pool as the autogenerator), not the narrow per-control positive gate.
         # The cleaner selects its own positives via  cosine filter.
-        all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
-        rel_path = all_samples_rev.get(control['sample_name'])
+        rel_path = control_tube_path(self.samples, control)
         if rel_path is None:
             raise FileNotFoundError(f'Sample "{control["sample_name"]}" not found in the experiment.')
         gating = self._control_gating(control, gating)
@@ -1920,7 +1921,7 @@ class SpectralCleaner(QObject):
             return gating
         name, _ = self._scatter_gate()
         rev = {v: k for k, v in self.samples['all_samples'].items()}
-        tube = rev.get(control.get('sample_name'))
+        tube = control_tube_path(self.samples, control)
         negative = rev.get(control.get('universal_negative_name') or '')
         own = gating.overrides.get(str(tube), {}) if tube is not None else {}
         if name is None or negative is None or name not in own:
@@ -1976,7 +1977,6 @@ class SpectralCleaner(QObject):
         if name is None:
             return
         names = self.samples['all_samples']
-        rev = {v: k for k, v in names.items()}
         negatives = [names[p] for p in self.samples.get('unstained_samples', [])
                      if p in names and not is_bead_sample(self.samples, p, names[p])]
         threshold = cosine_qc_warning_threshold(self._cytometer_key)
@@ -1994,7 +1994,7 @@ class SpectralCleaner(QObject):
         for control in controls:
             label = control['label']
             entry = self.cleaned_events.get(label)
-            tube = rev.get(control.get('sample_name'))
+            tube = control_tube_path(self.samples, control)
             if (not entry or tube is None or control.get('particle_type') != 'Cells'
                     or name in existing.get(str(tube), {})):
                 continue
@@ -2055,8 +2055,7 @@ class SpectralCleaner(QObject):
         whole = self._scatter_rectangle(name, pair, (limits[0][0], limits[0][1], limits[1][0], limits[1][1]))
         gating = control_gating(self.controller)
         rev = {v: k for k, v in self.samples['all_samples'].items()}
-        for sample_name in (control.get('sample_name'), control.get('universal_negative_name')):
-            key = rev.get(sample_name)
+        for key in (control_tube_path(self.samples, control), rev.get(control.get('universal_negative_name') or '')):
             if key is not None:
                 gating.overrides[str(key)] = dict(gating.overrides.get(str(key), {}), **{name: whole})
         return gating
@@ -2101,7 +2100,6 @@ class SpectralCleaner(QObject):
         they are.
         """
         used = {c.get('sample_name') for c in self.spectral_model if c.get('sample_name')}
-        all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
         threshold = cosine_qc_warning_threshold(self._cytometer_key)
         swapped = []
         swapped_cosine = []
@@ -2126,7 +2124,7 @@ class SpectralCleaner(QObject):
 
             best = None
             tried = []
-            own_path = None if control.get('gate_channel_locked') else all_samples_rev.get(control['sample_name'])
+            own_path = None if control.get('gate_channel_locked') else control_tube_path(self.samples, control)
             own = self._clean_alternate(control, own_path) if own_path else None
             if (own is not None
                     and own['entry']['expected_peak_ch_idx'] != original.get('expected_peak_ch_idx')

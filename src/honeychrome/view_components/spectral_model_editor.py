@@ -1,5 +1,7 @@
 import json
 import sys
+from collections import Counter
+from pathlib import Path
 from typing import List, Any, Dict
 from PySide6 import QtCore
 from PySide6.QtCore import Qt, QModelIndex, QTimer, QThread, Slot, QObject, QEvent, QSize, Signal, QSettings
@@ -19,7 +21,7 @@ from honeychrome.controller_components.spectral_reference_library import (
 from honeychrome.view_components.cosine_qc_viewer import COSINE_QC_NOTE_BY_CYTOMETER
 from honeychrome.controller_components.spectral_functions import sanitise_control_in_place
 from honeychrome.controller_components.unstained_selection import default_cell_unstained, is_unstained_name
-from honeychrome.controller_components.particle_type import is_bead_sample, set_bead_sample, match_bead_unstained
+from honeychrome.controller_components.particle_type import is_bead_sample, set_bead_sample, match_bead_unstained, control_tube_path
 from honeychrome.view_components.icon_loader import icon
 from honeychrome.settings import spectral_model_column_labels, heading_style, INTERNAL_NEGATIVE_SENTINEL
 import honeychrome.settings as settings
@@ -874,7 +876,7 @@ class SpectralControlsEditor(QFrame):
         self._update_clean_controls_enabled()
 
     def _add_or_replace_combobox_if_enabled(self, idx, should_have_combobox, items,
-                                         searchable=False, row=None):
+                                         searchable=False, row=None, item_paths=None):
         proxy_index = self.proxy.mapFromSource(idx)
 
         # remove existing index widget (if any)
@@ -888,7 +890,13 @@ class SpectralControlsEditor(QFrame):
         if should_have_combobox:
             cb = QComboBox()
             cb.installEventFilter(WheelBlocker(cb))
-            cb.addItems(items)
+            if item_paths is None:
+                cb.addItems(items)
+            else:
+                # sample combo: each item carries its sample's path, so tubes
+                # sharing a name are told apart
+                for text, path in zip(items, item_paths):
+                    cb.addItem(text, path)
 
             if searchable:
                 from PySide6.QtWidgets import QCompleter
@@ -905,8 +913,11 @@ class SpectralControlsEditor(QFrame):
             cb.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
             self.view.setIndexWidget(proxy_index, cb)
 
-            current_val = self.model.data(idx, Qt.EditRole)
-            i = cb.findText(str(current_val))
+            if item_paths is not None and row is not None:
+                current_path = control_tube_path(self.samples, self.model._data[row])
+                i = cb.findData(current_path) if current_path is not None else -1
+            else:
+                i = cb.findText(str(self.model.data(idx, Qt.EditRole)))
             if i >= 0:
                 cb.setCurrentIndex(i)
 
@@ -918,6 +929,16 @@ class SpectralControlsEditor(QFrame):
                     else:
                         self.model._data[r].pop('gate_channel_locked', None)
                 cb.currentTextChanged.connect(_on_gate_channel_changed)
+            elif item_paths is not None and row is not None:
+                def _on_sample_chosen(position, i=idx, r=row, box=cb):
+                    path = box.itemData(position)
+                    if not path:
+                        self.model._data[r]['sample_path'] = ''
+                        self.model.setData(i, '')
+                        return
+                    self.model._data[r]['sample_path'] = str(self.controller.experiment_dir / path)
+                    self.model.setData(i, self.samples['all_samples'][path])
+                cb.currentIndexChanged.connect(_on_sample_chosen)
             else:
                 cb.currentTextChanged.connect(lambda val, i=idx: self.model.setData(i, val))
 
@@ -960,16 +981,19 @@ class SpectralControlsEditor(QFrame):
 
     def _add_comboboxes_to_row(self, row):
         current_control_list = []
+        control_paths = None
         unused_raw_channels = []
         if self.model._data[row]['control_type'] == 'Single Stained Spectral Control':
             enable_particle_types_cb = True
             enable_gate_channel_cb = True # user may override the auto-detected major channel
-            if self.model._data[row]['particle_type'] == 'Cells':
-                current_control_list = [self.samples['all_samples'][sample_path] for sample_path in self.samples['single_stain_controls']]
-                enable_sample_name_cb = True
-                enable_gate_label_cb = True
-            elif self.model._data[row]['particle_type'] == 'Beads':
-                current_control_list = [self.samples['all_samples'][sample_path] for sample_path in self.samples['single_stain_controls']]
+            if self.model._data[row]['particle_type'] in ('Cells', 'Beads'):
+                # a name shared by several samples is shown with its folder
+                name_counts = Counter(self.samples['all_samples'].values())
+                control_paths = list(self.samples['single_stain_controls'])
+                current_control_list = [
+                    self.samples['all_samples'][sample_path] if name_counts[self.samples['all_samples'][sample_path]] == 1
+                    else f"{self.samples['all_samples'][sample_path]} ({Path(sample_path).parent.as_posix()})"
+                    for sample_path in control_paths]
                 enable_sample_name_cb = True
                 enable_gate_label_cb = True
             else:
@@ -1052,7 +1076,9 @@ class SpectralControlsEditor(QFrame):
                     searchable=is_ssc, row=row
                 )
             elif col_name == "sample_name":
-                self._add_or_replace_combobox_if_enabled(idx, enable_sample_name_cb, [""] + current_control_list)
+                self._add_or_replace_combobox_if_enabled(
+                    idx, enable_sample_name_cb, [""] + current_control_list, row=row,
+                    item_paths=None if control_paths is None else [None] + control_paths)
             elif col_name == "gate_label":
                 self._add_or_replace_combobox_if_enabled(idx, enable_gate_label_cb, [""] + raw_gates_list(self.raw_gating))
             elif col_name == "neg_gate_label":
@@ -1495,7 +1521,7 @@ class SpectralControlsEditor(QFrame):
         else the default cell unstained), the major channel is found again on it
         (unless locked) as auto-generate finds it, and the Pos/Neg gates are re-placed."""
         name_to_path = {name: path for path, name in self.samples['all_samples'].items()}
-        path = name_to_path.get(control.get('sample_name'))
+        path = control_tube_path(self.samples, control)
         if path is None:
             return
         particle_type = 'Beads' if is_bead_sample(self.samples, path) else 'Cells'
@@ -1554,7 +1580,7 @@ class SpectralControlsEditor(QFrame):
         if particle_type not in ('Beads', 'Cells'):
             return
         name_to_path = {name: path for path, name in self.samples['all_samples'].items()}
-        path = name_to_path.get(control.get('sample_name'))
+        path = control_tube_path(self.samples, control)
         if path and set_bead_sample(self.samples, path, particle_type == 'Beads'):
             self.bus.sampleTreeUpdated.emit()
 
@@ -1571,8 +1597,8 @@ class SpectralControlsEditor(QFrame):
         the default cell unstained; else the internal negative."""
         if control.get('particle_type') == 'Cells':
             return default_cell_unstained(self.samples, self.controller.experiment.process) or INTERNAL_NEGATIVE_SENTINEL
-        name_to_path = {name: path for path, name in self.samples['all_samples'].items()}
-        match = match_bead_unstained(self.samples, name_to_path.get(control.get('sample_name')))
+        path = control_tube_path(self.samples, control)
+        match = match_bead_unstained(self.samples, path) if path is not None else None
         return self.samples['all_samples'][match] if match else INTERNAL_NEGATIVE_SENTINEL
 
     @Slot(str)
@@ -1580,11 +1606,10 @@ class SpectralControlsEditor(QFrame):
         """Mark/Unmark as Beads in the sample tree: set the Particle Type of the
         single-stain controls made from that sample to match."""
         particle_type = 'Beads' if is_bead_sample(self.samples, path) else 'Cells'
-        name = self.samples['all_samples'].get(path)
         col = COLUMNS.index('particle_type')
         for row, control in enumerate(self.model._data):
             if (control.get('control_type') == SSC_CONTROL_TYPE
-                    and control.get('sample_name') == name
+                    and control_tube_path(self.samples, control) == path
                     and control.get('particle_type') != particle_type):
                 self.model.setData(self.model.index(row, col), particle_type)
 
@@ -1619,8 +1644,7 @@ class SpectralControlsEditor(QFrame):
         base_gate_label, base_path = resolve_base_gate(raw_gating, self.controller.experiment.process.get('base_gate_priority_order', []))
 
         # Derive gate bounds from the control sample on the new channel
-        all_samples_reverse = {v: k for k, v in self.controller.experiment.samples['all_samples'].items()}
-        sample_rel_path = all_samples_reverse.get(control.get('sample_name', ''))
+        sample_rel_path = control_tube_path(self.controller.experiment.samples, control)
         try:
             if sample_rel_path is None:
                 logger.warning(f'SpectralModelEditor: _move_pos_neg_gates: sample "{control.get("sample_name")}" not in experiment samples — using fallback bounds')

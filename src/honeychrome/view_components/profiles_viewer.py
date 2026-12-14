@@ -355,6 +355,7 @@ class ProfilesViewer(QFrame):
         from honeychrome.controller_components.spectral_functions import get_raw_events
         from honeychrome.controller_components.functions import sample_from_fcs
         from honeychrome.controller_components.spectral_controller import control_gating
+        from honeychrome.controller_components.particle_type import control_tube_path
         from honeychrome.controller_components.spread_model import raw_layout
 
         self._hist_vb.clear()
@@ -438,7 +439,7 @@ class ProfilesViewer(QFrame):
                 _neg_name and _neg_name != INTERNAL_NEGATIVE_SENTINEL
             )
 
-            rel_path = all_samples_rev.get(control.get('sample_name', ''))
+            rel_path = control_tube_path(self.controller.experiment.samples, control)
 
             _COL_ALL_GRAY  = (160, 160, 160, 100)   # gray        — all single-stained events
             _COL_CLEAN_POS = (160,  50, 220, 200)   # purple      — cleaned & selected positive
