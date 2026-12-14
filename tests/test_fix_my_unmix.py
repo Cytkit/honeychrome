@@ -1114,3 +1114,103 @@ def test_residual_ramp_scales_the_step_where_the_gate_is_lifted():
     gated = run(wrong, names, unstained, stained, fmc.FixSettings(residual_ramp=True))
     assert all(np.isnan(e['residual_step']) for e in gated.signature_log)
     assert np.array_equal(gated.spectra, run(wrong, names, unstained, stained).spectra)
+
+
+# ---------------------------------------------------------------------------
+# The plausibility ramp, and the candidates' checks and the joint lasso in the kernel
+# ---------------------------------------------------------------------------
+
+def test_clip_to_plausible_ramp_grades_the_edge_of_the_box():
+    reference = np.array([1.0, 0.5, 0.0, 0.0, 0.0, 0.0])
+    allow = fmc.plausible_change(reference, 1.0, 0.01)
+    row = reference + np.array([0.0, 0.2, 0.01, 0.015, 0.02, 0.05])
+    for reset in (False, True):
+        ramped, share = fmc.clip_to_plausible(row, reference, allow, reset=reset, ramp=2.0)
+        # inside the box nothing changes; from twice the bound the detector sits at its bound
+        assert np.allclose(ramped[:3], row[:3]) and np.allclose(ramped[4:], allow[4:])
+        assert allow[3] < ramped[3] < row[3]
+        assert share == fmc.clip_to_plausible(row, reference, allow, reset=reset)[1]
+
+
+def _rounds(start, names, unstained, stained, truth, **settings):
+    def project(spectra, keep):
+        return projections(spectra, names, unstained, stained[keep])
+
+    return fmc.smooth_fix(start, names, project, len(stained), rounds=4,
+                          settings=fmc.FixSettings(relax_from=3, **settings), true_spectra=truth)
+
+
+def test_plausibility_ramp_keeps_a_coexpressed_marker_out_of_the_rounds_with_the_gates_lifted():
+    truth, names, unstained, stained = coexpressed_experiment(n=40_000)
+    free = _rounds(truth, names, unstained, stained, truth)
+    ramped = _rounds(truth, names, unstained, stained, truth, plausibility_ramp=2.0)
+
+    def marker_taken(res):
+        amounts = np.linalg.lstsq(truth.T, (res.spectra - truth).T, rcond=None)[0].T
+        return np.abs(amounts[[0, 6], 3]).max()
+
+    assert marker_taken(free) > 0.01 and marker_taken(ramped) < 0.3 * marker_taken(free)
+    assert fmc.row_angle(truth, ramped.spectra).sum() < 0.5 * fmc.row_angle(truth, free.spectra).sum()
+
+
+def test_plausibility_ramp_keeps_a_real_correction_and_is_validated():
+    truth, wrong, names, unstained, stained, _ab = experiment()
+    rec = {r['fluorophore']: r for r in _rounds(wrong, names, unstained, stained, truth,
+                                                plausibility_ramp=2.0).recovery}
+    assert rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    for bad in (dict(plausibility_ramp=0.5), dict(glasso_tol=0.0)):
+        with pytest.raises(ValueError):
+            run(wrong, names, unstained, stained, fmc.FixSettings(**bad))
+
+
+@pytest.mark.parametrize('options', [dict(), dict(hypernegative_graded=False), dict(hypernegative_dominant=False),
+                                     dict(proportion_check=False)])
+def test_check_kernel_gives_the_numpy_run(options):
+    if not fmc.CHECK_KERNEL_AVAILABLE:
+        pytest.skip('compiled kernel not built')
+    truth, names, unstained, stained = coexpressed_experiment()
+    numpy_run = run(truth, names, unstained, stained, fmc.FixSettings(**options))
+    kernel_run = run(truth, names, unstained, stained, fmc.FixSettings(check_kernel=True, **options))
+    for key in ('spectra', 'spillover', 'trust'):
+        assert np.array_equal(getattr(numpy_run, key), getattr(kernel_run, key))
+    for a, b in zip(numpy_run.coefficient_log, kernel_run.coefficient_log):
+        for key in ('trust', 'proportion_share', 'hypernegative_base', 'hypernegative_after', 'hypernegative_part'):
+            assert a[key] == b[key] or (np.isnan(a[key]) and np.isnan(b[key]))
+
+
+def test_lasso_kernel_agrees_with_the_numpy_lasso():
+    if not fmc.LASSO_KERNEL_AVAILABLE:
+        pytest.skip('compiled kernel not built')
+    rng = np.random.default_rng(31)
+    n, f = 40_000, 10
+    u = np.where(rng.random((n, f)) < 0.2, rng.lognormal(np.log(20_000), 0.8, (n, f)), 0.0)
+    spill = np.zeros((f, f))
+    spill[1, 4], spill[7, 2], spill[3, 8] = 0.04, -0.03, 0.02
+    u = u + u @ spill + rng.normal(0.0, 300.0, (n, f))
+    thresholds = np.full(f, 1200.0)
+    tm = np.tile(thresholds, (n, 1))
+    neg_var, order = np.full(f, 300.0 ** 2), rng.random(n)
+    fits = {}
+    for tol in (1e-4, 1e-12):
+        for kernel in (False, True):
+            share = np.zeros((f, f))
+            s = fmc.FixSettings(lasso_kernel=kernel, glasso_tol=tol, max_truncated_events=8000)
+            fits[tol, kernel] = (fmc.glasso_matrix(u, tm, thresholds, neg_var, None, s, None, order, share), share)
+    for tol in (1e-4, 1e-12):
+        kernel_fit, kernel_share = fits[tol, True]
+        for src, ch in ((1, 4), (7, 2), (3, 8)):
+            assert kernel_fit[src, ch] == pytest.approx(spill[src, ch], rel=0.15) and kernel_share[src, ch] == 1.0
+    # solved tightly the path has one solution: the same sources, sizes and shares in numpy and in the kernel
+    (numpy_fit, numpy_share), (kernel_fit, kernel_share) = fits[1e-12, False], fits[1e-12, True]
+    assert np.array_equal(kernel_fit != 0, numpy_fit != 0)
+    assert np.allclose(kernel_fit, numpy_fit, atol=1e-9) and np.allclose(kernel_share, numpy_share, atol=1e-9)
+
+
+def test_lasso_kernel_recovers_the_injected_error():
+    if not fmc.LASSO_KERNEL_AVAILABLE:
+        pytest.skip('compiled kernel not built')
+    truth, wrong, names, unstained, stained, _ab = experiment(n=30_000)
+    res = run(wrong, names, unstained, stained, fmc.FixSettings(lasso_kernel=True, check_kernel=True), truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    assert all(r['deg_after'] < 0.5 for r in res.recovery if r['fluorophore'] != 'Dye 4')

@@ -59,6 +59,19 @@ void fmu_envelope_source(const double *u_t, const double *tm_t, const double *nt
                          int min_bin_negative, const int64_t *span_events, int n_span, int n_threads,
                          double *slope_out, int *n_out, double *se_out, double *coverage_out, double *span_out,
                          double *neg_n_out, double *med_out, double *env_out, double *scale_out);
+void fmu_pair_checks(const double *u_t, const double *t_clear_t, int64_t n_all, const int64_t *dominant,
+                     int n_pairs, const int64_t *src, const int64_t *ch, const double *marker,
+                     const double *floor_var, const double *line, const double *square, const double *base_in,
+                     int proportion, double line_min_slope, double line_band, int min_events, double k,
+                     double low, double high, double floor_share, double normal_tail, int n_threads,
+                     double *on_line_out, int64_t *n_out, double *base_out, double *weight_out,
+                     double *after_out, double *part_out, double *after_part_out);
+void fmu_glasso_targets(const double *u, const double *u_t, const double *tm_t, const double *lifted_t,
+                        const double *priority, int64_t n_all, int n_fluor, int min_negative, int max_events, int max_passes,
+                        double mask_tolerance, int n_lambda, double lambda_min_ratio, double margin_frac,
+                        int refit, double tolerance, double max_coefficient, double cd_tol, int cd_max_iter,
+                        double key_base, double order_turn, int n_threads, double *beta_out, double *share_out,
+                        double *span_out, int *status_out);
 """
 
 
