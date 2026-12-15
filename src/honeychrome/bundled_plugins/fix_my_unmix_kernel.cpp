@@ -664,7 +664,10 @@ static bool lasso_path_of(const Moments& mo, int f, int t, const LassoJob& job, 
     const double gap_tol = job.cd_tol * y_norm2;
     for (int l = 0; l < n_lambda; ++l) {
         const double alpha = grid[l] * n;
-        for (int sweep = 0; sweep < job.cd_max_iter; ++sweep) {
+        // At the largest penalty of a grid built here no source enters: the fit is zero by definition and is
+        // not left to the rounding of the cross-products.
+        const int sweeps = build_grid && l == 0 ? 0 : job.cd_max_iter;
+        for (int sweep = 0; sweep < sweeps; ++sweep) {
             double w_max = 0.0, d_w_max = 0.0;
             for (int a = 0; a < p; ++a) {
                 const double* row = &ws.gram[static_cast<size_t>(a) * p];

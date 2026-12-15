@@ -1142,7 +1142,7 @@ def _rounds(start, names, unstained, stained, truth, **settings):
 
 def test_plausibility_ramp_keeps_a_coexpressed_marker_out_of_the_rounds_with_the_gates_lifted():
     truth, names, unstained, stained = coexpressed_experiment(n=40_000)
-    free = _rounds(truth, names, unstained, stained, truth)
+    free = _rounds(truth, names, unstained, stained, truth, plausibility_ramp=0.0)
     ramped = _rounds(truth, names, unstained, stained, truth, plausibility_ramp=2.0)
 
     def marker_taken(res):
@@ -1169,7 +1169,7 @@ def test_check_kernel_gives_the_numpy_run(options):
     if not fmc.CHECK_KERNEL_AVAILABLE:
         pytest.skip('compiled kernel not built')
     truth, names, unstained, stained = coexpressed_experiment()
-    numpy_run = run(truth, names, unstained, stained, fmc.FixSettings(**options))
+    numpy_run = run(truth, names, unstained, stained, fmc.FixSettings(check_kernel=False, **options))
     kernel_run = run(truth, names, unstained, stained, fmc.FixSettings(check_kernel=True, **options))
     for key in ('spectra', 'spillover', 'trust'):
         assert np.array_equal(getattr(numpy_run, key), getattr(kernel_run, key))

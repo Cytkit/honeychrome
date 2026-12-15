@@ -318,11 +318,12 @@ fix_my_unmix_kernel.cpp``, built by ``build_fix_my_unmix_kernel.py``) when it
 is present, else in numpy, with the same results. Each source's pair slopes
 (``envelope_slopes_indexed``) read the events in place through the kernel
 instead of numpy copies, with numpy's numbers (``pair_kernel``, on by
-default). Two further parts of phase one can run there and are off by
-default: the proportion check and hypernegative weight of every candidate
+default). Two further parts of phase one run there, also on by default:
+the proportion check and hypernegative weight of every candidate
 coefficient (``check_kernel``, numpy's numbers), and the joint lasso
-(``lasso_kernel``), whose numbers are numpy's to about 1e-13 when the
-lasso path is solved tightly (``glasso_tol``, ``_glasso_kernel``).
+(``lasso_kernel``), whose numbers are numpy's to about 1e-13 with the
+lasso path solved tightly, as it is by default (``glasso_tol``,
+``_glasso_kernel``). ``use_kernel`` off turns all of them off.
 
 Conventions
     * Spectra are fluorophores x detectors, L-inf normalised; raw data are
@@ -497,7 +498,7 @@ class FixSettings:
     fold is scored by the out-of-span part measured on the other folds,
     with the back-solved row and the replication weight of all the events.
 
-    ``plausibility_ramp`` is off (0). With a value above 1, the rounds of
+    ``plausibility_ramp`` is 2 (0 switches it off). With a value above 1, the rounds of
     ``smooth_fix`` whose ``relax_settings`` lift the plausibility box keep
     it as a ramp: a detector's change up to its bound is kept whole as
     under the box, beyond the bound it is brought toward the bound along
@@ -509,15 +510,17 @@ class FixSettings:
     the dye had none, which is the change the ramp holds back.
     ``plausibility_ramp_parts`` names where those rounds apply the ramp:
     'projection' (phase one's back-solved rows), 'trial' (phase two's
-    candidate rows) and 'step' (the row after its step); all three by
-    default.
+    candidate rows) and 'step' (the row after its step). The default is
+    phase two only ('trial' and 'step'): with the projection the result
+    is not reproducible from a start changed in its ninth decimal.
 
     ``check_kernel`` and ``lasso_kernel`` run the candidate coefficients'
     checks and the joint lasso in the compiled kernel when it is built
     (see the module docstring). ``glasso_tol`` is the duality gap the
-    lasso path is solved to, in numpy and in the kernel: at 1e-4 the two
-    stop a path at slightly different points, from 1e-10 down they give
-    the same coefficients (``_glasso_kernel``).
+    lasso path is solved to, in numpy and in the kernel: at the default
+    1e-12 the two give the same coefficients, at 1e-4 (scikit-learn's own
+    default) they stop a path at slightly different points
+    (``_glasso_kernel``).
     """
     max_iter: int = 20
     downsample: int = 0                     # 0: off; else events kept (stratified)
@@ -579,7 +582,7 @@ class FixSettings:
     glasso_lambda_min_ratio: float = 1e-3
     glasso_margin_frac: float = 0.05
     glasso_tolerance: float = 1e-4
-    glasso_tol: float = 1e-4                # duality-gap tolerance the lasso path is solved to (share of the target's sum of squares)
+    glasso_tol: float = 1e-12               # duality-gap tolerance the lasso path is solved to (share of the target's sum of squares)
     glasso_refit: bool = True               # least squares on the lasso's selection (relaxed lasso)
     af_gate: bool = False                   # drop row changes that look like an AF spectrum
     af_gate_max: float = 0.8                # ... cos^2 to the nearest AF library spectrum above this
@@ -587,8 +590,8 @@ class FixSettings:
     plausibility_floor: float = 0.003       # ... or by this (peak = 1), whichever is greater
     plausibility_reject: float = 0.5        # reject a row when more than this share of its change is out of bounds
     plausibility_reset: bool = True         # an adopted row's detector out of bounds keeps its reference value
-    plausibility_ramp_parts: tuple = ('projection', 'trial', 'step')   # where the ramp's rounds apply it: phase one's projection, phase two's trial rows, the row after its step
-    plausibility_ramp: float = 0.0          # 0: off; else rounds with the box lifted bring a detector beyond its bound back to it along a ramp ending at this x the bound
+    plausibility_ramp_parts: tuple = ('trial', 'step')  # where the ramp's rounds apply it: phase one's projection, phase two's trial rows, the row after its step
+    plausibility_ramp: float = 2.0          # 0: off; else rounds with the box lifted bring a detector beyond its bound back to it along a ramp ending at this x the bound
     shared_direction: bool = False          # shrink coefficients that unrelated sources share into one channel
     shared_cosine: float = 0.5              # ... sources above this cosine to each other are related (count once)
     shared_min_slope: float = 0.01          # ... a source shares a direction with a coefficient of at least this
@@ -655,8 +658,8 @@ class FixSettings:
     residual_ramp: bool = False             # residual gate not 'restricted': that fall scales the row's step, 0 to restricted_min_z
     use_kernel: bool = True                 # compiled pair slopes when built
     pair_kernel: bool = True                # each source's pair slopes in the compiled kernel, events read in place
-    check_kernel: bool = False              # the candidates' proportion check and hypernegative weight in the compiled kernel
-    lasso_kernel: bool = False              # the joint lasso in the compiled kernel (stable_draws with glasso_share)
+    check_kernel: bool = True               # the candidates' proportion check and hypernegative weight in the compiled kernel
+    lasso_kernel: bool = True               # the joint lasso in the compiled kernel (stable_draws with glasso_share)
     n_threads: int = 0                      # kernel threads; 0 = all cores
     keep_history: bool = False
     seed: int = 42
@@ -1770,7 +1773,8 @@ def _lasso_path(X: np.ndarray, y: np.ndarray, lambdas: np.ndarray | None, n_lamb
     x_scale = np.where(x_scale > 0, x_scale, 1.0)
     z = xc / x_scale
     xy = z.T @ yc
-    if lambdas is None:
+    built = lambdas is None
+    if built:
         lambda_max = float(np.max(np.abs(xy))) / n
         if not np.isfinite(lambda_max) or lambda_max <= 0:
             return {'lambda': np.zeros(n_lambda), 'beta': np.zeros((p, n_lambda)),
@@ -1780,6 +1784,9 @@ def _lasso_path(X: np.ndarray, y: np.ndarray, lambdas: np.ndarray | None, n_lamb
         warnings.simplefilter('ignore', ConvergenceWarning)
         _alphas, coefs, _gaps = lasso_path(z, yc, alphas=np.asarray(lambdas, dtype=np.float64),
                                            precompute=z.T @ z, Xy=xy, tol=tol, max_iter=10_000)
+    if built:
+        # at the largest penalty no source enters: zero by definition, not left to rounding
+        coefs[:, 0] = 0.0
     beta = coefs / x_scale[:, None]
     return {'lambda': np.asarray(lambdas, dtype=np.float64), 'beta': beta, 'intercept': y_mean - x_centre @ beta}
 
@@ -1861,7 +1868,7 @@ def _glasso_kernel(u: np.ndarray, u_t: np.ndarray, tm_t: np.ndarray, lifted_t: n
     Solved tightly (``glasso_tol`` of 1e-10 or less) the path has one
     solution, and the kernel's coefficients and shares are numpy's to
     about 1e-13 (cross-products summed in event order rather than by BLAS,
-    refits from the normal equations). At the default 1e-4 a path is
+    refits from the normal equations). At 1e-4 a path is
     stopped while sources at the edge of the fit are still entering and
     leaving, so where it stops depends on the solver's own sweeps: the
     kernel and scikit-learn then agree on most targets and differ on some
@@ -1952,8 +1959,8 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
         lifted_all = np.ascontiguousarray((u @ warm_off).T)
     coefficients = np.zeros(n_fluor)
     targets = range(n_fluor)
-    if s.lasso_kernel and LASSO_KERNEL_AVAILABLE and priority is not None and share is not None \
-            and u_t.dtype == np.float64 and tm_t.dtype == np.float64:
+    if s.use_kernel and s.lasso_kernel and LASSO_KERNEL_AVAILABLE and priority is not None \
+            and share is not None and u_t.dtype == np.float64 and tm_t.dtype == np.float64:
         targets = _glasso_kernel(u, u_t, tm_t, None if warm is None else lifted_all, thresholds, neg_var, s,
                                  priority, out, share)
     for t in targets:
@@ -2949,8 +2956,9 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
         upos = np.maximum(u, 0.0) if s.hypernegative_scope == 'exclusive' else None
         frac_range = max(s.max_hypernegative_frac - s.min_hypernegative_frac, _EPS)
         checked = None
-        if s.check_kernel and CHECK_KERNEL_AVAILABLE and candidates and s.hypernegative_rule == 'weight' \
-                and s.hypernegative_scope == 'pair' and s.min_hypernegative_events >= 1 \
+        if s.use_kernel and s.check_kernel and CHECK_KERNEL_AVAILABLE and candidates \
+                and s.hypernegative_rule == 'weight' and s.hypernegative_scope == 'pair' \
+                and s.min_hypernegative_events >= 1 \
                 and u_t.dtype == np.float64 and t_clear_t.dtype == np.float64:
             checked = _pair_checks_kernel(u_t, t_clear_t, dominant if s.hypernegative_dominant else None,
                                           candidates, marker, neg_var, noise_line, noise_square, tail_base, s)
