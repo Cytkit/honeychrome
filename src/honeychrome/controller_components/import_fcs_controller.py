@@ -477,7 +477,9 @@ class ImportFCSController(QObject):
                             f'{_date_line}'
                             'Smaller differences from daily QC are expected and ignored, but '
                             'Honeychrome does not adjust for settings changes between controls '
-                            'and samples — unmixing accuracy may be affected.'
+                            'and samples — unmixing accuracy may be affected. If the unmixing '
+                            'looks wrong, use the Spectral Correction page on the AutoSpectral '
+                            'tab to refine the spectra from the samples themselves.'
                         )
                         warnings.warn(voltage_mismatch_note)
                     elif largest_voltage_change:
@@ -494,7 +496,10 @@ class ImportFCSController(QObject):
                         voltage_unavailable_note = (
                             'Unmixing in Honeychrome assumes identical settings '
                             'between controls and samples. ID7000 files run on '
-                            'One-Max or All-Max may exhibit inaccurate unmixing.'
+                            'One-Max or All-Max may exhibit inaccurate unmixing. '
+                            'If the unmixing looks wrong, use the Spectral Correction '
+                            'page on the AutoSpectral tab to refine the spectra from '
+                            'the samples themselves.'
                         )
                         warnings.warn(voltage_unavailable_note)
 
