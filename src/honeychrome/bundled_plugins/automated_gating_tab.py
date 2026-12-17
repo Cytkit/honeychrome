@@ -2754,7 +2754,9 @@ class ResultsTab(QWidget):
 
     def _groupings_result(self, keys: list[str], current_groups: dict | None = None) -> dict:
         display = self.controller.experiment.samples.get('all_samples', {}) if self.controller else {}
-        return ds.suggest_groupings_from_names(keys, display, current_groups)
+        import honeychrome.settings as hc_settings
+        return ds.suggest_groupings_from_names(keys, display, current_groups,
+                                               separators=hc_settings.sample_name_separators_retrieved)
 
     def _on_suggest_groupings(self):
         """Offer groupings found in the gated samples' names (see

@@ -48,6 +48,8 @@ graphics_export_format = 'png' # png, pdf or svg
 graphics_export_formats = ['png', 'pdf', 'svg']
 sample_name_source = 'filename'
 metadata_sample_name_sources = ['tubename', 'fil']
+# characters that split sample names into fields when groupings are suggested from the names
+sample_name_separators = ' _'
 
 ### file in experiments folder where spectral library database will be stored
 library_file = 'spectral_controls_library.db'
@@ -271,6 +273,7 @@ q_settings = QSettings("honeychrome", "app_configuration")
 hist2dtype_retrieved = str(q_settings.value("hist2dtype", hist2dtype))
 colourmap_name_retrieved = str(q_settings.value("colourmap", colormap_name))
 graphics_export_format_retrieved = str(q_settings.value("graphics_export_format", graphics_export_format))
+sample_name_separators_retrieved = q_settings.value("sample_name_separators", sample_name_separators, type=str)
 cytometry_plot_width_target_retrieved = q_settings.value("cytometry_plot_size", cytometry_plot_width_target, type=int)
 tile_size_nxn_grid_retrieved = q_settings.value("nxn_tile_size", tile_size_nxn_grid, type=int)
 subsample_retrieved = q_settings.value("subsample_number", subsample, type=int)

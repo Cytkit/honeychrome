@@ -13,7 +13,7 @@ from honeychrome.settings import (colourmap_choice, graphics_export_formats, his
                       use_dummy_instrument, magnitude_ceilings, magnitude_ceiling, raw_settings, unmixed_settings, experiments_folder,
                       magnitude_ceilings_int, spectral_positive_gate_percent, spectral_negative_gate_percent, report_include_raw, report_include_unmixed, report_include_process, send_debug_data, detailed_log,
                       heatmap_colourmap_name, heatmap_colourmap_choice, spectral_cleaning_n_candidates, spectral_cleaning_n_spectral,
-                      spectral_cleaning_refine, auto_clean_controls, unmixing_cache_gb)
+                      spectral_cleaning_refine, auto_clean_controls, unmixing_cache_gb, sample_name_separators)
 import honeychrome.settings as settings
 from honeychrome.controller_components import experiment_paths
 from honeychrome.controller_components.job_gate import guard_while_busy
@@ -223,6 +223,28 @@ class AppConfigDialog(QDialog):
         self.graphics_export_format_combo.addItems(graphics_export_formats)
         form.addRow("Graphics Export Format:", self.graphics_export_format_combo)
 
+        separators_row = QWidget()
+        separators_layout = QHBoxLayout(separators_row)
+        separators_layout.setContentsMargins(0, 0, 0, 0)
+        self.separator_cbs = {}
+        for char, label in ((' ', 'Space'), ('_', 'Underscore _'), ('-', 'Hyphen -'), ('.', 'Period .')):
+            cb = QCheckBox(label)
+            self.separator_cbs[char] = cb
+            separators_layout.addWidget(cb)
+        separators_layout.addWidget(QLabel('Other:'))
+        self.separator_other_edit = QLineEdit()
+        self.separator_other_edit.setMaxLength(10)
+        self.separator_other_edit.setFixedWidth(80)
+        self.separator_other_edit.setPlaceholderText('e.g. +,')
+        separators_layout.addWidget(self.separator_other_edit)
+        separators_layout.addStretch()
+        separators_row.setToolTip(
+            'Characters that split a sample name into fields when Suggest groupings looks for tissue, '
+            'mouse or donor fields (Automated Gating, Honeycluster, FlowCode, Phenotype Lattice). Any '
+            'other character stays part of its field, so leave Period unticked when mouse names such as '
+            'LSRB31.3a contain a full stop. Type any further characters under Other.')
+        form.addRow("Sample name separators (Suggest groupings):", separators_row)
+
         self.cytometry_plot_size_spin = QSpinBox()
         self.cytometry_plot_size_spin.installEventFilter(WheelBlocker(self.cytometry_plot_size_spin))
         self.cytometry_plot_size_spin.setRange(100, 600)
@@ -406,6 +428,20 @@ class AppConfigDialog(QDialog):
         qimage = colormap_to_qimage(cmap_name)
         qpixmap = QPixmap.fromImage(qimage)
         self.heatmap_swatch.setPixmap(qpixmap)
+
+    def _show_separators(self, separators):
+        """Tick the boxes for the listed separator characters; any others go in the Other field."""
+        separators = separators or ''
+        for char, cb in self.separator_cbs.items():
+            cb.setChecked(char in separators)
+        self.separator_other_edit.setText(''.join(c for c in dict.fromkeys(separators)
+                                                  if c not in self.separator_cbs and not c.isspace()))
+
+    def _chosen_separators(self):
+        """The ticked separator characters followed by those typed under Other, each once."""
+        chosen = [c for c, cb in self.separator_cbs.items() if cb.isChecked()]
+        chosen += [c for c in self.separator_other_edit.text() if not c.isspace()]
+        return ''.join(dict.fromkeys(chosen))
     
     def load_settings(self):
         hist2dtype_retrieved = str(self.settings.value("hist2dtype", hist2dtype))
@@ -429,6 +465,7 @@ class AppConfigDialog(QDialog):
         if index >= 0:
             self.graphics_export_format_combo.setCurrentIndex(index)
 
+        self._show_separators(self.settings.value("sample_name_separators", sample_name_separators, type=str))
         self.cytometry_plot_size_spin.setValue(self.settings.value("cytometry_plot_size", cytometry_plot_width_target, type=int))
         self.nxn_tile_size_spin.setValue(self.settings.value("nxn_tile_size", tile_size_nxn_grid, type=int))
         self.subsample_number_spin.setValue(self.settings.value("subsample_number", subsample, type=int))
@@ -462,6 +499,7 @@ class AppConfigDialog(QDialog):
         self.settings.setValue("colourmap", self.colourmap_combo.currentText())
         self.settings.setValue("heatmap_colourmap", self.heatmap_colourmap_combo.currentText())
         self.settings.setValue("graphics_export_format", self.graphics_export_format_combo.currentText())
+        self.settings.setValue("sample_name_separators", self._chosen_separators())
         self.settings.setValue("cytometry_plot_size", self.cytometry_plot_size_spin.value())
         self.settings.setValue("nxn_tile_size", self.nxn_tile_size_spin.value())
         self.settings.setValue("subsample_number", self.subsample_number_spin.value())
@@ -562,6 +600,7 @@ class AppConfigDialog(QDialog):
         index = self.graphics_export_format_combo.findText(graphics_export_format)
         if index >= 0:
             self.graphics_export_format_combo.setCurrentIndex(index)
+        self._show_separators(sample_name_separators)
         self.cytometry_plot_size_spin.setValue(cytometry_plot_width_target)
         self.nxn_tile_size_spin.setValue(tile_size_nxn_grid)
         self.subsample_number_spin.setValue(subsample)

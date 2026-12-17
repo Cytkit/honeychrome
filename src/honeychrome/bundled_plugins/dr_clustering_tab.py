@@ -3324,9 +3324,11 @@ class GroupsStatsTab(QWidget):
         self.add_column_btn.clicked.connect(self._add_covariate_column)
         self.suggest_groupings_btn = QPushButton("Suggest Groupings…")
         self.suggest_groupings_btn.setToolTip(
-            "Scan the sample names below for repeated, delimiter-separated "
-            "tokens (e.g. tissue, mouse/donor ID) and suggest a Group "
-            "column and/or covariate/pairing columns automatically."
+            "Scan the sample names below for repeated fields (e.g. tissue, "
+            "mouse/donor ID) and suggest a Group column and/or "
+            "covariate/pairing columns automatically. Fields are split at the "
+            "characters chosen under Sample name separators in Application "
+            "Configuration (spaces and underscores by default)."
         )
         self.suggest_groupings_btn.clicked.connect(self._suggest_groupings)
         self.remove_column_btn = QPushButton("Remove Column")
@@ -5165,7 +5167,8 @@ class GroupsStatsTab(QWidget):
         display_names = self.controller.experiment.samples.get('all_samples', {})
         current = {sp: g for sp, g in self.state.sample_groups.items()
                    if sp in sample_paths and g in self.state.group_names}
-        result = suggest_groupings_from_names(sample_paths, display_names, current)
+        result = suggest_groupings_from_names(sample_paths, display_names, current,
+                                              separators=hc_settings.sample_name_separators_retrieved)
         if not result['suggestions']:
             QMessageBox.information(self, "Suggest Groupings", sgd.no_suggestion_message(result))
             return
@@ -5192,7 +5195,8 @@ class GroupsStatsTab(QWidget):
             return
         self._auto_groupings_key = key
         display_names = self.controller.experiment.samples.get('all_samples', {})
-        chosen = sgd.automatic_groupings(suggest_groupings_from_names(sample_paths, display_names))
+        chosen = sgd.automatic_groupings(suggest_groupings_from_names(
+            sample_paths, display_names, separators=hc_settings.sample_name_separators_retrieved))
         if not chosen:
             return
         st = self.state
