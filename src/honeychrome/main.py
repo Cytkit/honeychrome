@@ -363,6 +363,12 @@ def main():
 
     # Use Fusion style (works consistently across platforms)
     app.setStyle("Fusion")
+    # In dark mode on Windows, Qt gives check boxes and radio buttons their
+    # own palette that fills the box with the system accent colour, ticked or
+    # not. Give them the application palette instead, so the box matches the
+    # background behind it and looks the same on every platform.
+    for widget_class in ("QCheckBox", "QRadioButton"):
+        app.setPalette(app.palette(), widget_class)
     # Ensure consistent rounding of fractional scaling factors
     os.environ["QT_SCALE_FACTOR_ROUNDING_POLICY"] = "PassThrough"
 
