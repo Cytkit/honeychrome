@@ -374,6 +374,7 @@ KERNEL_AVAILABLE = _kernel is not None
 PAIR_KERNEL_AVAILABLE = KERNEL_AVAILABLE and hasattr(_kernel.lib, 'fmu_envelope_source')
 CHECK_KERNEL_AVAILABLE = KERNEL_AVAILABLE and hasattr(_kernel.lib, 'fmu_pair_checks')
 LASSO_KERNEL_AVAILABLE = KERNEL_AVAILABLE and hasattr(_kernel.lib, 'fmu_glasso_targets')
+LASSO_SIZE_KERNEL_AVAILABLE = KERNEL_AVAILABLE and hasattr(_kernel.lib, 'fmu_glasso_targets_graded')
 
 _EPS = np.finfo(float).eps
 AF_NAME = 'AF'
@@ -489,6 +490,14 @@ class FixSettings:
     to the part and keeps full trust however small the part, and has none
     when no part passes.
 
+    ``glasso_size_ramp`` is off. Without it the joint lasso drops a
+    coefficient smaller than ``glasso_tolerance`` and keeps one at or above
+    it whole. With it (and ``glasso_share``) the share of a coefficient is
+    scaled along the same ramp as the eligibility tests: none at
+    ``eligibility_low`` times ``glasso_tolerance`` or less, where the
+    coefficient is dropped, the whole share from ``eligibility_high`` times
+    it, an S-curve in the logarithm of its size between.
+
     ``residual_ramp`` is off. With it, where the residual gate is not
     'restricted' (the rounds of ``smooth_fix`` under ``relax_settings``),
     the restricted residual is still measured and scales the row's step:
@@ -497,6 +506,17 @@ class FixSettings:
     of its standard errors, an S-curve between. For the combined row each
     fold is scored by the out-of-span part measured on the other folds,
     with the back-solved row and the replication weight of all the events.
+
+    ``mode_polish`` is off. The negativity boundary of each fluorophore
+    (``negative_bound``) and the lines of phase one are placed at a
+    half-sample mode, which keeps the densest half of the values again
+    and again: where two halves are almost equally dense, a few events
+    entering or leaving the sample can move the mode from one to the
+    other, by a sizeable part of the population's SD. With ``mode_polish``
+    that mode is only the start of a search for the peak of a smoothed
+    density of the values (``density_peak``): starts that close together
+    end on the same peak, and a few events more or less move the peak a
+    little where they moved the mode not at all or a long way.
 
     ``plausibility_ramp`` is 2 (0 switches it off). With a value above 1, the rounds of
     ``smooth_fix`` whose ``relax_settings`` lift the plausibility box keep
@@ -666,6 +686,8 @@ class FixSettings:
     seed_streams: bool = False              # one generator per purpose and fluorophore, not one shared
     stable_draws: bool = True               # subsamples and splits follow one fixed random order of the events
     glasso_share: bool = True               # lasso agreement scaled by the share of the lasso's fits that keep the pair
+    glasso_size_ramp: bool = False          # glasso_share: the lasso's size cut (glasso_tolerance) is a ramp on the share
+    mode_polish: bool = False               # modes (negativity boundaries, lines) are peaks of a smoothed density
     eligibility_ramp: bool = True           # a pair's coverage, rise and span tests are ramps about their cuts
     eligibility_low: float = 0.5            # eligibility_ramp: no trust at this multiple of a cut
     eligibility_high: float = 2.0           # eligibility_ramp: full trust from this multiple
@@ -1110,15 +1132,54 @@ def _dominance(unmixed: np.ndarray, thresholds: np.ndarray, threshold_matrix: np
     return dom
 
 
-def half_sample_mode(x: np.ndarray) -> float:
+def density_peak(values: np.ndarray, start: float) -> float:
+    """
+    The peak of a smoothed density of ``values`` (sorted, finite) reached
+    by climbing from ``start``: a Gaussian kernel density whose bandwidth
+    is ``0.9 x (interquartile range / 1.349) x n^(-1/7)``, wide enough
+    that the density about a population's centre has one peak. The climb
+    takes Newton steps on the density's slope where the density curves
+    downward and the step is under one bandwidth, and mean-shift steps
+    (to the kernel-weighted mean of the values) elsewhere, until a step is
+    under 1e-10 of the bandwidth. Starts on the same rise end on the same
+    peak, and the peak moves smoothly with the values. ``start`` is
+    returned when the values have no spread.
+    """
+    q25, q75 = np.quantile(values, [0.25, 0.75])
+    width = 0.9 * (q75 - q25) / 1.349 * values.size ** (-1.0 / 7.0)
+    if not (np.isfinite(width) and width > 0 and np.isfinite(start)):
+        return float(start)
+    at = float(start)
+    for _ in range(200):
+        lo, hi = np.searchsorted(values, [at - 8.0 * width, at + 8.0 * width])
+        d = (values[lo:hi] - at) / width
+        w = np.exp(-0.5 * d * d)
+        total = float(w.sum())
+        if not total > 0:
+            return float(start)
+        slope = float(w @ d)
+        curve = float(w @ (d * d - 1.0))
+        step = width * slope / total                    # mean shift
+        if curve < 0 and abs(slope / curve) <= 1.0:
+            step = -width * slope / curve               # Newton
+        at += step
+        if abs(step) <= 1e-10 * width:
+            break
+    return at
+
+
+def half_sample_mode(x: np.ndarray, polish: bool = False) -> float:
     """
     Robust mode (Bickel's half-sample mode): repeatedly keep the densest
     half of the sorted values until three or fewer remain. Needs no
     bandwidth, so the long positive tail of a channel does not blur it.
+    With ``polish`` it is the start of ``density_peak``, whose result is
+    returned.
     """
     y = np.sort(np.asarray(x, dtype=np.float64)[np.isfinite(x)])
     if y.size == 0:
         return np.nan
+    values = y
     while y.size > 3:
         h = int(np.ceil(y.size / 2))
         widths = y[h - 1:] - y[:y.size - h + 1]
@@ -1126,8 +1187,10 @@ def half_sample_mode(x: np.ndarray) -> float:
         y = y[i:i + h]
     if y.size == 3:
         lo, hi = y[1] - y[0], y[2] - y[1]
-        return float(y[:2].mean() if lo < hi else y[1:].mean() if hi < lo else y[1])
-    return float(y.mean())
+        mode = float(y[:2].mean() if lo < hi else y[1:].mean() if hi < lo else y[1])
+    else:
+        mode = float(y.mean())
+    return density_peak(values, mode) if polish and values.size > 3 else mode
 
 
 def stable_subsample(members: np.ndarray, size: int, priority: np.ndarray, key: int = 0) -> np.ndarray:
@@ -1180,7 +1243,8 @@ def cut_ramp(value: float, cut: float, low: float, high: float) -> float:
 
 
 def negative_bound(x: np.ndarray, t_event: np.ndarray, tail: float, rng, max_events: int = 50_000,
-                   min_events: int = 200, priority: np.ndarray | None = None, key: int = 0) -> float:
+                   min_events: int = 200, priority: np.ndarray | None = None, key: int = 0,
+                   polish: bool = False) -> float:
     """
     Upper bound of a sample's own negative population in one channel, as the
     autogating plugin's ``tail`` threshold: the events below their own
@@ -1192,7 +1256,7 @@ def negative_bound(x: np.ndarray, t_event: np.ndarray, tail: float, rng, max_eve
     collinearity) is in this bound; the unstained threshold does not see
     it. -inf when too few events are negative. More than ``max_events``
     negative events are subsampled: with ``rng``, or with ``priority`` (one
-    per event) by ``stable_subsample``.
+    per event) by ``stable_subsample``. ``polish`` is ``half_sample_mode``'s.
     """
     neg = np.asarray(x, dtype=np.float64)[np.asarray(x) <= t_event]
     if neg.size < min_events:
@@ -1202,42 +1266,44 @@ def negative_bound(x: np.ndarray, t_event: np.ndarray, tail: float, rng, max_eve
         neg = np.asarray(x, dtype=np.float64)[stable_subsample(members, max_events, priority, key)]
     elif neg.size > max_events:
         neg = neg[rng.choice(neg.size, max_events, replace=False)]
-    mode = half_sample_mode(neg)
+    mode = half_sample_mode(neg, polish)
     lower = neg[neg <= mode]
     if lower.size < 5:
         return -np.inf
     return float(2.0 * mode - np.quantile(lower, min(max(2.0 * tail, 0.0), 1.0)))
 
 
-def line_through_events(x: np.ndarray, y: np.ndarray, sd: np.ndarray, band: float) -> tuple[float, float, float]:
+def line_through_events(x: np.ndarray, y: np.ndarray, sd: np.ndarray, band: float,
+                        polish: bool = False) -> tuple[float, float, float]:
     """
     The line through the origin that a source's events lie on in one target
     channel, found without deciding which events are negative for the
     target: its slope is the half-sample mode of ``y / x``, the ratio most
     events share. ``x`` (positive) and ``y`` are the events' source and
     target values from the centre of the source-negative events, ``sd`` each
-    event's noise SD in the target.
+    event's noise SD in the target. ``polish`` is ``half_sample_mode``'s.
 
     Returns ``(slope, line_share, zero_share)``: the shares of the events
     within ``band`` SDs of the line and of zero. A spectral error puts most
     events on the line and few at zero; a marker on some of the cells leaves
     a group at zero.
     """
-    slope = half_sample_mode(y / x)
+    slope = half_sample_mode(y / x, polish)
     if not np.isfinite(slope):
         return np.nan, 0.0, 0.0
     reach = band * sd
     return float(slope), float(np.mean(np.abs(y - slope * x) <= reach)), float(np.mean(np.abs(y) <= reach))
 
 
-def majority_line(x: np.ndarray, y: np.ndarray, sd: np.ndarray, band: float) -> tuple[float, float, float]:
+def majority_line(x: np.ndarray, y: np.ndarray, sd: np.ndarray, band: float,
+                  polish: bool = False) -> tuple[float, float, float]:
     """
     The line through the origin that most of a tandem's events lie on in
     its parent's channel, with a width read from the events themselves:
     how much breakdown differs from cell to cell is not in the control, so
     the expected noise alone is too narrow. ``x`` (positive) and ``y`` are
     the events' tandem and parent values, ``sd`` each event's noise SD in
-    the parent.
+    the parent. ``polish`` is ``half_sample_mode``'s.
 
     Returns ``(slope, width, share)``: the half-sample mode of ``y / x``;
     the SD of that ratio among the events about the mode (the length of
@@ -1247,7 +1313,7 @@ def majority_line(x: np.ndarray, y: np.ndarray, sd: np.ndarray, band: float) -> 
     larger of its noise and ``width`` times its brightness.
     """
     ratio = np.sort(y / x)
-    slope = half_sample_mode(ratio)
+    slope = half_sample_mode(ratio, polish)
     if not np.isfinite(slope) or ratio.size < 4:
         return np.nan, np.nan, 0.0
     half = int(np.ceil(ratio.size / 2))
@@ -1884,13 +1950,17 @@ def _glasso_kernel(u: np.ndarray, u_t: np.ndarray, tm_t: np.ndarray, lifted_t: n
     def ptr(kind, a):
         return ffi.NULL if a is None else ffi.cast(kind, a.ctypes.data)
 
-    lib.fmu_glasso_targets(
+    arguments = (
         ptr('double *', u_rows), ptr('double *', u_t), ptr('double *', tm_t), ptr('double *', lifted_t), ptr('double *', order), int(n_all),
         int(n_fluor), int(s.min_negative_events), int(s.max_truncated_events), int(s.max_mask_passes),
         float(s.mask_tolerance), int(s.glasso_n_lambda), float(s.glasso_lambda_min_ratio),
         float(s.glasso_margin_frac), int(bool(s.glasso_refit)), float(s.glasso_tolerance), float(s.max_coefficient),
         float(s.glasso_tol), 10_000, float(_STREAM_LASSO * 1000), _ORDER_TURN, int(s.n_threads),
         ptr('double *', beta), ptr('double *', kept_in), ptr('double *', span), ptr('int *', status))
+    if s.glasso_size_ramp:
+        lib.fmu_glasso_targets_graded(*arguments, float(s.eligibility_low), float(s.eligibility_high))
+    else:
+        lib.fmu_glasso_targets(*arguments)
     left = []
     for t in range(n_fluor):
         if status[t] == 2:
@@ -1940,7 +2010,9 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
     (``glasso_row``): the negativity mask then removes each coefficient
     times its share, and with ``eligibility_ramp`` the span and rise tests
     scale the share along their ramps where otherwise they zero the
-    coefficient. With both and ``lasso_kernel`` the targets are fitted in
+    coefficient, and with ``glasso_size_ramp`` the size cut scales it too
+    (a coefficient is then dropped only at ``eligibility_low`` times
+    ``glasso_tolerance``). With both and ``lasso_kernel`` the targets are fitted in
     the compiled kernel when it is built (``_glasso_kernel``). ``u_t`` and
     ``tm_t`` are ``u`` and ``tm`` as contiguous fluorophores x events
     arrays, for a caller that already holds them.
@@ -1960,7 +2032,8 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
     coefficients = np.zeros(n_fluor)
     targets = range(n_fluor)
     if s.use_kernel and s.lasso_kernel and LASSO_KERNEL_AVAILABLE and priority is not None \
-            and share is not None and u_t.dtype == np.float64 and tm_t.dtype == np.float64:
+            and share is not None and u_t.dtype == np.float64 and tm_t.dtype == np.float64 \
+            and (not s.glasso_size_ramp or LASSO_SIZE_KERNEL_AVAILABLE):
         targets = _glasso_kernel(u, u_t, tm_t, None if warm is None else lifted_all, thresholds, neg_var, s,
                                  priority, out, share)
     for t in targets:
@@ -1981,13 +2054,21 @@ def glasso_matrix(u: np.ndarray, tm: np.ndarray, thresholds: np.ndarray, neg_var
             fit = glasso_row(u[np.ix_(idx, sources)], u[idx, t], s, None if priority is None else idx % 2,
                              share is not None)
             b = fit[0]
-            b[np.abs(b) < s.glasso_tolerance] = 0.0
+            size_share = None
+            if share is not None and s.glasso_size_ramp:
+                size_share = np.array([cut_ramp(abs(v), s.glasso_tolerance, s.eligibility_low, s.eligibility_high)
+                                       for v in b])
+                b[size_share <= 0] = 0.0
+            else:
+                b[np.abs(b) < s.glasso_tolerance] = 0.0
             b[np.abs(b) > s.max_coefficient] = 0.0
             beta = b
             coefficients[:] = 0.0
             coefficients[sources] = b
             if share is not None:
                 kept_in = np.where(b != 0, fit[2], 0.0)
+                if size_share is not None:
+                    kept_in *= size_share
                 coefficients[sources] *= kept_in
             nxt_mask = u_t[t] - u @ coefficients <= tm_t[t]
             if np.count_nonzero(nxt_mask) < s.min_negative_events:
@@ -2471,7 +2552,7 @@ def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, sprea
     tm0 = spread_thresholds(u0, thresholds, spread, s.spread_kappa, square=square)
     dyn = _dynamic_range(u, thresholds)
     bound = np.array([negative_bound(u[:, f], tm[:, f], s.negative_tail, rngs[f], s.negative_bound_events,
-                                     priority=priority, key=_STREAM_EVIDENCE * 1000 + f)
+                                     priority=priority, key=_STREAM_EVIDENCE * 1000 + f, polish=s.mode_polish)
                       for f in range(n_fluor)])
     t_clear = np.maximum(tm, bound[None, :])
     clear = u > t_clear
@@ -2791,8 +2872,9 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                         for ci in refused:
                             ch = chans[ci]
                             sd = pair_sd(x_own, neg_var[ch], noise_line[src, ch], noise_square[src, ch])
-                            line_of[ci] = line_through_events(x_own, u[own, ch] - half_sample_mode(u[bulk, ch]),
-                                                              sd, s.line_band)
+                            line_of[ci] = line_through_events(
+                                x_own, u[own, ch] - half_sample_mode(u[bulk, ch], s.mode_polish), sd, s.line_band,
+                                s.mode_polish)
                 started = sorted(ci for ci, (slope_line, on_line, at_zero) in line_of.items()
                                  if s.line_min_slope <= abs(slope_line) <= s.max_coefficient
                                  and on_line >= s.line_min_share and at_zero <= s.line_zero_ratio * on_line)
@@ -2823,8 +2905,9 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     if np.all(x_own > 0):
                         ch = parent_of[src]
                         sd = pair_sd(x_own, neg_var[ch], noise_line[src, ch], noise_square[src, ch])
-                        slope_m, width_m, share_m = majority_line(x_own, u[own, ch] - half_sample_mode(u[bulk, ch]),
-                                                                  sd, s.line_band)
+                        slope_m, width_m, share_m = majority_line(
+                            x_own, u[own, ch] - half_sample_mode(u[bulk, ch], s.mode_polish), sd, s.line_band,
+                            s.mode_polish)
                         if share_m >= s.tandem_majority and width_m <= s.tandem_majority_width:
                             majority = (chans.index(ch), slope_m, width_m, share_m)
             rows_of[src] = []
@@ -3358,11 +3441,12 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                             continue
                         if fnames[f] in majority_taken and parent_of.get(f) == g:
                             # the parent's part of a tandem whose majority line was taken stays in the row
-                            on_line = majority_line(x_own[bright], now[bright, g], sd_own[bright, g], s.line_band)[2]
+                            on_line = majority_line(x_own[bright], now[bright, g], sd_own[bright, g], s.line_band,
+                                                    s.mode_polish)[2]
                             passed = True
                         else:
                             on_line = line_through_events(x_own[bright], now[bright, g], sd_own[bright, g],
-                                                          s.line_band)[1]
+                                                          s.line_band, s.mode_polish)[1]
                             passed = on_line >= s.line_min_share
                         gate_read.append((int(g), float(amounts[g]), on_line))
                         if not passed:

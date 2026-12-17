@@ -570,7 +570,21 @@ struct LassoJob {
     double tolerance; double max_coefficient; double cd_tol; int cd_max_iter;
     double key_base; double order_turn;
     double* beta_out; double* share_out; double* span_out; int* status_out;
+    double size_low; double size_high;          // size_high above size_low: the size cut is a ramp on the share
 };
+
+// The share a coefficient of this size keeps under the graded size cut: none at low x cut or less, all of it from
+// high x cut, an S-curve in the logarithm of size / cut between. A cut of zero or less is passed by any size
+// above it.
+static double size_share_of(double size, double cut, double low, double high) {
+    if (!std::isfinite(size) || !std::isfinite(cut)) return 0.0;
+    if (cut <= 0.0) return size > cut ? 1.0 : 0.0;
+    if (size <= 0.0) return 0.0;
+    const double from = std::log(low), to = std::log(high);
+    const double width = std::max(to - from, std::numeric_limits<double>::epsilon());
+    const double at = std::min(std::max((std::log(size / cut) - from) / width, 0.0), 1.0);
+    return at * at * (3.0 - 2.0 * at);
+}
 
 // Sums and cross-products of the F fluorophores over a set of events, about fixed centres.
 struct Moments {
@@ -914,8 +928,15 @@ void run_lasso(const LassoJob& job, std::atomic<int>& next) {
                 }
             }
             for (int k = 0; k < f; ++k) {
-                if (std::fabs(b[k]) < job.tolerance || std::fabs(b[k]) > job.max_coefficient) b[k] = 0.0;
-                if (b[k] == 0.0) kept_in[k] = 0.0;
+                double size_share = 1.0;
+                if (job.size_high > job.size_low) {
+                    size_share = size_share_of(std::fabs(b[k]), job.tolerance, job.size_low, job.size_high);
+                    if (size_share <= 0.0) b[k] = 0.0;
+                } else if (std::fabs(b[k]) < job.tolerance) {
+                    b[k] = 0.0;
+                }
+                if (std::fabs(b[k]) > job.max_coefficient) b[k] = 0.0;
+                kept_in[k] = b[k] == 0.0 ? 0.0 : kept_in[k] * size_share;
                 taken[k] = b[k] * kept_in[k];
             }
             // negativity with the fitted row removed
@@ -1019,7 +1040,24 @@ void fmu_glasso_targets(const double* u, const double* u_t, const double* tm_t, 
                         double* span_out, int* status_out) {
     LassoJob job{u, u_t, tm_t, lifted_t, priority, n_all, n_fluor, min_negative, max_events, max_passes,
                  mask_tolerance, n_lambda, lambda_min_ratio, margin_frac, refit, tolerance, max_coefficient,
-                 cd_tol, cd_max_iter, key_base, order_turn, beta_out, share_out, span_out, status_out};
+                 cd_tol, cd_max_iter, key_base, order_turn, beta_out, share_out, span_out, status_out, 0.0, 0.0};
+    run_on_workers(job, run_lasso, n_fluor, n_threads);
+}
+
+// fmu_glasso_targets with the size cut graded: a coefficient's share is scaled along a ramp from size_low to
+// size_high times tolerance, and the coefficient is dropped only where the ramp gives it none.
+void fmu_glasso_targets_graded(const double* u, const double* u_t, const double* tm_t, const double* lifted_t,
+                               const double* priority,
+                               std::int64_t n_all, int n_fluor, int min_negative, int max_events, int max_passes,
+                               double mask_tolerance, int n_lambda, double lambda_min_ratio, double margin_frac,
+                               int refit, double tolerance, double max_coefficient, double cd_tol,
+                               int cd_max_iter, double key_base, double order_turn, int n_threads,
+                               double* beta_out, double* share_out, double* span_out, int* status_out,
+                               double size_low, double size_high) {
+    LassoJob job{u, u_t, tm_t, lifted_t, priority, n_all, n_fluor, min_negative, max_events, max_passes,
+                 mask_tolerance, n_lambda, lambda_min_ratio, margin_frac, refit, tolerance, max_coefficient,
+                 cd_tol, cd_max_iter, key_base, order_turn, beta_out, share_out, span_out, status_out,
+                 size_low, size_high};
     run_on_workers(job, run_lasso, n_fluor, n_threads);
 }
 

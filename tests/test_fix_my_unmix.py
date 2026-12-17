@@ -1206,6 +1206,57 @@ def test_lasso_kernel_agrees_with_the_numpy_lasso():
     assert np.allclose(kernel_fit, numpy_fit, atol=1e-9) and np.allclose(kernel_share, numpy_share, atol=1e-9)
 
 
+def test_mode_polish_does_not_jump_when_a_few_events_leave_the_sample():
+    rng = np.random.default_rng(5)
+    jumps, moves = [], []
+    for _ in range(60):
+        values = np.concatenate([rng.normal(0.0, 300.0, 20_000), rng.lognormal(8.0, 1.0, 2_000)])
+        values = values[values <= 900.0]
+        fewer = np.delete(values, rng.choice(values.size, 5, replace=False))
+        jumps.append(abs(fmc.half_sample_mode(fewer) - fmc.half_sample_mode(values)))
+        moves.append(abs(fmc.half_sample_mode(fewer, True) - fmc.half_sample_mode(values, True)))
+        assert abs(fmc.half_sample_mode(values, True)) < 40.0           # the negative population's centre
+    assert max(jumps) > 10.0 and max(moves) < 3.0                       # of a population with an SD of 300
+    assert fmc.half_sample_mode(np.full(10, 2.0), True) == 2.0
+    truth, wrong, names, unstained, stained, _ = experiment()
+    res = run(wrong, names, unstained, stained, fmc.FixSettings(mode_polish=True), truth)
+    row = next(r for r in res.recovery if r['fluorophore'] == 'Dye 4')
+    assert row['accepted'] and row['deg_after'] < 0.2 * row['deg_start']
+
+
+def test_glasso_size_ramp_grades_the_size_cut_in_numpy_and_in_the_kernel():
+    rng = np.random.default_rng(31)
+    n, f = 40_000, 10
+    u = np.where(rng.random((n, f)) < 0.2, rng.lognormal(np.log(20_000), 0.8, (n, f)), 0.0)
+    spill = np.zeros((f, f))
+    spill[1, 4] = 0.04
+    u = u + u @ spill + rng.normal(0.0, 300.0, (n, f))
+    thresholds = np.full(f, 1200.0)
+    tm = np.tile(thresholds, (n, 1))
+    neg_var, order = np.full(f, 300.0 ** 2), rng.random(n)
+
+    def fit(cut, ramp, kernel):
+        share = np.zeros((f, f))
+        s = fmc.FixSettings(glasso_tolerance=cut, glasso_size_ramp=ramp, lasso_kernel=kernel,
+                            max_truncated_events=8000)
+        return fmc.glasso_matrix(u, tm, thresholds, neg_var, None, s, None, order, share)[1, 4], share[1, 4]
+
+    size = fit(1e-4, False, False)[0]
+    assert size == pytest.approx(0.04, rel=0.15)
+    # the cut as it was: all or nothing either side of the line
+    assert fit(0.75 * size, False, False) == pytest.approx((size, 1.0)) and fit(1.1 * size, False, False) == (0.0, 0.0)
+    # graded: the whole share well above the cut, less and less of it about the line, none well below
+    for kernel in ([False, True] if fmc.LASSO_SIZE_KERNEL_AVAILABLE else [False]):
+        assert fit(size / 8, True, kernel) == pytest.approx((size, 1.0))
+        shares = [fit(cut * size, True, kernel)[1] for cut in (0.75, 0.9, 1.1)]
+        assert 1.0 > shares[0] > shares[1] > shares[2] > 0.0
+        assert fit(1.1 * size, True, kernel)[0] == pytest.approx(size, rel=0.2)
+        assert fit(2.5 * size, True, kernel) == (0.0, 0.0)
+    if fmc.LASSO_SIZE_KERNEL_AVAILABLE:
+        for cut in (0.75 * size, 1.1 * size):
+            assert fit(cut, True, True) == pytest.approx(fit(cut, True, False), abs=1e-9)
+
+
 def test_lasso_kernel_recovers_the_injected_error():
     if not fmc.LASSO_KERNEL_AVAILABLE:
         pytest.skip('compiled kernel not built')

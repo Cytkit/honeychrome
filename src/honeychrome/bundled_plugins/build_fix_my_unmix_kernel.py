@@ -72,6 +72,13 @@ void fmu_glasso_targets(const double *u, const double *u_t, const double *tm_t, 
                         int refit, double tolerance, double max_coefficient, double cd_tol, int cd_max_iter,
                         double key_base, double order_turn, int n_threads, double *beta_out, double *share_out,
                         double *span_out, int *status_out);
+void fmu_glasso_targets_graded(const double *u, const double *u_t, const double *tm_t, const double *lifted_t,
+                               const double *priority, int64_t n_all, int n_fluor, int min_negative, int max_events,
+                               int max_passes, double mask_tolerance, int n_lambda, double lambda_min_ratio,
+                               double margin_frac, int refit, double tolerance, double max_coefficient, double cd_tol,
+                               int cd_max_iter, double key_base, double order_turn, int n_threads, double *beta_out,
+                               double *share_out, double *span_out, int *status_out, double size_low,
+                               double size_high);
 """
 
 
