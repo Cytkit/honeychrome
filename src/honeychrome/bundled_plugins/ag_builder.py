@@ -7673,7 +7673,9 @@ class ReviewTab(QWidget):
         trainable = self._trainable_algorithm(g)
         axes = ag_core.threshold_axes(pd) if pd.get('gate_type') in ag_core.THRESHOLD_TYPES else ('x',)
         per_axis = self._trainable_axes(g)
-        reasons = ag_review.evidence_axes(evidence) if evidence and g.get('proposal_rule') else {}
+        reasons = (ag_review.evidence_axes(evidence)
+                   if evidence and (g.get('proposal_rule') or evidence.get('scatter_threshold'))
+                   else {})
         # One line of controls per separating axis (two for a 2dsep gate).
         row = None
         for axis in axes:
@@ -7752,6 +7754,13 @@ class ReviewTab(QWidget):
         side = (pd.get('gate_param') or {}).get('cell_side')
         if side == ag_core.CELL_SIDE_DEBRIS:
             notes.append("Keeps the events below the debris cut: the shape as drawn lies there.")
+        if evidence.get('scatter_threshold'):
+            notes.append("Converts to a threshold gate: the shape as drawn cuts no debris, so its "
+                         "edges that leave out events become thresholds.")
+        if evidence.get('repeats'):
+            notes.append(f"Repeats '{evidence['repeats']}': drawn on the same channels with the "
+                         "same edges, it only splits its parent again on the thresholds that "
+                         "defined it.")
         return notes
 
     def _reference_warning(self, g: dict, pd: dict, evidence: dict):

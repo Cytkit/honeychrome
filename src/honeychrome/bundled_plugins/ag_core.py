@@ -1316,6 +1316,31 @@ def bimodality_delta_bic(x: np.ndarray, max_events: int = 5000, trim: float = 0.
     return float(bics[0] - bics[1])
 
 
+def bimodality_ashman_d(x: np.ndarray, max_events: int = 5000, trim: float = 0.001,
+                        seed: int = 0) -> float:
+    """Ashman's D of a 2-component Gaussian mixture on *x*: the distance
+    between the two means over the components' pooled spread,
+    D = √2 |μ1 − μ2| / √(σ1² + σ2²). Two populations are cleanly separated
+    when D is at least 2. Unlike bimodality_delta_bic it does not grow with
+    the number of events, so a skewed single population does not pass for
+    two on a large sample. Uses a seeded subsample of at most *max_events*
+    after quantile trimming; 0 for fewer than 50 events."""
+    from sklearn.mixture import GaussianMixture
+
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+    x = trim_quantiles(x, trim)
+    if len(x) < 50:
+        return 0.0
+    if len(x) > max_events:
+        x = np.random.default_rng(seed).choice(x, max_events, replace=False)
+    gm = GaussianMixture(n_components=2, covariance_type='full', random_state=seed,
+                         max_iter=200).fit(x.reshape(-1, 1))
+    mu = gm.means_[:, 0]
+    var = gm.covariances_.reshape(2)
+    return float(np.sqrt(2.0) * abs(mu[0] - mu[1]) / np.sqrt(var.sum()))
+
+
 def recommend_algorithm(gate_def: dict, data: np.ndarray, channel_index: dict,
                         min_delta_bic: float = 10.0) -> str:
     """Suggest an algorithm for *gate_def* from the parent-population data.
@@ -1369,6 +1394,10 @@ def fit_sloped_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
        slope, and held flat beyond that.
     4. The edge is mirrored about the negatives' density peak:
        boundary = 2 × peak − edge.
+    5. With *algorithm* ``mixture`` the mirrored edge is shifted so that,
+       at the negatives' median on the other channel, it equals the
+       straight mixture threshold: the line keeps the traced shape but runs
+       through the mixture's cut instead of just above the negatives.
 
     With ``slope_negatives`` SLOPE_NEGATIVES_RARE (for positives too rare
     to form a population of their own, such as antigen-specific T cells
@@ -1452,6 +1481,8 @@ def fit_sloped_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
     l_ext = np.concatenate([[smooth[0] - slope_lo * reach], smooth,
                             [smooth[-1] + slope_hi * reach]])
     boundary = l_ext if rare else 2.0 * kde_mode(vn) - l_ext
+    if not rare and algorithm == 'mixture':
+        boundary = boundary + t0 - float(np.interp(float(np.median(cn)), c_ext, boundary))
     return np.asarray(clean_knots(np.column_stack([c_ext, boundary])), dtype=float), ''
 
 

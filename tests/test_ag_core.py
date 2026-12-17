@@ -1228,6 +1228,26 @@ def test_sloped_boundary_mirrors_the_traced_lower_edge():
     assert ag.boundary_shape(_sloped_1dsep('hinge')) == ag.BOUNDARY_SLOPED
 
 
+def test_sloped_mixture_boundary_passes_through_the_straight_mixture_threshold():
+    # Widening negatives at 0.3 and positives at 0.7: the traced shape is
+    # kept but shifted to cross the mixture's cut at the negatives' median.
+    rng = np.random.default_rng(4)
+    c = rng.uniform(0.0, 1.0, 40000)
+    neg = rng.random(40000) < 0.7
+    v = np.where(neg, 0.3 + rng.normal(0.0, 1.0, 40000) * (0.02 + 0.04 * c),
+                 rng.normal(0.7, 0.04, 40000))
+    knots, note = ag.fit_sloped_threshold(v, c, 'mixture', {})
+    assert note == ''
+    knots = np.asarray(knots)
+    calc = ag.crop_to_region(v, ag.default_axis_lo('mixture'), 0.99)
+    t0 = float(ag.compute_threshold(calc, 'mixture', {}))
+    mid = float(np.median(c[v < t0]))
+    assert ag.curve_values(knots, mid) == pytest.approx(t0, abs=1e-3)
+    tail_knots = np.asarray(ag.fit_sloped_threshold(v, c, 'tail', {})[0])
+    assert knots[-1, 1] - knots[0, 1] > 0.05
+    assert ag.curve_values(tail_knots, mid) < t0 - 0.02
+
+
 def _stream_data(n=20000, seed=11):
     """Spike (x) against CD57 (y): a main population at (0.15, 0.2), a
     diagonal stream of spillover leaving it from CD57-bright cells

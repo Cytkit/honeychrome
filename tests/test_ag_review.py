@@ -840,15 +840,50 @@ def test_1dsep_centred_on_zero_proposes_tail():
     assert ag_review.evidence_axes(ev)['x'][0] == 'tail'
 
 
-def test_1dsep_spanning_zero_takes_the_better_fit():
+def test_1dsep_takes_tail_unless_a_mixture_fits_clearly_better():
     rng = np.random.default_rng(3)
     values = np.concatenate([rng.normal(0.2, 0.03, 3000), rng.normal(0.6, 0.05, 3000)])
     defs, data, index = _marker_tree(values)
     ev, _res = _evidence(defs, data, index, 'M+', zeros={'M': 0.18})
     assert ag_review.SPANS_ZERO_BELOW <= ev['below_zero']['x'] < ag_review.CENTRED_BELOW_ZERO
-    best = max(ev['fit'], key=ev['fit'].get)[0]
-    assert ag_review.evidence_axes(ev)['x'][0] == best
-    assert ag_review.convert_target(defs[2], evidence=ev)[0] == best
+    assert ev['bimodal']['x'] and ('tail',) in ev['fit'] and ('mixture',) in ev['fit']
+    algo = ag_review.FIT_CANDIDATES[ag_review._pick_fit(ev['fit'])[0]][0]
+    assert ag_review.evidence_axes(ev)['x'][0] == algo
+    assert 'tail' in ag_review.evidence_axes(ev)['x'][1]
+    assert ag_review.convert_target(defs[2], evidence=ev)[0] == algo
+
+
+def test_tail_is_kept_unless_a_mixture_agrees_clearly_better():
+    assert ag_review._pick_fit({('tail',): 0.80, ('mixture',): 0.84}) == ('tail',)
+    assert ag_review._pick_fit({('tail',): 0.80, ('mixture',): 0.86}) == ('mixture',)
+    fit = {('tail', 'tail'): 0.70, ('tail', 'mixture'): 0.90, ('mixture', 'tail'): 0.72,
+           ('mixture', 'mixture'): 0.93}
+    assert ag_review._pick_fit(fit) == ('tail', 'mixture')
+    agree = ag_review.axis_agreements(fit, ('tail', 'mixture'))
+    assert agree == [(0.90, 0.93, 'mixture'), (0.70, 0.90, 'mixture')]
+    assert ag_review._pick_fit({(None, 'tail'): 0.6, (None, 'mixture'): 0.7}) == (None, 'mixture')
+
+
+def test_siblings_with_two_edges_offer_three_component_cuts():
+    rng = np.random.default_rng(9)
+    values = np.concatenate([rng.normal(0.2, 0.03, 4000), rng.normal(0.5, 0.04, 2500),
+                             rng.normal(0.8, 0.04, 1500)])
+    defs, data, index = _marker_tree(values)
+    defs[2]['template']['M+']['range'] = [0.35, 1.0]
+    defs[2]['template']['M+']['boundary'] = _rect(0.35, 1.0, 0, 1)
+    bright = _drawn('M++', '1dsep', 'M', None, {'M++': ('range', 0.65, 1.0)}, 'Sub', 'Sub',
+                    rule='histogram')
+    defs.append(bright)
+    assert ag_review.three_component_cuts(defs[2], defs) == {'M': 'lower'}
+    assert ag_review.three_component_cuts(bright, defs) == {'M': 'upper'}
+    assert ag_review.three_component_cuts(bright, [defs[0], defs[1], bright]) == {}
+    ev, _res = _evidence(defs, data, index, 'M++', zeros={'M': 0.1})
+    assert ('mixture3_upper',) in ev['fit'] and ('mixture3_lower',) not in ev['fit']
+    algo, _reason, params = ag_review.evidence_axes(ev)['x']
+    assert algo == 'mixture' and params == {'mixture_components': 3, 'mixture_cut': 'upper'}
+    proposed = ag_review.proposed_definition(bright, evidence=ev)
+    assert proposed['gate_param']['mixture_components'] == 3
+    assert proposed['gate_param']['mixture_cut'] == 'upper'
 
 
 def test_1dsep_mostly_positive_above_zero_replicates_from_the_population_above():
@@ -921,7 +956,8 @@ def test_anchor_is_the_viable_population_then_singlets_then_cells():
 
 def test_trimodal_axis_is_proposed_a_two_component_mixture():
     """A three-component mixture can be set by hand (threshold_mixture fits it),
-    but the review does not propose one: its cut moves between training sets."""
+    but without sibling gates drawing a second edge on the channel the review
+    does not propose one: its cut moves between training sets."""
     rng = np.random.default_rng(7)
     values = np.concatenate([rng.normal(0.2, 0.03, 4000), rng.normal(0.45, 0.04, 2500),
                              rng.normal(0.75, 0.04, 1500)])
@@ -975,6 +1011,37 @@ def test_scatter_shape_on_the_debris_keeps_the_debris_side():
         ag_core.CELL_SIDE_DEBRIS
     cells = _drawn('cells', 'free', 'FSC', 'SSC', {'cells': _rect(0.3, 0.8, 0.1, 0.8)}, rule=None)
     assert _evidence([cells], data, index, 'cells')[0]['cell_side'] == ag_core.CELL_SIDE_CELLS
+
+
+def test_scatter_shape_that_cuts_no_debris_becomes_a_threshold_gate():
+    rng = np.random.default_rng(8)
+    data = np.vstack([np.column_stack([rng.normal(0.45, 0.06, 6000), rng.normal(0.2, 0.04, 6000)]),
+                      np.column_stack([rng.normal(0.5, 0.06, 3000), rng.normal(0.55, 0.06, 3000)])])
+    index = {'FSC': 0, 'SSC': 1}
+    nk = _drawn('NK', 'free', 'FSC', 'SSC', {'NK': _rect(0.2, 0.75, 0.05, 0.35)}, rule=None)
+    ev, _res = _evidence([nk], data, index, 'NK')
+    assert ev['scatter_threshold'] and 'cell_side' not in ev
+    d = ev['definition']
+    assert (d['gate_type'], d['gate_marker_x'], d['gate_marker_y'], d['sep_axis']) == \
+        ('1dsep', 'SSC', 'FSC', 'y')
+    assert d['populations']['NK']['region'] == ag_core.REGION_BELOW
+    proposed = ag_review.proposed_definition(nk, evidence=ev)
+    assert proposed['gate_type'] == '1dsep' and proposed['algorithm'] in ('tail', 'mixture')
+    assert 'cell_side' not in proposed['gate_param'] and 'debris_axis' not in proposed['gate_param']
+
+
+def test_gate_repeating_the_gate_above_it_is_reported():
+    top = _drawn('Q', '2dsep', 'A', 'B', {'PP': _rect(0.5, 1, 0.4, 1), 'NN': _rect(0, 0.5, 0, 0.4)},
+                 regions={'PP': 'x+y+', 'NN': 'x-y-'})
+    again = _drawn('Q again', '2dsep', 'A', 'B',
+                   {'PP2': _rect(0.51, 1, 0.41, 1), 'NN2': _rect(0, 0.51, 0, 0.41)}, 'Q', 'PP',
+                   regions={'PP2': 'x+y+', 'NN2': 'x-y-'})
+    other = _drawn('Q other', '2dsep', 'A', 'B', {'P3': _rect(0.7, 1, 0.4, 1)}, 'Q', 'PP',
+                   regions={'P3': 'x+y+'})
+    defs = [top, again, other]
+    assert ag_review.repeated_ancestor(again, defs) == 'Q'
+    assert ag_review.repeated_ancestor(other, defs) is None
+    assert ag_review.repeated_ancestor(top, defs) is None
 
 
 def test_threshold_sides_of_a_joined_region():

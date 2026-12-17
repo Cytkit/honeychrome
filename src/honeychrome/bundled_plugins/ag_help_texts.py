@@ -99,7 +99,9 @@ algorithm, so the Tail fraction box is shown beside a sloped boundary) is
 traced in slices across
 their main body on the other channel (2% to 98% of them), smoothed,
 extended a little past each end and held flat beyond, then mirrored about
-the negatives' peak onto the positive side. So the boundary opens wherever
+the negatives' peak onto the positive side (with <i>mixture</i> the line is
+then shifted so that, at the negatives' middle on the other channel, it
+passes through the straight mixture threshold). So the boundary opens wherever
 the negatives spread, as in the trumpet that spillover spread draws (CD4 T
 cells spreading wider on the CD8 axis the brighter their CD4), and sits just
 above them, where a straight threshold between the populations is too high
@@ -473,26 +475,38 @@ kept. The algorithm's tooltip gives the reason.</p>
 <i>mixture</i>; a histogram gate uses the counts recorded at import
 (<i>mixture</i> when more than 25% of the parent is positive, else
 <i>tail</i>).</li>
-<li><b>1dsep</b>, from the parent population on the separation channel:
-<ul>
-<li>At least 40% of the parent below zero: <i>tail</i>.</li>
-<li>At least 5% below zero: whichever of <i>tail</i>, <i>mixture</i> and a
-three-component <i>mixture</i> reproduces the drawn shape best.</li>
-<li>Less than 5% below zero and more than 40% drawn positive: the parent's
-own events cannot place the threshold, so it is <i>replicate</i>d from the
-anchor population. A red line then asks you to choose a reference
-population; <b>Keep</b> accepts the anchor. Gates drawn on the anchor or
-above it are not replicated.</li>
-<li>Otherwise: <i>mixture</i> when more than 25% of the parent is on the
-positive side, else <i>tail</i>.</li>
-</ul></li>
-<li><b>2dsep</b>: the combination of these candidates on the two axes that
-reproduces the drawn shapes best.</li>
-<li>Sibling gates drawn on the same two parameters become one gate with a
-population each: <i>2dsep</i>, also when one parameter is scatter (for
-example CD16 against SSC). They take the quadrants that best match their
-shapes: a gate spanning both sides of a threshold keeps both (for example
-<i>CD14−</i> drawn over the whole height of the plot).</li>
+<li>Every threshold axis is tried with <i>tail</i> and with a
+two-component <i>mixture</i>, and each is scored by how well its threshold
+reproduces the shapes as drawn (the share of events the calculated and the
+drawn populations have in common). <i>Tail</i> is the default: an axis takes
+a <i>mixture</i> only when the mixture agrees at least 0.05 better. The
+algorithm's tooltip gives both scores.</li>
+<li>When sibling gates draw two distinct edges on the same channel (a
+positive gate and a brighter gate above it), the gate with the lower edge
+is also tried with a three-component <i>mixture</i> cut between the lower
+two components, the gate with the upper edge cut between the upper
+two.</li>
+<li><b>1dsep</b> with less than 5% of the parent below zero and more than
+40% drawn positive: the parent's own events cannot place the threshold, so
+it is <i>replicate</i>d from the anchor population. A red line then asks
+you to choose a reference population; <b>Keep</b> accepts the anchor. Gates
+drawn on the anchor or above it are not replicated.</li>
+<li>With too few events to score: <i>tail</i> when at least 40% of the
+parent is below zero, <i>mixture</i> when the parent holds two cleanly
+separated populations, else <i>mixture</i> when more than 25% of the parent
+is on the positive side and <i>tail</i> otherwise.</li>
+<li>Sibling gates drawn on the same two parameters are grouped by their
+drawn edges: shapes whose edges agree become one <i>2dsep</i> gate with a
+population each, also when one parameter is scatter (for example CD16
+against SSC); a shape whose edge lies elsewhere (a brighter subset drawn
+beside a positive gate) goes to a gate of its own. Each shape takes every
+quadrant it covers, whatever the other shapes cover, so populations of one
+gate may overlap: a gate spanning both sides of a threshold keeps both (for
+example <i>CD14−</i> drawn over the whole height of the plot, or a
+single-marker gate drawn beside a gate on the other marker).</li>
+<li>Two sibling shapes drawn only on the same two scatter parameters that
+lie apart along one of them become one <i>1dsep</i> gate on that
+parameter: the upper shape above the threshold, the lower below.</li>
 <li>A 2dsep gate whose drawn edges on one parameter leave out at most 1% of
 the events in each shape's band on the other parameter converts to
 <i>1dsep</i> on the other parameter (for example a CD3 rectangle spanning
@@ -508,7 +522,16 @@ on that side.</li>
 view.</li>
 <li>Shapes drawn only on scatter parameters become <i>free</i> gates with
 the <i>cells</i> algorithm. A scatter shape drawn on the debris converts to
-a <i>cells</i> gate that keeps the debris side.</li>
+a <i>cells</i> gate that keeps the debris side. A single scatter shape
+stays a <i>cells</i> gate only when its lower forward scatter edge cuts off
+debris (it lies below the cells' peak and leaves out more than 1% of the
+events beside the shape); otherwise it converts to a threshold gate on the
+edges that leave out events (for example below a side scatter cut), with
+its algorithm chosen as for other threshold gates.</li>
+<li>A threshold gate drawn on the same channels as a gate above it, with
+the same drawn edges, only splits its parent again on the thresholds that
+defined it. The review notes it under the gate's name; it is not
+changed.</li>
 </ul>
 
 <h4>Details: the anchor population</h4>

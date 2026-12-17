@@ -442,6 +442,7 @@ def proposed_axis_algorithms(gate_def: dict, recommendation: str | None = None,
     events is given, else histogram_proposal), else x's. The axes are those
     of evidence['definition'] when given (a gate converting to 1dsep has x
     only). {} for other gates."""
+    gate_def = _scatter_source(gate_def, evidence)
     definition = (evidence or {}).get('definition') or gate_def
     if gate_def.get('algorithm') != ag_core.ALGORITHM_IMPORTED:
         if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES:
@@ -477,6 +478,7 @@ def convert_target(gate_def: dict, recommendation: str | None = None,
     """
     if gate_def.get('algorithm') != ag_core.ALGORITHM_IMPORTED:
         return None, ''
+    gate_def = _scatter_source(gate_def, evidence)
     gate_type = gate_def.get('gate_type')
     allowed = trainable_algorithms(gate_def)
     if evidence and gate_def.get('proposal_rule') in (RULE_HISTOGRAM, RULE_FRACTION):
@@ -554,31 +556,46 @@ def convert_threshold_regions(populations: dict, old_type: str, old_x, old_y,
 # Conversion proposals from the review events
 # ---------------------------------------------------------------------------
 
-# 1dsep gates on their parent's separation channel, from the review events:
-CENTRED_BELOW_ZERO = 0.40     # this much of the parent below raw zero: tail
-SPANS_ZERO_BELOW = 0.05       # at least this much below zero: best fit of FIT_ALGORITHMS
-REPLICATE_POSITIVE = 0.40     # less below zero and more drawn positive: replicate
+# Threshold axes, from the review events: tail and a 2-component mixture
+# are scored on every axis by how well their thresholds reproduce the
+# shapes as drawn; tail is the default and an axis takes a mixture only
+# when it agrees at least MIXTURE_MARGIN better (see evidence_axes).
+MIXTURE_MARGIN = 0.05
+# Without a fit, per axis: this much of the parent below raw zero gives
+# tail, a cleanly separated 2-component fit (Ashman's D at least
+# BIMODAL_ASHMAN_D) mixture, otherwise the 25% rule.
+CENTRED_BELOW_ZERO = 0.40
+BIMODAL_ASHMAN_D = 2.0
+# 1dsep gates with less than SPANS_ZERO_BELOW of the parent below zero and
+# more than REPLICATE_POSITIVE drawn positive: replicate (from the anchor).
+SPANS_ZERO_BELOW = 0.05
+REPLICATE_POSITIVE = 0.40
 # A single drawn shape's axis whose edges leave out at most this share of
 # the parent's events within the shape's band on the other axis separates
-# nothing: the gate converts to 1dsep on the other axis.
+# nothing: the gate converts to 1dsep on the other axis. A scatter shape's
+# edge leaving out more than this cuts there (see scatter_threshold).
 SEPARATES_MIN = 0.01
 FIT_ALGORITHMS = ('tail', 'mixture')
 # Candidates the shapes as drawn are fitted with: label → (algorithm, parameters).
 FIT_CANDIDATES = {
     'tail': ('tail', {}),
     'mixture': ('mixture', {'mixture_components': 2, 'mixture_cut': 'outer'}),
+    'mixture3_lower': ('mixture', {'mixture_components': 3, 'mixture_cut': 'lower'}),
+    'mixture3_upper': ('mixture', {'mixture_components': 3, 'mixture_cut': 'upper'}),
 }
-# 3-component mixtures are not conversion candidates: their cut is unstable
-# between training sets; set one by hand if needed.
-FIT_LABELS = {'tail': 'tail', 'mixture': 'mixture'}
+# 3-component mixtures are candidates only on an axis whose drawn edge is
+# the lower or upper of drawn edges at least DISTINCT_EDGE apart that
+# sibling gates draw on the channel (see three_component_cuts); their cut is
+# unstable between training sets otherwise.
+DISTINCT_EDGE = 0.1
+FIT_LABELS = {'tail': 'tail', 'mixture': 'mixture',
+              'mixture3_lower': '3-component mixture, lower cut',
+              'mixture3_upper': '3-component mixture, upper cut'}
 FIT_MAX_EVENTS = 10_000
 EVIDENCE_MIN_EVENTS = 50
-# An axis on which the parent is bimodal (bimodality_delta_bic above this,
-# as recommend_algorithm) never converts to tail: tail mirrors the tallest
-# peak, which on a bimodal marker may be the positive population. Its fit
-# candidates leave out tail, the 25% rule gives mixture and the 40% rule
-# gives way to the best fit.
-BIMODAL_DELTA_BIC = 10.0
+# A threshold gate drawn on the same channels as a gate above it, with drawn
+# edges within this of that gate's, repeats it (see repeated_ancestor).
+REPEAT_EDGE = 0.05
 
 
 def _agreement(drawn: dict, calculated: dict) -> float | None:
@@ -850,6 +867,194 @@ def _fit_scores(gate_def: dict, parent: np.ndarray, index: dict, drawn: dict,
     return out
 
 
+def channel_edge(gate_def: dict, channel: str) -> float | None:
+    """Drawn edge of a threshold gate on *channel*: the median, over the
+    populations wholly on one side of the channel's threshold, of their
+    drawn edge (lower edge on the positive side, upper edge on the negative
+    side); None when there is none."""
+    if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES \
+            or not ag_core.is_shape_boundary(gate_def.get('template') or {}):
+        return None
+    axes = [a for a in ag_core.threshold_axes(gate_def) if ag_core.axis_channel(gate_def, a) == channel]
+    if not axes:
+        return None
+    vals = []
+    for pop, region in ag_core.population_regions(gate_def).items():
+        if gate_def.get('gate_type') == '1dsep':
+            sign = '+' if region == ag_core.REGION_ABOVE else '-'
+        else:
+            sign = ag_core.region_sign(region, axes[0])
+        ext = _shape_extent(gate_def, pop, channel)
+        if sign is None or ext is None:
+            continue
+        vals.append(ext[0] if sign == '+' else ext[1])
+    return float(np.median(vals)) if vals else None
+
+
+def three_component_cuts(gate_def: dict, gate_defs: list[dict]) -> dict:
+    """{channel: 'lower' or 'upper'}: the axes offered a 3-component
+    mixture. The drawn edges that the imported threshold gates drawn on the
+    same population (the gate included) draw on each of the gate's channels
+    fall into clusters at least DISTINCT_EDGE apart; with two or more, a gate
+    whose edge lies in the lowest cluster is offered the lower cut, in the
+    highest the upper cut."""
+    out = {}
+    if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES:
+        return out
+    parent = (gate_def.get('parent_gate'), gate_def.get('parent_popul') or 'root')
+    sibs = [g for g in gate_defs
+            if (g.get('parent_gate'), g.get('parent_popul') or 'root') == parent
+            and g.get('algorithm') == ag_core.ALGORITHM_IMPORTED]
+    for axis in ag_core.threshold_axes(gate_def):
+        ch = ag_core.axis_channel(gate_def, axis)
+        own = channel_edge(gate_def, ch)
+        if own is None:
+            continue
+        edges = np.sort([e for g in sibs if (e := channel_edge(g, ch)) is not None])
+        if len(edges) < 2:
+            continue
+        cluster = np.concatenate([[0], np.cumsum(np.diff(edges) >= DISTINCT_EDGE)])
+        if cluster.max() == 0:
+            continue
+        k = int(cluster[int(np.argmin(np.abs(edges - own)))])
+        if k == 0:
+            out[ch] = 'lower'
+        elif k == int(cluster.max()):
+            out[ch] = 'upper'
+    return out
+
+
+def repeated_ancestor(gate_def: dict, gate_defs: list[dict]) -> str | None:
+    """The closest gate above a threshold gate that is drawn on the same
+    threshold channels with drawn edges within REPEAT_EDGE of its own on
+    every channel (the gate only splits its parent again on the thresholds
+    that defined it), or None."""
+    def channels(g):
+        return [ag_core.axis_channel(g, a) for a in ag_core.threshold_axes(g)]
+
+    if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES \
+            or not ag_core.is_shape_boundary(gate_def.get('template') or {}):
+        return None
+    chans = channels(gate_def)
+    by_name = ag_core.gates_by_name(gate_defs)
+    g = by_name.get(gate_def.get('parent_gate'))
+    seen = set()
+    while g is not None and g['gate_name'] not in seen:
+        seen.add(g['gate_name'])
+        if g.get('gate_type') in ag_core.THRESHOLD_TYPES \
+                and ag_core.is_shape_boundary(g.get('template') or {}):
+            other = channels(g)
+            if len(other) == len(chans) and set(other) == set(chans):
+                edges = [(channel_edge(gate_def, ch), channel_edge(g, ch)) for ch in chans]
+                if all(a is not None and b is not None and abs(a - b) <= REPEAT_EDGE
+                       for a, b in edges):
+                    return g['gate_name']
+        g = by_name.get(g.get('parent_gate')) if g.get('parent_gate') else None
+    return None
+
+
+def scatter_threshold(gate_def: dict, parent: np.ndarray, index: dict, d: int,
+                      peak: float) -> dict | None:
+    """A free gate with one drawn scatter shape as a threshold gate, or None
+    when it stays a cell gate.
+
+    For each scatter axis, the shares of the parent's events within the
+    shape's band on the other axis that its lower and upper edges leave out.
+    The shape stays a cell gate when its lower edge on the debris axis *d*
+    lies below the density peak there (*peak*) and leaves out more than
+    SEPARATES_MIN (a debris cut). Otherwise each axis takes the side of its
+    edge leaving out more, when that is more than SEPARATES_MIN: both axes
+    make a 2dsep gate, one a 1dsep gate drawn against the other. The result
+    is still imported, with proposal rule RULE_FRACTION."""
+    template = gate_def.get('template') or {}
+    if len(template) != 1:
+        return None
+    pop, entry = next(iter(template.items()))
+    chans = list(ag_core.shape_channels(gate_def))
+    coords = np.asarray(entry.get('boundary') or [], dtype=float)
+    if len(chans) != 2 or coords.ndim != 2 or coords.shape[1] != 2:
+        return None
+    ext = [(float(coords[:, k].min()), float(coords[:, k].max())) for k in (0, 1)]
+    cut = np.zeros((2, 2))
+    for k in (0, 1):
+        o = 1 - k
+        vo = parent[:, index[chans[o]]]
+        band = (vo >= ext[o][0]) & (vo <= ext[o][1])
+        if int(band.sum()) < 20:
+            return None
+        v = parent[band, index[chans[k]]]
+        cut[k] = (float((v < ext[k][0]).mean()), float((v > ext[k][1]).mean()))
+    if ext[d][0] < peak and cut[d, 0] > SEPARATES_MIN:
+        return None
+    signs = [None if cut[k].max() <= SEPARATES_MIN else ('+' if cut[k, 0] >= cut[k, 1] else '-')
+             for k in (0, 1)]
+    if all(s is None for s in signs):
+        return None
+    out = deepcopy(gate_def)
+    if None in signs:
+        k = 0 if signs[0] is not None else 1
+        out.update(gate_type='1dsep', gate_marker_x=chans[k], gate_marker_y=chans[1 - k],
+                   sep_axis='xy'[k])
+        region = ag_core.REGION_ABOVE if signs[k] == '+' else ag_core.REGION_BELOW
+    else:
+        out.update(gate_type='2dsep', gate_marker_x=chans[0], gate_marker_y=chans[1], sep_axis='x')
+        region = f"x{signs[0]}y{signs[1]}"
+    pos = {v['region']: v['label_pos']
+           for v in ag_core.default_populations_for_type(out['gate_type']).values()}
+    out['populations'][pop].update(region=region, label_pos=pos.get(region, 1))
+    out['template'][pop]['region'] = region
+    out['gate_param'] = {k: v for k, v in (gate_def.get('gate_param') or {}).items()
+                         if k not in ('debris_axis', 'cell_side')}
+    out.update(algorithm=ag_core.ALGORITHM_IMPORTED, proposed_algorithm='mixture',
+               proposal_rule=RULE_FRACTION)
+    return out
+
+
+def _pick_fit(fit: dict) -> tuple | None:
+    """The candidate combination chosen from fit scores ({per-axis labels:
+    agreement}): the best-scoring one, then, axis by axis, tail in place of
+    a mixture unless the mixture agrees at least MIXTURE_MARGIN better."""
+    if not fit:
+        return None
+    best = max(fit, key=fit.get)
+    for k, lab in enumerate(best):
+        if lab is None or lab == 'tail':
+            continue
+        alt = best[:k] + ('tail',) + best[k + 1:]
+        if alt in fit and fit[alt] > fit[best] - MIXTURE_MARGIN:
+            best = alt
+    return best
+
+
+def axis_agreements(fit: dict, chosen: tuple | None) -> list:
+    """Per axis of the chosen combination (None for an axis kept as it
+    is): (agreement with tail, agreement with the best-scoring mixture,
+    that mixture's label), the other axis as chosen."""
+    out = []
+    if chosen is None:
+        return out
+    for k, lab in enumerate(chosen):
+        if lab is None:
+            out.append(None)
+            continue
+        same = {c: v for c, v in fit.items()
+                if c[:k] + c[k + 1:] == chosen[:k] + chosen[k + 1:]}
+        tail = next((v for c, v in same.items() if c[k] == 'tail'), None)
+        mixes = {c[k]: v for c, v in same.items() if c[k] not in (None, 'tail')}
+        best = max(mixes, key=mixes.get) if mixes else None
+        out.append((tail, mixes.get(best), best))
+    return out
+
+
+def _scatter_source(gate_def: dict, evidence: dict | None) -> dict:
+    """The gate a proposal starts from: a single scatter shape the evidence
+    turned into a threshold gate (evidence['scatter_threshold']), else the
+    gate itself."""
+    if evidence and evidence.get('scatter_threshold'):
+        return evidence['definition']
+    return gate_def
+
+
 def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray, index: dict,
                         result, axis_limits: dict | None, zeros: dict, anchor=_UNSET) -> dict:
     """What the review events say about converting an imported gate.
@@ -860,24 +1065,31 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
     else a dict with:
 
     definition        the gate the proposal applies to: the gate itself,
-                      or as 1dsep when the drawn edges on an axis separate
-                      nothing (drop_axis);
+                      as 1dsep when the drawn edges on an axis separate
+                      nothing (drop_axis), or a single scatter shape as a
+                      threshold gate (scatter_threshold);
     drop_axis         that axis, or None;
+    scatter_threshold True when a scatter shape became a threshold gate
+                      (see scatter_threshold);
+    repeats           the gate above whose thresholds it repeats
+                      (repeated_ancestor), or None;
     positive          {axis: fraction of the parent on the positive side}
                       of the shapes as drawn (positive_fractions);
     below_zero        {axis: fraction of the parent below raw zero};
-    bimodal           {axis: parent bimodal (BIMODAL_DELTA_BIC)}; a bimodal
-                      axis never converts to tail;
-    fit               {per-axis algorithm tuple: agreement with the shapes
-                      as drawn} over FIT_ALGORITHMS (2dsep gates, and 1dsep
-                      gates spanning zero but not centred on it);
+    bimodal           {axis: parent cleanly bimodal (BIMODAL_ASHMAN_D)},
+                      used when no fit is available;
+    fit               {per-axis candidate tuple: agreement with the shapes
+                      as drawn}: tail and a 2-component mixture on every
+                      axis, and a 3-component mixture on an axis offered one
+                      (three_component_cuts);
     reference         default reference population (default_reference)
                       of a 1dsep gate, with reference_positive (its share
                       on the positive side of the drawn threshold);
     split             split_steps of a 2dsep gate, or None;
-    cell_side         for a scatter shape: CELL_SIDE_DEBRIS when the drawn
-                      shape's upper edge on the forward-scatter axis lies
-                      below the density peak (kde_mode), else CELL_SIDE_CELLS.
+    cell_side         for a scatter shape kept as a cell gate:
+                      CELL_SIDE_DEBRIS when the drawn shape's upper edge on
+                      the forward-scatter axis lies below the density peak
+                      (kde_mode), else CELL_SIDE_CELLS.
     """
     name = gate_def['gate_name']
     parent_mask = result.parent_masks.get(name) if result is not None else None
@@ -892,20 +1104,27 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
     if any(ch not in index for ch in ag_core.shape_channels(gate_def)):
         return {}
     drawn = ag_core.population_masks(gate_def, template, parent, index, axis_limits=axis_limits)
-    evidence = {'definition': gate_def, 'drop_axis': None, 'n': int(parent_mask.sum())}
-    gate_type = gate_def.get('gate_type')
-    if gate_type == 'free':
+    evidence = {'definition': gate_def, 'drop_axis': None, 'n': int(parent_mask.sum()),
+                'repeats': repeated_ancestor(gate_def, gate_defs)}
+    if gate_def.get('gate_type') == 'free':
         gp = gate_def.get('gate_param') or {}
         d = 1 if gp.get('debris_axis') == 'y' else 0
         chans = ag_core.shape_channels(gate_def)
-        if len(chans) == 2 and drawn:
-            col = parent[:, index[chans[d]]]
-            upper = max(float(np.asarray(e['boundary'], dtype=float)[:, d].max())
-                        for e in template.values())
-            evidence['cell_side'] = (ag_core.CELL_SIDE_DEBRIS if upper < ag_core.kde_mode(col)
-                                     else ag_core.CELL_SIDE_CELLS)
-        return evidence
-    if gate_type not in ag_core.THRESHOLD_TYPES:
+        if len(chans) != 2 or not drawn:
+            return evidence
+        peak = ag_core.kde_mode(parent[:, index[chans[d]]])
+        upper = max(float(np.asarray(e['boundary'], dtype=float)[:, d].max())
+                    for e in template.values())
+        if upper < peak:
+            evidence['cell_side'] = ag_core.CELL_SIDE_DEBRIS
+            return evidence
+        scatter = scatter_threshold(gate_def, parent, index, d, peak)
+        if scatter is None:
+            evidence['cell_side'] = ag_core.CELL_SIDE_CELLS
+            return evidence
+        gate_def = scatter
+        evidence.update(definition=scatter, scatter_threshold=True)
+    if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES:
         return evidence
     definition = gate_def
     drop = separating_axis_dropped(gate_def, parent, index)
@@ -920,21 +1139,21 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
     evidence['definition'] = definition
     fractions = {p: float(m.mean()) for p, m in drawn.items()}
     evidence['positive'] = positive_fractions(definition, fractions)
-    below = {}
+    below, bimodal = {}, {}
     for axis in ag_core.threshold_axes(definition):
         ch = ag_core.axis_channel(definition, axis)
-        if ch in index and ch in zeros:
+        if ch not in index:
+            continue
+        if ch in zeros:
             below[axis] = float((parent[:, index[ch]] < float(zeros[ch])).mean())
+        bimodal[axis] = ag_core.bimodality_ashman_d(parent[:, index[ch]], seed=42) >= BIMODAL_ASHMAN_D
     evidence['below_zero'] = below
-    bimodal = {}
-    for axis in ag_core.threshold_axes(definition):
-        ch = ag_core.axis_channel(definition, axis)
-        if ch in index:
-            bimodal[axis] = ag_core.bimodality_delta_bic(parent[:, index[ch]], seed=42) > BIMODAL_DELTA_BIC
     evidence['bimodal'] = bimodal
+    three = three_component_cuts(gate_def, gate_defs)
 
     def candidates_of(axis):
-        return [c for c in FIT_CANDIDATES if not (bimodal.get(axis) and c == 'tail')]
+        cut = three.get(ag_core.axis_channel(definition, axis))
+        return ['tail', 'mixture'] + ([f'mixture3_{cut}'] if cut else [])
 
     evidence['split'] = split_steps(definition)
     calc = ag_core.GateCalculator(axis_limits)
@@ -945,10 +1164,8 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
         if ag_core.ALGORITHM_REPLICATE not in (gp.get('algorithm_x'), gp.get('algorithm_y')):
             evidence['fit'] = _fit_scores(definition, parent, index, drawn, calc, candidates)
     else:
-        b0 = below.get('x')
-        if b0 is not None and SPANS_ZERO_BELOW <= b0 and (b0 < CENTRED_BELOW_ZERO or bimodal.get('x')):
-            evidence['fit'] = _fit_scores(definition, parent, index, drawn, calc,
-                                          {'x': candidates_of('x')})
+        evidence['fit'] = _fit_scores(definition, parent, index, drawn, calc,
+                                      {'x': candidates_of('x')})
         ref = default_reference(gate_defs, definition, anchor)
         threshold = _drawn_threshold(definition)
         ch = definition.get('gate_marker_x')
@@ -964,64 +1181,62 @@ def evidence_axes(evidence: dict) -> dict:
     """{axis: (algorithm, reason, parameters)} the rules propose for the
     gate in evidence['definition'] (see conversion_evidence); {} when the
     evidence does not cover it. *parameters* are gate_param entries for the
-    axis without suffix (e.g. mixture_components and mixture_cut of a
-    3-component mixture).
+    axis without suffix (e.g. mixture_components and mixture_cut).
 
-    A bimodal axis (evidence['bimodal']) never gets tail.
-    1dsep: tail when at least CENTRED_BELOW_ZERO of the parent lies below
-    zero; the better fit of FIT_ALGORITHMS to the shapes as drawn when at
-    least SPANS_ZERO_BELOW does; replicate (from the default reference
-    population) when less does and more than REPLICATE_POSITIVE of the
-    parent is drawn positive; otherwise the 25% rule (histogram_proposal).
-    2dsep: the best-fitting combination of FIT_ALGORITHMS, else the 25% rule
-    per axis.
+    1dsep gates with less than SPANS_ZERO_BELOW of the parent below zero and
+    more than REPLICATE_POSITIVE drawn positive take replicate (from the
+    default reference population). Otherwise the fit decides each axis: tail
+    unless a mixture agrees at least MIXTURE_MARGIN better (_pick_fit); the
+    reason gives both agreements (axis_agreements). Without a fit, per
+    axis: tail when at least CENTRED_BELOW_ZERO of the parent lies below
+    zero, mixture when the parent is cleanly bimodal, else the 25% rule.
     """
     d = evidence.get('definition')
     if not d or d.get('gate_type') not in ag_core.THRESHOLD_TYPES:
         return {}
     pos = evidence.get('positive') or {}
     fit = evidence.get('fit') or {}
+    below = evidence.get('below_zero') or {}
+    axes = ('x', 'y') if d.get('gate_type') == '2dsep' else ('x',)
 
     def by_rule(axis):
+        b0 = below.get(axis)
+        if b0 is not None and b0 >= CENTRED_BELOW_ZERO:
+            return 'tail', f"{100 * b0:.0f}% of the parent below zero (centred on zero)", {}
         f = pos.get(axis)
         if f is None:
             return None
         if (evidence.get('bimodal') or {}).get(axis):
-            return 'mixture', f"{100 * f:.1f}% of the parent drawn positive; bimodal", {}
+            return ('mixture', f"{100 * f:.1f}% of the parent drawn positive; two separated "
+                    "populations", {})
         import ag_flowjo
-        algo = ag_flowjo.histogram_algorithm(f)
-        return algo, f"{100 * f:.1f}% of the parent drawn positive", {}
+        return ag_flowjo.histogram_algorithm(f), f"{100 * f:.1f}% of the parent drawn positive", {}
 
-    def fitted(label, why):
-        algo, params = FIT_CANDIDATES[label]
-        return algo, f"{why}best fit to the shapes as drawn: {FIT_LABELS[label]}", dict(params)
+    if d.get('gate_type') == '1dsep':
+        b0, f = below.get('x'), pos.get('x')
+        if b0 is not None and b0 < SPANS_ZERO_BELOW and f is not None \
+                and f > REPLICATE_POSITIVE and evidence.get('reference'):
+            return {'x': (ag_core.ALGORITHM_REPLICATE,
+                          f"{100 * f:.0f}% of the parent drawn positive and {100 * b0:.1f}% below "
+                          "zero: its own events cannot place the threshold", {})}
+    chosen = _pick_fit(fit)
+    if chosen is not None:
+        out = {}
+        for axis, lab, agree in zip(axes, chosen, axis_agreements(fit, chosen)):
+            if lab is None:
+                continue
+            algo, params = FIT_CANDIDATES[lab]
+            tail, mix, mix_label = agree
 
-    if d.get('gate_type') == '2dsep':
-        if fit:
-            combo = max(fit, key=fit.get)
-            why = f"agreement {fit[combo]:.2f}; "
-            return {a: fitted(lab, why) for a, lab in zip(('x', 'y'), combo) if lab is not None}
-        return {a: r for a in ('x', 'y') if (r := by_rule(a)) is not None}
-    b0 = (evidence.get('below_zero') or {}).get('x')
-    if b0 is None:
-        r = by_rule('x')
-        return {'x': r} if r else {}
-    if b0 >= CENTRED_BELOW_ZERO and not (evidence.get('bimodal') or {}).get('x'):
-        return {'x': ('tail', f"{100 * b0:.0f}% of the parent below zero (centred on zero)", {})}
-    if b0 >= SPANS_ZERO_BELOW:
-        if fit:
-            combo = max(fit, key=fit.get)
-            return {'x': fitted(combo[0], f"{100 * b0:.0f}% of the parent below zero; agreement "
-                                          f"{fit[combo]:.2f}; ")}
-        r = by_rule('x')
-        return {'x': r} if r else {}
-    f = pos.get('x')
-    if f is not None and f > REPLICATE_POSITIVE and evidence.get('reference'):
-        return {'x': (ag_core.ALGORITHM_REPLICATE,
-                      f"{100 * f:.0f}% of the parent drawn positive and {100 * b0:.1f}% below "
-                      "zero: its own events cannot place the threshold", {})}
-    r = by_rule('x')
-    return {'x': r} if r else {}
+            def num(v):
+                return 'n/a' if v is None else f"{v:.2f}"
+            why = (f"tail unless a mixture agrees {MIXTURE_MARGIN:.2f} better" if lab == 'tail'
+                   else f"best fit: {FIT_LABELS[lab]}")
+            out[axis] = (algo, f"agreement with the shapes as drawn: tail {num(tail)}, "
+                               f"{FIT_LABELS[mix_label or 'mixture']} {num(mix)}; {why}",
+                         dict(params))
+        return out
+    return {a: r for a in axes if (r := by_rule(a)) is not None}
 
 
 def reference_algorithm(evidence: dict) -> str:
@@ -1100,11 +1315,14 @@ def proposed_definition(gate_def: dict, recommendation: str | None = None,
     evidence drops an axis, with the proposed algorithms (an axis chosen by
     hand keeps its choice), a default reference population for a proposed
     replicate axis without a source (marked 'default', to be confirmed),
-    and the debris side for a scatter shape drawn on the debris. A gate no
-    longer imported is returned as it is (a copy)."""
+    the debris side for a scatter shape drawn on the debris, and a single
+    scatter shape that cuts elsewhere as a threshold gate (see
+    scatter_threshold). A gate no longer imported is returned as it is (a
+    copy)."""
     if gate_def.get('algorithm') != ag_core.ALGORITHM_IMPORTED:
         return deepcopy(gate_def)
     evidence = evidence or {}
+    gate_def = _scatter_source(gate_def, evidence)
     base = gate_def
     if evidence.get('drop_axis') and gate_def.get('gate_type') == '2dsep':
         try:
