@@ -1206,6 +1206,27 @@ def test_lasso_kernel_agrees_with_the_numpy_lasso():
     assert np.allclose(kernel_fit, numpy_fit, atol=1e-9) and np.allclose(kernel_share, numpy_share, atol=1e-9)
 
 
+def test_event_trust_holds_a_row_part_of_the_way_and_weights_a_source_by_its_events():
+    truth, names, unstained, stained = coexpressed_experiment(n=40_000)
+    wrong = truth.copy()
+    wrong[4] = fmc._normalise_rows((truth[4] + 0.08 * truth[5])[None, :])[0]
+    moved = {}
+    for k in (0.0, 285.0, 20_000.0):
+        res = _rounds(wrong, names, unstained, stained, truth, row_event_trust=k)
+        moved[k] = fmc.row_angle(wrong, res.spectra)[4]
+        trust = next(e for e in res.signature_log if e['index'] == 4).get('event_trust')
+        assert (trust is None) if k == 0 else 0.0 < trust < 1.0
+    assert moved[0.0] > moved[285.0] > moved[20_000.0] > 0.0
+    assert moved[285.0] > 0.8 * moved[0.0] and moved[20_000.0] < 0.6 * moved[0.0]
+    with pytest.raises(ValueError, match='event trust'):
+        fmc.FixSettings(row_event_trust=-1.0) and _rounds(wrong, names, unstained, stained, truth, row_event_trust=-1.0)
+
+    res = run(wrong, names, unstained, stained, fmc.FixSettings(source_event_trust=125.0), truth)
+    for row in res.source_log:
+        expected = row['excess_events'] / (row['excess_events'] + 125.0) if row['excess_events'] >= 200 else 0.0
+        assert row['source_weight'] == pytest.approx(0.0 if row['fixed'] else expected)
+
+
 def test_mode_polish_does_not_jump_when_a_few_events_leave_the_sample():
     rng = np.random.default_rng(5)
     jumps, moves = [], []

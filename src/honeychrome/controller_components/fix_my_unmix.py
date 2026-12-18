@@ -507,6 +507,19 @@ class FixSettings:
     fold is scored by the out-of-span part measured on the other folds,
     with the back-solved row and the replication weight of all the events.
 
+    ``row_event_trust`` and ``source_event_trust`` are 0 (off). Each is the
+    ``k`` of a trust ``n / (n + k)`` in a number of events ``n``: the
+    control spectrum counts as ``k`` events of evidence, and the events
+    get the share they add to it (0.80 of the trust at 500 events with
+    ``k`` of 125, 0.64 with 285). With ``row_event_trust`` the damped
+    rounds of ``smooth_fix`` hold a row at its start spectrum plus that
+    trust times the correction the rounds have averaged, ``n`` being the
+    row's own events in phase two (mean over the rounds that moved it);
+    without it a row with enough events for phase two is corrected whole.
+    With ``source_event_trust`` the trust is a source's weight in phase
+    one from ``source_events_low`` excess events up (none below), in the
+    place of the ramp from ``source_events_low`` to ``source_events_high``.
+
     ``mode_polish`` is off. The negativity boundary of each fluorophore
     (``negative_bound``) and the lines of phase one are placed at a
     half-sample mode, which keeps the densest half of the values again
@@ -688,6 +701,8 @@ class FixSettings:
     glasso_share: bool = True               # lasso agreement scaled by the share of the lasso's fits that keep the pair
     glasso_size_ramp: bool = False          # glasso_share: the lasso's size cut (glasso_tolerance) is a ramp on the share
     mode_polish: bool = False               # modes (negativity boundaries, lines) are peaks of a smoothed density
+    row_event_trust: float = 0.0            # 0: off; else k of the trust n / (n + k) in a row's own events (smooth_fix)
+    source_event_trust: float = 0.0         # 0: off; else k of the same trust as a source's weight in phase one
     eligibility_ramp: bool = True           # a pair's coverage, rise and span tests are ramps about their cuts
     eligibility_low: float = 0.5            # eligibility_ramp: no trust at this multiple of a cut
     eligibility_high: float = 2.0           # eligibility_ramp: full trust from this multiple
@@ -2501,6 +2516,8 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('The negative tail must lie between 0 and 0.5.')
     if not (0.5 < s.unstained_threshold < 1.0 and 0.5 < s.lower_unstained_threshold < 1.0):
         raise ValueError('The unstained quantiles must lie between 0.5 and 1.')
+    if s.row_event_trust < 0 or s.source_event_trust < 0:
+        raise ValueError('An event trust is 0 (off) or a positive number of events.')
     if not set(s.plausibility_ramp_parts) <= {'projection', 'trial', 'step'}:
         raise ValueError("plausibility_ramp_parts may hold 'projection', 'trial' and 'step'.")
     if s.plausibility_ramp != 0 and not s.plausibility_ramp > 1.0:
@@ -2537,7 +2554,8 @@ def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, sprea
     ``n_events`` (default ``len(u)``; the whole sample when ``u`` is a
     stratified subsample, which keeps small populations whole). The weight
     rises smoothly from 0 at ``source_events_low`` excess events to 1 at
-    ``source_events_high``.
+    ``source_events_high``; with ``source_event_trust`` (``k``) it is
+    ``excess / (excess + k)`` from ``source_events_low`` up and 0 below.
 
     Returns ``t_clear`` (n, F) per-event boundaries, ``bound`` (F,), per
     source ``n_clear``, ``baseline``, ``excess`` and ``weight``, and each
@@ -2566,8 +2584,12 @@ def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, sprea
     n_clear = clear.sum(axis=0)
     baseline = clear0.mean(axis=0) * n_events
     excess = n_clear - baseline
+    if s.source_event_trust > 0:
+        weight = np.where(excess >= s.source_events_low, excess / (excess + s.source_event_trust), 0.0)
+    else:
+        weight = smoothstep(excess, s.source_events_low, s.source_events_high)
     return {'t_clear': t_clear, 'bound': bound, 'n_clear': n_clear, 'baseline': baseline, 'excess': excess,
-            'weight': smoothstep(excess, s.source_events_low, s.source_events_high), 'dominant': dominant}
+            'weight': weight, 'dominant': dominant}
 
 
 def _pair_checks_kernel(u_t: np.ndarray, t_clear_t: np.ndarray, dominant: np.ndarray | None, candidates: list,
@@ -3760,11 +3782,18 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
     unbounded = set()                       # rows adopted as a parent-fraction row, which the bounds do not apply to
     majority_taken = set()                  # tandems whose majority line a round has taken
     steps_taken = np.zeros(start.shape[0], dtype=int)
+    # row_event_trust: `current` is the correction the rounds have averaged, and `given` (what a round starts
+    # from, and the result) holds each row at its start plus its trust times that correction
+    trusting = s.row_event_trust > 0 and not consensus
+    given = current
+    events_seen = np.zeros(start.shape[0])
+    whole_rows = set()
+    row_trust = np.ones(start.shape[0])
     for r in range(int(rounds)):
         say(f'Round {r + 1} of {rounds}')
         keep = np.arange(n_stained) if n_keep >= n_stained else np.sort(rng.choice(n_stained, n_keep, replace=False))
         # consensus: every round is an independent run from the start on its own events
-        unstained, stained, background = project(start if consensus else current, keep)
+        unstained, stained, background = project(start if consensus else given, keep)
         s_round = FixSettings(**{**asdict(s), 'seed': s.seed + r})
         box_ramp = 0.0
         if s.relax_from and r + 1 >= int(s.relax_from):
@@ -3774,17 +3803,17 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
                 # the box these settings lift stays as a ramp
                 s_round.plausibility_ratio = s.plausibility_ratio
                 box_ramp = float(s.plausibility_ramp)
-        result = fix_my_unmix(start if consensus else current, fluor_names, unstained, stained, background, s_round,
+        result = fix_my_unmix(start if consensus else given, fluor_names, unstained, stained, background, s_round,
                               progress=lambda t, r=r: say(f'Round {r + 1}: {t}'),
                               **{'reference_spectra': start, 'majority_taken': majority_taken,
                                  'box_ramp': box_ramp, **kwargs})
-        moved = row_angle(current, result.spectra)
+        moved = row_angle(given, result.spectra)
         if consensus:
             round_rows.append(result.spectra.copy())
             round_accepted.append(result.accepted.copy())
         else:
             # only the rows this round changed take a step, so the others stay exactly as they were
-            step = np.any(result.spectra != current, axis=1)
+            step = np.any(result.spectra != given, axis=1)
             size = (1.0 / (steps_taken[step] + 1))[:, None] if s.smooth_step == 'row' else 1.0 / (r + 1)
             current[step] = _normalise_rows(current[step] + (result.spectra[step] - current[step]) * size)
             steps_taken[step] += 1
@@ -3799,6 +3828,18 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
                     if f not in unbounded:
                         current[f] = clip_to_plausible(current[f], reference[f], allow[f], s.plausibility_reset,
                                                        box_ramp)[0]
+            if trusting:
+                clear = {e['source']: e['clear_events'] for e in result.source_log}
+                for e in result.signature_log:
+                    if step[e['index']]:
+                        own = e.get('n_events')
+                        events_seen[e['index']] += own if own is not None and np.isfinite(own) \
+                            else clear.get(e['fluorophore'], 0)
+                whole_rows.update(whole)
+                seen = events_seen / np.maximum(steps_taken, 1)
+                row_trust = np.where(steps_taken > 0, seen / (seen + s.row_event_trust), 1.0)
+                row_trust[sorted(whole_rows)] = 1.0     # a row taken whole from a tandem's majority line stays whole
+                given = _normalise_rows(start + row_trust[:, None] * (current - start))
         log.append({'round': r + 1, 'n_events': int(len(keep)), 'stop_reason': result.settings['stop_reason'],
                     'iterations': len(result.convergence_log),
                     'accepted': [result.fluor_names[i] for i in np.flatnonzero(result.accepted)],
@@ -3826,6 +3867,8 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
     moved = np.any(current != start, axis=1)
     for entry in result.signature_log:
         f = entry['index']
+        if trusting:
+            entry['event_trust'] = float(row_trust[f]) if steps_taken[f] else np.nan
         k = sum(result.fluor_names[f] in r['accepted'] for r in log)
         entry['rounds_accepted'] = k
         if f in agreement:
@@ -3837,6 +3880,7 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
             entry['accepted'] = False
             entry['reason'] = 'rounds.disagree'
     result.spectra_start = start
+    current = given
     result.spectra = current
     result.smooth_log = log
     result.settings = {**result.settings, 'smooth_rounds': int(rounds), 'smooth_fraction': float(fraction),
