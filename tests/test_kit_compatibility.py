@@ -42,6 +42,9 @@ VERSIONS = sorted(p.stem.removeprefix('honeychrome_').replace('_', '.') for p in
 @pytest.fixture(autouse=True)
 def _shipped_configuration(monkeypatch):
     results.use_shipped_configuration(monkeypatch.setattr)
+    controllers = results.keep_controllers(monkeypatch.setattr)
+    yield
+    results.wait_until_idle(controllers)
 
 
 def _by_channel(names, columns):

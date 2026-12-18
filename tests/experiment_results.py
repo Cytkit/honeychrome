@@ -8,14 +8,18 @@ test_kit_compatibility.py are made by running the release that saved them.
 """
 
 import math
+import time
 
 import numpy as np
+import shiboken6
+from PySide6.QtCore import QCoreApplication
 
 import honeychrome.controller as controller_module
 import honeychrome.settings as hc_settings
 
 RTOL = ATOL = 1e-9
 STATISTICS = ('n_events_gate', 'p_gate_parent', 'intensity', 'rCV')
+CONTROLLER_THREADS = ('_envelope_thread', '_method_thread')
 
 
 def use_shipped_configuration(set_attribute=setattr):
@@ -30,6 +34,48 @@ def use_shipped_configuration(set_attribute=setattr):
     for name, value in shipped.items():
         set_attribute(hc_settings, name, value)
     set_attribute(controller_module, 'add_recent_file', lambda path: None)
+
+
+def keep_controllers(set_attribute):
+    """Keep every Controller made from now on, for wait_until_idle.
+
+    With a QApplication, as in a full test run, a controller builds AF envelopes and
+    runs some unmixing methods in its own QThreads, and Qt aborts the process when a
+    QThread is deleted while it runs. A test must not drop a controller before then.
+    """
+    controllers = []
+    init = controller_module.Controller.__init__
+
+    def keep(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        controllers.append(self)
+
+    set_attribute(controller_module.Controller, '__init__', keep)
+    return controllers
+
+
+def wait_until_idle(controllers, timeout=120):
+    """Let the QThreads of *controllers* finish, delivering their queued signals."""
+    app = QCoreApplication.instance()
+    if app is None:
+        return
+    deadline = time.monotonic() + timeout
+    seen = []   # held until each has ended: finished is emitted while the thread still runs
+    for controller in controllers:
+        while True:
+            app.processEvents()
+            running = [t for t in (getattr(controller, name, None) for name in CONTROLLER_THREADS) if t is not None]
+            seen += [t for t in running if not any(t is s for s in seen)]
+            if not running:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError(f'controller threads still running after {timeout} s')
+            for thread in running:
+                thread.wait(50)
+    for thread in seen:
+        if shiboken6.isValid(thread):
+            thread.wait()
+    controllers.clear()
 
 
 def plain(value):

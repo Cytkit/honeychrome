@@ -64,6 +64,9 @@ VOLATILE_KEYWORDS = {'DATE', 'BTIM', 'ETIM', 'LAST_MODIFIED', 'LAST_MODIFIER', '
 @pytest.fixture(autouse=True)
 def _shipped_configuration(monkeypatch):
     results.use_shipped_configuration(monkeypatch.setattr)
+    controllers = results.keep_controllers(monkeypatch.setattr)
+    yield
+    results.wait_until_idle(controllers)
 
 
 def _text_keywords(path):
