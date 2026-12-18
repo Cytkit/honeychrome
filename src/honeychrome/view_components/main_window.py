@@ -772,12 +772,11 @@ class MainWindow(QMainWindow):
             self.settings.setValue("main_splitter_state", self.splitter.saveState())
         self.settings.setValue("raw_splitter_state", self.raw_splitter.saveState())
         self.settings.setValue("unmixed_splitter_state", self.unmixed_splitter.saveState())
-        """Save window geometry and maximized state to QSettings."""
-        if self.isMaximized():
-            self.settings.setValue("window/maximized", True)
-        else:
-            self.settings.setValue("window/maximized", False)
-            self.settings.setValue("window/geometry", self.saveGeometry())
+        # Window geometry (normal size and position, and the screen it is on), and
+        # whether the window is maximised or full screen.
+        self.settings.setValue("window/maximized", self.isMaximized())
+        self.settings.setValue("window/full_screen", self.isFullScreen())
+        self.settings.setValue("window/geometry", self.saveGeometry())
         self.settings.sync()
 
     def restore_state(self):
@@ -790,16 +789,17 @@ class MainWindow(QMainWindow):
             self.raw_splitter.restoreState(raw_state)
         if unmixed_state is not None:
             self.unmixed_splitter.restoreState(unmixed_state)
-        """Restore window geometry and maximized state from QSettings."""
+        # Restore the geometry first, so a maximised or full-screen window opens on its screen.
         maximized = self.settings.value("window/maximized", False, type=bool)
+        full_screen = self.settings.value("window/full_screen", False, type=bool)
         geometry = self.settings.value("window/geometry")
 
-        if geometry is not None:
-            self.restoreGeometry(QByteArray(geometry))
-        else:
+        if geometry is None or not self.restoreGeometry(QByteArray(geometry)):
             self.resize(1000, 600)
 
-        if maximized:
+        if full_screen:
+            self.showFullScreen()
+        elif maximized:
             self.showMaximized()
         else:
             self.showNormal()

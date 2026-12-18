@@ -1,7 +1,7 @@
 from PySide6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, QRadioButton, QButtonGroup, QLineEdit,
                                QLabel, QPushButton, QDialogButtonBox, QCheckBox)
 from PySide6.QtGui import QRegularExpressionValidator, QDesktopServices
-from PySide6.QtCore import QRegularExpression, Qt, QUrl, QThread
+from PySide6.QtCore import QRegularExpression, Qt, QUrl, QThread, QRect
 import sys
 
 from honeychrome.controller_components.functions import get_all_subfolders_recursive
@@ -25,7 +25,6 @@ class ImportFCSFilesWidget(QDialog):
         layout = QVBoxLayout(self)
 
         if failed_to_load_sample_warning:
-            self.setGeometry(200, 200, 450, 200)
             label = QLabel('''
             <p><b>Warning: sample channels (names and ranges) do not match the experiment configuration.</b></p>
             <p>Does this sample belong with the others? If so, update the experiment configuration below. If not, delete this sample.</p>
@@ -37,7 +36,6 @@ class ImportFCSFilesWidget(QDialog):
             layout.addStretch()
 
         else:
-            self.setGeometry(200, 200, 900, 700)
             part_oneA_label = QLabel('''
             <h2>To import FCS files, you have two options.</h2>
             <h4>Option A: Copy/Move FCS Files</h4>
@@ -102,6 +100,30 @@ class ImportFCSFilesWidget(QDialog):
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_submit.clicked.connect(self.submit)
         guard_while_busy(self.controller, self.btn_submit)
+
+        if failed_to_load_sample_warning:
+            self._place_over_parent(450, 200)
+        else:
+            self._place_over_parent(900, 700)
+
+    def _place_over_parent(self, width, height):
+        """Size the dialog to width x height, shrunk where needed to fit the usable area
+        of the screen the main window is on (which excludes the menu bar and the Dock or
+        taskbar), and centre it over the main window, kept wholly inside that area."""
+        title_bar = 40  # room for the window frame, which is not part of the dialog's size
+        margin = 20
+        parent = self.parentWidget()
+        screen = parent.screen() if parent is not None else QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        width = min(width, area.width() - 2 * margin)
+        height = min(height, area.height() - 2 * margin - title_bar)
+        self.resize(width, height)
+
+        rect = QRect(0, 0, width, height + title_bar)
+        rect.moveCenter(parent.frameGeometry().center() if parent is not None else area.center())
+        x = max(area.left() + margin, min(rect.left(), area.right() - margin - rect.width()))
+        y = max(area.top() + margin, min(rect.top(), area.bottom() - margin - rect.height()))
+        self.move(x, y)
 
     def submit(self):
         if self.thread is not None:

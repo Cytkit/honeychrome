@@ -229,6 +229,10 @@ class View(QObject):
             else:
                 self.controller.load_experiment(experiment_file)
 
+            # The new window takes the size, screen and maximised/full-screen state of the
+            # one it replaces (saved now, since that window saves its state only on closing).
+            if isinstance(self.current_window, MainWindow) and isValid(self.current_window):
+                self.current_window.save_state()
             self.main_window = MainWindow(bus=self.bus, controller=self.controller, is_dark=self.is_dark)
             self.main_window.restore_state()
             if self.controller.cleaned_events:
@@ -321,8 +325,18 @@ class View(QObject):
 
 
     @Slot(str)
-    def popup_message(self, message):
-        QMessageBox.information(self.main_window, "Honeychrome by Cytkit", f"{message}")
+    def popup_message(self, message, deferrals=0):
+        # Opened as warning_message opens warnings: after a running job has finished,
+        # window-modal and attached to the main window (a sheet on macOS), so it
+        # appears over Honeychrome on whichever screen the main window is on.
+        if QApplication.overrideCursor() is not None and deferrals < 100:
+            QTimer.singleShot(100, lambda: self.popup_message(message, deferrals + 1))
+            return
+        box = QMessageBox(QMessageBox.Information, "Honeychrome by Cytkit", f"{message}", QMessageBox.Ok,
+                          self.main_window)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setWindowModality(Qt.WindowModal)
+        box.open()
 
     @Slot(str)
     def warning_message(self, message, deferrals=0):
