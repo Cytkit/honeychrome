@@ -138,7 +138,7 @@ def input_fingerprint(state, samples: list[str], design: dict, library_sha: str,
             'contrast_mode', 'reference_group', 'use_stats_parent', 'exclude_gating_markers',
             'min_marker_events', 'min_parent_events', 'fsea_species', 'fsea_anchor', 'fsea_feature_types',
             'fsea_marker_readout', 'fsea_rank_metric', 'fsea_n_perm', 'fsea_seed',
-            'fsea_min_set_size', 'fsea_overrides')},
+            'fsea_min_set_size', 'fsea_min_relabelings', 'pairing_mode', 'fsea_overrides')},
     }
     return hashlib.sha256(json.dumps(ag_core.to_jsonable(payload), sort_keys=True, default=str)
                           .encode('utf-8')).hexdigest()
@@ -345,10 +345,20 @@ class EnrichmentTab(QWidget):
         self.sb_min_set.setRange(3, 100)
         self.sb_min_set.setToolTip("States with fewer distinct matched features are not tested.")
         self.sb_min_set.valueChanged.connect(self._on_run_settings_changed)
+        self.sb_min_relabel = block_wheel(QSpinBox())
+        self.sb_min_relabel.setRange(2, ag_fsea.MAX_N_PERM)
+        self.sb_min_relabel.setToolTip(
+            "With the individual as a random effect (several samples per mouse or donor), the "
+            "group labels move individual by individual, and few individuals give few distinct "
+            "labellings (5 against 3 mice: 56). A comparison with fewer is not tested; the "
+            "smallest p-value it can reach is about one over their number. 100 lets a p-value "
+            "reach 0.01.")
+        self.sb_min_relabel.valueChanged.connect(self._on_run_settings_changed)
         form.addRow("Ranking statistic:", self.cb_metric)
         form.addRow("Permutations:", self.sb_perm)
         form.addRow("Random seed:", self.sb_seed)
         form.addRow("Minimum matched features:", self.sb_min_set)
+        form.addRow("Least distinct labellings:", self.sb_min_relabel)
         self.chk_coherence = QCheckBox("Coherence and state network")
         self.chk_coherence.setToolTip(
             "Also ask, within each group, whether each state's features rise and fall together "
@@ -486,6 +496,7 @@ class EnrichmentTab(QWidget):
             self.sb_perm.setValue(int(st.fsea_n_perm))
             self.sb_seed.setValue(int(st.fsea_seed))
             self.sb_min_set.setValue(int(st.fsea_min_set_size))
+            self.sb_min_relabel.setValue(int(st.fsea_min_relabelings))
             self.chk_coherence.setChecked(bool(st.coherence_on))
             self.chk_background.setChecked(bool(st.coherence_background))
             self.sb_reliability.setValue(float(st.coherence_min_reliability))
@@ -650,7 +661,9 @@ class EnrichmentTab(QWidget):
         try:
             plans, blocked, _used = ag_fsea.comparison_plans(
                 samples, design['groups'], group_order=list(st.group_names),
-                contrast_mode=st.contrast_mode, reference=st.reference_group)
+                contrast_mode=st.contrast_mode, reference=st.reference_group,
+                pairing=design['pairing'], pairing_mode=st.pairing_mode)
+            plans = ag_fsea.enough_relabellings(plans, blocked, int(st.fsea_min_relabelings))
         except Exception as exc:
             plans, blocked = [], [{'reason': str(exc)}]
         if plans:
@@ -751,6 +764,7 @@ class EnrichmentTab(QWidget):
         st.fsea_n_perm = int(self.sb_perm.value())
         st.fsea_seed = int(self.sb_seed.value())
         st.fsea_min_set_size = int(self.sb_min_set.value())
+        st.fsea_min_relabelings = int(self.sb_min_relabel.value())
         st.coherence_on = self.chk_coherence.isChecked()
         st.coherence_background = self.chk_background.isChecked()
         st.coherence_min_reliability = float(self.sb_reliability.value())
@@ -917,7 +931,8 @@ class EnrichmentTab(QWidget):
             group_order=list(st.group_names), contrast_mode=st.contrast_mode,
             reference=st.reference_group, pairing=design['pairing'],
             covariates=design['covariates'], numeric_covariates=design['numeric'],
-            rank_metric=st.fsea_rank_metric, n_perm=int(st.fsea_n_perm), seed=int(st.fsea_seed))
+            rank_metric=st.fsea_rank_metric, n_perm=int(st.fsea_n_perm), seed=int(st.fsea_seed),
+            pairing_mode=st.pairing_mode, min_relabelings=int(st.fsea_min_relabelings))
         trend = self._trend()
         fingerprint = input_fingerprint(st, samples, design, self._library_sha, trend)
         groups = design['groups']
@@ -925,7 +940,7 @@ class EnrichmentTab(QWidget):
             samples, design = trend['samples'], trend['design']
             summaries = {k: st.summaries[k] for k in samples}
             groups = design['groups']
-            for key in ('group_order', 'contrast_mode', 'reference'):
+            for key in ('group_order', 'contrast_mode', 'reference', 'pairing_mode', 'min_relabelings'):
                 kwargs.pop(key)
             kwargs.update(pairing=design['pairing'], covariates=design['covariates'],
                           numeric_covariates=design['numeric'])

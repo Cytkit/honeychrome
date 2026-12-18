@@ -540,6 +540,7 @@ class GatingRunState:
     fsea_n_perm: int = ag_fsea.DEFAULT_N_PERM
     fsea_seed: int = ag_fsea.DEFAULT_SEED
     fsea_min_set_size: int = ag_fsea.MIN_SET_SIZE
+    fsea_min_relabelings: int = ag_fsea.DEFAULT_MIN_RELABELINGS
     fsea_overrides: dict = field(default_factory=dict)
     coherence_on: bool = True
     coherence_background: bool = True
@@ -594,7 +595,7 @@ _PERSISTED_FIELDS = (
     'report_populations', 'pop_filter', 'pop_values',
     'fsea_library_path', 'fsea_species', 'fsea_anchor', 'fsea_feature_types',
     'fsea_marker_readout', 'fsea_rank_metric', 'fsea_n_perm', 'fsea_seed', 'fsea_min_set_size',
-    'fsea_overrides', 'coherence_on', 'coherence_background', 'coherence_min_reliability',
+    'fsea_min_relabelings', 'fsea_overrides', 'coherence_on', 'coherence_background', 'coherence_min_reliability',
 )
 
 

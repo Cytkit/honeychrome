@@ -1266,7 +1266,13 @@ ranking, with the DOWN members negated. ES above zero means the state is
 feature refitted to give the null distribution, which keeps the correlation
 between features. Samples of other groups keep their labels. With pairing or
 covariates, the residuals of the model without the group terms are permuted
-(within pairs) [3].</li>
+(within pairs) [3]. With the individual as a random effect (<i>Individual
+effect</i>: several samples per mouse, each mouse in one group), each feature
+is fitted with the correlation between a mouse's samples and the labels move
+mouse by mouse. Few mice give few distinct labellings (5 against 3: 56); a
+comparison with fewer than <i>Least distinct labellings</i> (100 by default)
+is not tested, since its p-value cannot go below about one over their
+number. Coherence does not use the random individual effect.</li>
 <li>NES is the ES divided by the mean null ES of the same sign. p is never
 zero [4]. FDR is Benjamini–Hochberg over the states of a comparison, and
 FWER is the chance that the largest null NES of any state reaches the
