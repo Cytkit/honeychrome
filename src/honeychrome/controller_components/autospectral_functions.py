@@ -371,17 +371,18 @@ def fit_null_variance(position: np.ndarray, k0: np.ndarray, extra: np.ndarray | 
     values (position, (n, n_fluors)) and their AF abundance (k0, (n,)), as
     positivity_null_variance describes. ``extra`` (n, n_fluors), when given,
     is variance each event already carries from another source (the spillover
-    spread at its own values); its mean in each bin is taken off the bin's
-    variance first, so the two are not counted twice. Returns (3, n_fluors).
+    spread at its own values). Each bin's null variance v is then the value at
+    which position / sqrt(v + extra) has a robust SD of 1, as the positivity
+    score computes z, so the two are not counted twice; the extra variance
+    of a few events, however large, cannot drive v to zero for the others.
+    Returns (3, n_fluors).
     """
     from scipy.optimize import nnls
 
     position = np.asarray(position, dtype=np.float64)
     k0 = np.asarray(k0, dtype=np.float64)
     extra = None if extra is None else np.asarray(extra, dtype=np.float64)
-    overall = _robust_var(position)
-    if extra is not None:
-        overall = np.maximum(overall - extra.mean(axis=0), _VAR_FLOOR)
+    overall = _robust_var(position) if extra is None else _null_given_extra(position, extra)
     n_fluors = position.shape[1]
     coef = np.zeros((3, n_fluors))
     coef[0] = overall
@@ -394,10 +395,8 @@ def fit_null_variance(position: np.ndarray, k0: np.ndarray, extra: np.ndarray | 
             sel = which == i
             if sel.sum() >= NULL_VAR_MIN_BIN_EVENTS:
                 centres.append(k0[sel].mean())
-                variance = _robust_var(position[sel])
-                if extra is not None:
-                    variance = variance - extra[sel].mean(axis=0)
-                variances.append(variance)
+                variances.append(_robust_var(position[sel]) if extra is None
+                                 else _null_given_extra(position[sel], extra[sel]))
         if len(centres) >= 4:
             centres, variances = np.array(centres), np.array(variances)
             scale = np.array([1.0, max(centres.max(), 1e-12), max(centres.max(), 1e-12) ** 2])
@@ -407,6 +406,25 @@ def fit_null_variance(position: np.ndarray, k0: np.ndarray, extra: np.ndarray | 
                 coef[:, f] = nnls(design / v[:, np.newaxis], np.ones_like(v))[0] / scale
     coef[0] = np.maximum(coef[0], NULL_VAR_FLOOR * overall)
     return coef
+
+
+def _null_given_extra(position: np.ndarray, extra: np.ndarray, steps: int = 48) -> np.ndarray:
+    """
+    Per column, the variance v at which position / sqrt(v + extra) has a
+    robust SD (normalised MAD about its median) of 1. The robust SD falls as
+    v grows; at v = the column's own robust variance it is at most 1, so v is
+    found by bisection on the log scale between that and a millionth of it.
+    """
+    upper = np.maximum(_robust_var(position), _VAR_FLOOR)
+    lo = np.log(upper * 1e-6)
+    hi = np.log(upper)
+    for _ in range(steps):
+        mid = 0.5 * (lo + hi)
+        z = position / np.sqrt(np.exp(mid)[None, :] + extra)
+        wide = _robust_var(z) > 1.0
+        lo = np.where(wide, mid, lo)
+        hi = np.where(wide, hi, mid)
+    return np.exp(0.5 * (lo + hi))
 
 
 def _envelope_entry(sample: np.ndarray, fluor_names, fluor_spectra: np.ndarray,
