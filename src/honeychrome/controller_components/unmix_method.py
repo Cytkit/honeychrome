@@ -803,6 +803,64 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
     raise ValueError(f'unmix_fluorescence: unknown method {method}')
 
 
+_null_var_cache: dict = {}
+
+
+def noise_model_null_variance(state: MethodState, af, sample_key=None, spread: np.ndarray | None = None):
+    """
+    The null variance (3, F) of a sample's AF library's mean row as the noise
+    model unmixes it, for the positivity score: c0 + c1 k + c2 k^2 in the AF
+    abundance k, fitted as ``autospectral_functions.positivity_null_variance``
+    fits it, but on the library's stored unstained subsample unmixed by M2pg
+    exactly as *sample_key* is (its spectra set, AF library and settled
+    spread). The stored null variance is fitted on an unweighted projection
+    of the same events, which leaves the negatives wider than M2pg does.
+    *spread* is the spillover spread the score adds per event; its share of
+    the unstained events' variance is taken off before the fit.
+
+    The subsample is unmixed without the sample's noise-aware AF posterior
+    (a posterior belongs to one sample), so its AF abundance is the clamped
+    one. None when the sample is not unmixed by M2pg or its library has no
+    stored unstained subsample.
+    """
+    if state is None or af is None or not state.experiment_dir:
+        return None
+    if state.effective_method(af, sample_key) != M2PG:
+        return None
+    envelope = (af.precomputed or {}).get('envelope') or {}
+    name = str(envelope.get('unstained_file') or '')
+    if not name:
+        return None
+    from honeychrome.controller_components.autospectral_functions import AF_SUBDIR, fit_null_variance
+
+    path = Path(state.experiment_dir) / AF_SUBDIR / name
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    set_id = state.set_for(sample_key)
+    key = digest(str(path), stamp, state.fingerprint, set_id or '', np.asarray(af.spectra, dtype=np.float64),
+                 None if spread is None else np.asarray(spread, dtype=np.float64))
+    if key not in _null_var_cache:
+        try:
+            raw = np.load(path).astype(np.float64)
+        except (OSError, ValueError) as exc:
+            logger.warning('Positivity: the unstained subsample %s could not be read (%s).', path, exc)
+            return None
+        if raw.shape[1] != np.asarray(af.spectra).shape[1]:
+            return None
+        out = unmix_fluorescence(raw, state, replace(af, posterior=None), sample_key, method=M2PG)
+        n_fluors = len(state.fluor_names)
+        position = np.asarray(out['unmixed'], dtype=np.float64)[:, :n_fluors]
+        extra = None
+        if spread is not None and np.any(spread):
+            extra = np.maximum(position, 0.0) @ np.asarray(spread, dtype=np.float64)
+        if len(_null_var_cache) > 64:
+            _null_var_cache.clear()
+        _null_var_cache[key] = fit_null_variance(position, np.asarray(out['af_scale'], dtype=np.float64), extra)
+    return _null_var_cache[key]
+
+
 def assemble(raw_event_data, transfer_matrix, settings, fl_result: dict, spillover=None, af=None) -> dict:
     """Full unmixed array from a fluorescence result; ``af_idx`` returned 1-based (0 = no AF)."""
     from honeychrome.controller_components import gls_unmix as gu

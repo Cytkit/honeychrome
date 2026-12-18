@@ -361,10 +361,27 @@ def positivity_null_variance(unstained_raw: np.ndarray, fluor_spectra: np.ndarra
     usable bins the variance is the overall MAD squared; c0 is floored at
     NULL_VAR_FLOOR times that. Returns (3, n_fluors): c0, c1, c2.
     """
+    position, k0 = mean_af_position(unstained_raw, fluor_spectra, af_spectra)
+    return fit_null_variance(position, k0)
+
+
+def fit_null_variance(position: np.ndarray, k0: np.ndarray, extra: np.ndarray | None = None) -> np.ndarray:
+    """
+    c0 + c1 k + c2 k^2 per fluorophore from unstained events' fluorophore
+    values (position, (n, n_fluors)) and their AF abundance (k0, (n,)), as
+    positivity_null_variance describes. ``extra`` (n, n_fluors), when given,
+    is variance each event already carries from another source (the spillover
+    spread at its own values); its mean in each bin is taken off the bin's
+    variance first, so the two are not counted twice. Returns (3, n_fluors).
+    """
     from scipy.optimize import nnls
 
-    position, k0 = mean_af_position(unstained_raw, fluor_spectra, af_spectra)
+    position = np.asarray(position, dtype=np.float64)
+    k0 = np.asarray(k0, dtype=np.float64)
+    extra = None if extra is None else np.asarray(extra, dtype=np.float64)
     overall = _robust_var(position)
+    if extra is not None:
+        overall = np.maximum(overall - extra.mean(axis=0), _VAR_FLOOR)
     n_fluors = position.shape[1]
     coef = np.zeros((3, n_fluors))
     coef[0] = overall
@@ -377,7 +394,10 @@ def positivity_null_variance(unstained_raw: np.ndarray, fluor_spectra: np.ndarra
             sel = which == i
             if sel.sum() >= NULL_VAR_MIN_BIN_EVENTS:
                 centres.append(k0[sel].mean())
-                variances.append(_robust_var(position[sel]))
+                variance = _robust_var(position[sel])
+                if extra is not None:
+                    variance = variance - extra[sel].mean(axis=0)
+                variances.append(variance)
         if len(centres) >= 4:
             centres, variances = np.array(centres), np.array(variances)
             scale = np.array([1.0, max(centres.max(), 1e-12), max(centres.max(), 1e-12) ** 2])
@@ -515,6 +535,7 @@ def build_runtime_envelope(entry: dict, spread_entry: dict | None, fluor_names,
     return {
         'null_var': np.asarray(entry['null_var'], dtype=np.float64)[np.newaxis],
         'spread': spread,
+        'unstained_file': str(entry.get('unstained_file') or ''),
         'mean_rows': np.array([0], dtype=np.intp),
         'ceiling': float(ceiling),
         'saturated_frac': ENVELOPE_SATURATED_FRAC,
