@@ -15,7 +15,7 @@ from honeychrome.settings import (colourmap_choice, graphics_export_formats, his
                       use_dummy_instrument, magnitude_ceilings, magnitude_ceiling, raw_settings, unmixed_settings, experiments_folder,
                       magnitude_ceilings_int, spectral_positive_gate_percent, spectral_negative_gate_percent, report_include_raw, report_include_unmixed, report_include_process, send_debug_data, detailed_log,
                       heatmap_colourmap_name, heatmap_colourmap_choice, spectral_cleaning_n_candidates, spectral_cleaning_n_spectral,
-                      spectral_cleaning_refine, spectral_cleaning_positive_fit, auto_clean_controls, unmixing_cache_gb,
+                      spectral_cleaning_refine, spectral_cleaning_unmixed_refinement, auto_clean_controls, unmixing_cache_gb,
                       sample_name_separators)
 import honeychrome.settings as settings
 from honeychrome.controller_components import experiment_paths
@@ -356,13 +356,14 @@ class AppConfigDialog(QDialog):
             'After cleaning, re-measure each spectrum on the whole gated population of its control and '
             'check the full panel for residual spillover (robust fit).')
 
-        self.spectral_cleaning_positive_fit_cb = QCheckBox()
-        form.addRow("Control cleaning: re-measure spectra on the positives with an offset:", self.spectral_cleaning_positive_fit_cb)
-        self.spectral_cleaning_positive_fit_cb.setToolTip(
-            'After cleaning, re-measure each spectrum on all of its control\'s stained events (those above the '
-            'unstained), each less its scatter-matched unstained neighbours, as offset + brightness x spectrum. '
-            'A background the stained cells carry beyond their unstained neighbours then goes into the offset '
-            'instead of the spectrum. Controls with an unstained negative only.')
+        self.spectral_cleaning_unmixed_refinement_cb = QCheckBox()
+        form.addRow("Control cleaning: unmixed-space refinement of single-stained controls:", self.spectral_cleaning_unmixed_refinement_cb)
+        self.spectral_cleaning_unmixed_refinement_cb.setToolTip(
+            'After cleaning, unmix each single-stained control against the whole panel and refine its spectrum '
+            'until the control\'s positive events read, in every other fluorophore, what its dim events of '
+            'matching FSC/SSC read. Brightness bins of the positive events are compared by their medians, so '
+            'the dim, autofluorescence-dominated majority of the control has no say. Cell controls with an '
+            'unstained negative and at least 60 positive events only.')
 
         self.auto_clean_controls_cb = QCheckBox()
         form.addRow("Control cleaning: clean automatically after Auto generate (new experiments):", self.auto_clean_controls_cb)
@@ -501,7 +502,7 @@ class AppConfigDialog(QDialog):
         self.spectral_cleaning_n_candidates_spin.setValue(self.settings.value("spectral_cleaning_n_candidates", spectral_cleaning_n_candidates, type=int))
         self.spectral_cleaning_n_spectral_spin.setValue(self.settings.value("spectral_cleaning_n_spectral", spectral_cleaning_n_spectral, type=int))
         self.spectral_cleaning_refine_cb.setChecked(self.settings.value("spectral_cleaning_refine", spectral_cleaning_refine, type=bool))
-        self.spectral_cleaning_positive_fit_cb.setChecked(self.settings.value("spectral_cleaning_positive_fit", spectral_cleaning_positive_fit, type=bool))
+        self.spectral_cleaning_unmixed_refinement_cb.setChecked(self.settings.value("spectral_cleaning_unmixed_refinement", spectral_cleaning_unmixed_refinement, type=bool))
         self.auto_clean_controls_cb.setChecked(self.settings.value("auto_clean_controls", auto_clean_controls, type=bool))
 
         self.report_include_raw_cb.setChecked(self.settings.value("report_include_raw", report_include_raw, type=bool))
@@ -537,7 +538,7 @@ class AppConfigDialog(QDialog):
         self.settings.setValue("spectral_cleaning_n_candidates", self.spectral_cleaning_n_candidates_spin.value())
         self.settings.setValue("spectral_cleaning_n_spectral", self.spectral_cleaning_n_spectral_spin.value())
         self.settings.setValue("spectral_cleaning_refine", self.spectral_cleaning_refine_cb.isChecked())
-        self.settings.setValue("spectral_cleaning_positive_fit", self.spectral_cleaning_positive_fit_cb.isChecked())
+        self.settings.setValue("spectral_cleaning_unmixed_refinement", self.spectral_cleaning_unmixed_refinement_cb.isChecked())
         self.settings.setValue("auto_clean_controls", self.auto_clean_controls_cb.isChecked())
         self.settings.setValue("report_include_raw", self.report_include_raw_cb.isChecked())
         self.settings.setValue("report_include_unmixed", self.report_include_unmixed_cb.isChecked())
@@ -643,7 +644,7 @@ class AppConfigDialog(QDialog):
         self.spectral_cleaning_n_candidates_spin.setValue(spectral_cleaning_n_candidates)
         self.spectral_cleaning_n_spectral_spin.setValue(spectral_cleaning_n_spectral)
         self.spectral_cleaning_refine_cb.setChecked(spectral_cleaning_refine)
-        self.spectral_cleaning_positive_fit_cb.setChecked(spectral_cleaning_positive_fit)
+        self.spectral_cleaning_unmixed_refinement_cb.setChecked(spectral_cleaning_unmixed_refinement)
         self.auto_clean_controls_cb.setChecked(auto_clean_controls)
         self.report_include_raw_cb.setChecked(report_include_raw)
         self.report_include_unmixed_cb.setChecked(report_include_unmixed)

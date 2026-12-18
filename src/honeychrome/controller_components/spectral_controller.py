@@ -32,6 +32,7 @@ from honeychrome.controller_components.stain_detection import (
 )
 from honeychrome.controller_components.spectral_refinement import (
     RefineSettings, refine_row, subsample_negative, make_check_pool, crosstalk_check,
+    UnmixedRefinementSettings, refine_row_unmixed,
 )
 from honeychrome.controller_components.functions import sample_from_fcs
 from honeychrome.experiment_model import check_fcs_matches_experiment
@@ -1332,6 +1333,8 @@ class SpectralCleaner(QObject):
         self.warnings: list[str] = []              # final list for the caller, read after cleaningFinished
         self.refine = settings.spectral_cleaning_refine_retrieved
         self.refine_settings = RefineSettings()
+        self.unmixed_refinement = settings.spectral_cleaning_unmixed_refinement_retrieved
+        self.unmixed_refinement_settings = UnmixedRefinementSettings()
         self._check_pools: dict = {}         # label -> CheckPool, for this run only
         self._negative_refs: dict = {}       # unstained tube -> (float32 subsample, mean spectrum)
         self._rng = np.random.default_rng(0)
@@ -1400,6 +1403,8 @@ class SpectralCleaner(QObject):
 
         all_eligible = eligible_external + eligible_internal
         total = len(all_eligible) * (2 if self.refine else 1)
+        if self.unmixed_refinement:
+            total += len(eligible_external)
 
         for n, control in enumerate(eligible_external):
             if self.bus:
@@ -1420,10 +1425,13 @@ class SpectralCleaner(QObject):
         self._rescue_by_gate(eligible_external)
         self._replace_unclear_controls(all_eligible)
         self._check_unstained_lookalikes(eligible_external)
+        t_unmixed = time.perf_counter()
+        self._refine_unmixed(eligible_external, progress_offset=len(all_eligible), progress_total=total)
+        n_unmixed = len(eligible_external) if self.unmixed_refinement else 0
 
         t_cleaned = time.perf_counter()
         if self.refine:
-            self._check_panel(progress_offset=len(all_eligible), progress_total=total)
+            self._check_panel(progress_offset=len(all_eligible) + n_unmixed, progress_total=total)
         t_checked = time.perf_counter()
 
         if self.bus:
@@ -1433,7 +1441,8 @@ class SpectralCleaner(QObject):
                     f'and {len(eligible_internal)} internal/bead controls.')
         logger.info(
             f'SpectralCleaner: timing — cleaning {t_cleaned - t_start:.1f} s '
-            f'(of which row refinement {self._refine_seconds:.1f} s), '
+            f'(of which row refinement {self._refine_seconds:.1f} s, '
+            f'unmixed-space refinement {t_cleaned - t_unmixed:.1f} s), '
             f'residual spillover check {t_checked - t_cleaned:.1f} s.'
         )
         self._check_pools = {}
@@ -2306,6 +2315,96 @@ class SpectralCleaner(QObject):
             negative, af_basis = self._negative_refs[tube]
         return make_check_pool(loaded['pos_events'], row, negative, af_basis,
                                self.refine_settings, self._rng)
+
+    def _refine_unmixed(self, controls: list[dict], progress_offset: int = 0, progress_total: int = 0):
+        """Unmixed-space refinement of each single-stained cell control's
+        cleaned row (spectral_refinement.refine_row_unmixed), with the
+        setting on.
+
+        In plain terms: once every control has a row, each single-stained
+        control is unmixed against the whole panel and its row is adjusted
+        until its positive events read in every other fluorophore what its
+        dim events of matching FSC/SSC read. Each row is refined with the
+        other rows held at their cleaned values, so the order of the controls
+        does not matter.
+
+        The row before this refinement is kept as
+        'spectrum_before_unmixed_refinement' in the cleaned result and is the
+        starting row every time the refinement runs, so a control whose
+        cleaning was current is refined from its cleaned row, not twice. With
+        the setting off, a row refined in an earlier run is put back to its
+        cleaned row. Controls that opt out of their cleaned spectrum, or have
+        an internal negative, are left as they are. Needs a profile for every
+        control in the spectral model; without one the refinement is skipped.
+        """
+        if not self.unmixed_refinement:
+            for control in controls:
+                entry = self.cleaned_events.get(control.get('label') or '')
+                if entry and entry.get('spectrum_before_unmixed_refinement') is not None:
+                    entry['spectrum'] = entry.pop('spectrum_before_unmixed_refinement')
+                    entry.pop('unmixed_refinement', None)
+            return
+
+        profiles = self.controller.experiment.process.get('profiles', {})
+        n_det = len(self.fluor_ch_ids)
+        labels, rows = [], []
+        for control in self.spectral_model:
+            label = control.get('label') or ''
+            if label in labels:
+                continue
+            entry = self.cleaned_events.get(label)
+            if entry and entry.get('spectrum') and control.get('use_cleaned') is not False:
+                row = entry.get('spectrum_before_unmixed_refinement') or entry['spectrum']
+            else:
+                row = profiles.get(label)
+            if row is None or len(row) != n_det:
+                logger.info(f'SpectralCleaner: no profile for "{label}" yet — unmixed-space refinement skipped.')
+                return
+            labels.append(label)
+            rows.append(row)
+        if not labels:
+            return
+        spectra = np.asarray(rows, dtype=float)
+        spectra /= np.maximum(spectra.max(axis=1, keepdims=True), np.finfo(float).eps)
+        if np.linalg.matrix_rank(spectra) < len(labels):
+            logger.warning('SpectralCleaner: spectral profiles are rank-deficient — unmixed-space refinement skipped.')
+            return
+
+        for n, control in enumerate(controls):
+            if self.bus:
+                self.bus.progress.emit(progress_offset + n, progress_total)
+            label = control['label']
+            entry = self.cleaned_events.get(label)
+            if not entry or not entry.get('spectrum') or control.get('use_cleaned') is False or label not in labels:
+                continue
+            try:
+                loaded = self._load_events(control)
+                if loaded is None or loaded['use_internal'] or len(loaded['pos_scatter']) != len(loaded['pos_events']):
+                    continue
+                index = labels.index(label)
+                result = refine_row_unmixed(spectra, index, loaded['pos_events'], loaded['pos_scatter'],
+                                                  loaded['neg_events'], loaded['neg_scatter'], self.unmixed_refinement_settings)
+            except Exception as e:
+                logger.warning(f'SpectralCleaner: unmixed-space refinement failed for "{label}": {e}')
+                continue
+            last = result.log[-1] if result.log else {}
+            start = spectra[index]
+            cos = float(result.row @ start / (np.linalg.norm(result.row) * np.linalg.norm(start) + np.finfo(float).eps))
+            moved = float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+            if result.accepted:
+                entry['spectrum_before_unmixed_refinement'] = start.tolist()
+                entry['spectrum'] = result.row.tolist()
+            else:
+                entry.pop('spectrum_before_unmixed_refinement', None)
+                entry['spectrum'] = start.tolist()
+            entry['unmixed_refinement'] = {'log': result.log, 'angle': moved}
+            logger.info(
+                f'SpectralCleaner: "{label}" unmixed-space refinement — '
+                f'{"moved " + format(moved, ".2f") + " deg" if result.accepted else "left as cleaned"}, '
+                f'{len(result.log)} pass(es), {result.log[0]["n_events"] if result.log else 0} positive event(s), '
+                f'dim pool {last.get("dim_pool")}'
+                f'{", stopped: " + last["stop"] if last.get("stop") else ""}.'
+            )
 
     def _check_panel(self, progress_offset: int = 0, progress_total: int = 0):
         """Residual spillover from every refined control into the rest of the
