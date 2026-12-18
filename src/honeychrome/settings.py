@@ -112,7 +112,7 @@ spectral_negative_gate_percent = 25 # take the bottom few percent of events
 
 spectral_cleaning_n_candidates = 1000 # cosine filter: top-N events by peak channel, ranked before AF-similarity filtering
 spectral_cleaning_n_spectral = 200 # cosine filter: number of least-AF-similar events kept for the cleaned profile
-spectral_cleaning_refine = True # re-measure cleaned spectra on all gated events and check the panel for residual spillover
+spectral_cleaning_refine = False # re-measure cleaned spectra on all gated events and check the panel for residual spillover
 auto_clean_controls = True # new experiments: Auto generate continues into Clean Controls (needs Show AutoSpectral Cleaning)
 
 spectral_model_column_labels = {
