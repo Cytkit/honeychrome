@@ -43,7 +43,7 @@ from honeychrome.controller_components.functions import resolve_base_gate
 from honeychrome.controller_components.job_gate import acquire_job, guard_while_busy, wait_if_busy
 from honeychrome.controller_components.gls_unmix import fluor_names_and_spectra, noise_in_use, spectra_fingerprint
 from honeychrome.controller_components.particle_type import scatter_ceilings, scatter_channel_pair
-from honeychrome.controller_components.sample_loader import af_profile_names, resolve_af_for_profiles
+from honeychrome.controller_components.sample_loader import resolve_af_for_profiles
 from honeychrome.controller_components.spread_model import raw_layout, spread_is_current
 from honeychrome.view_components.autospectral_tab import (
     TAB_NAME, AfComparisonPlotWidget, pick_most_affected_channels,
@@ -187,6 +187,8 @@ class SpectralCorrectionPage(QWidget):
         self._loading = False
         self._param_widgets = {}
         self._group_combos = {}
+        # {sample path: reason} of the chosen samples that block Fix Unmix (sc.af_problems)
+        self._af_problems = {}
 
         self._build_ui()
 
@@ -709,7 +711,7 @@ class SpectralCorrectionPage(QWidget):
         rows_height = sum(self._group_table.rowHeight(r) for r in range(self._group_table.rowCount()))
         self._group_table.setFixedHeight(min(GROUP_TABLE_MAX_HEIGHT, self._group_table.horizontalHeader().height()
                                              + rows_height + 2 * self._group_table.frameWidth() + 2))
-        self._fix_btn.setEnabled(bool(groups) and self._fix_thread is None and self._match_thread is None)
+        self._refresh_summary()
 
     def _refresh_fixed(self, fixed):
         names, _spectra = fluor_names_and_spectra(self.controller)
@@ -786,6 +788,7 @@ class SpectralCorrectionPage(QWidget):
         if self._loading or not self._available():
             return
         self._save_setup()
+        self._refresh_summary()
 
     def _on_per_group_toggled(self, _checked: bool):
         if self._loading or not self._available():
@@ -828,10 +831,17 @@ class SpectralCorrectionPage(QWidget):
         process = self._process()
         names, spectra = fluor_names_and_spectra(c)
         selected = self._selected_samples()
-        with_af = sum(bool(af_profile_names(c, p)) for p in selected)
+        unstained = list((self._resolved_unstained() or {}).values())
+        self._af_problems = sc.af_problems(c, selected, unstained)
+        self._set_running(self._busy())
         n_profiles = len(process.get('af_profiles') or {})
-        lines = [f'<b>AF profiles:</b> {n_profiles} stored; {with_af} of {len(selected)} chosen samples have '
-                 f'AF profiles assigned (the others are unmixed without AF).']
+        if self._af_problems:
+            lines = [f'<span style="color:#cc6600"><b>AF profiles:</b> {n_profiles} stored. Fix Unmix needs AF '
+                     'profiles for every cell sample: '
+                     f'{sc.af_problem_text(c.experiment.samples, self._af_problems)}. '
+                     'Assign them on the Autofluorescence page.</span>']
+        else:
+            lines = [f'<b>AF profiles:</b> {n_profiles} stored; every chosen cell sample has its AF profiles.']
         if spectra is not None and spread_is_current(process.get('af_spread'), names, spectra):
             lines.append('<b>Spillover spread:</b> current; it widens the positivity boundaries.')
         else:
@@ -940,7 +950,7 @@ class SpectralCorrectionPage(QWidget):
             token.release()
 
     def _set_running(self, running: bool):
-        self._fix_btn.setEnabled(not running and bool(self._groups()))
+        self._fix_btn.setEnabled(not running and bool(self._groups()) and not self._af_problems)
         self._match_btn.setEnabled(not running)
 
     def _run_match(self, then_fix: bool):

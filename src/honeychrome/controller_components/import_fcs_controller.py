@@ -314,6 +314,8 @@ class ImportFCSController(QObject):
                     # other bits of experiment reset to default
                     self.experiment.settings['unmixed'] = deepcopy(settings_default['unmixed'])
                     self.experiment.process = deepcopy(process_default)
+                    # the AF profiles went with the process; their assignments go too
+                    self.experiment.samples['sample_af_profiles'] = {}
                     self.experiment.cytometry = deepcopy(cytometry_default)
 
                     # set up all raw settings
