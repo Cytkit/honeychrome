@@ -514,11 +514,19 @@ class FixSettings:
     ``k`` of 125, 0.64 with 285). With ``row_event_trust`` the damped
     rounds of ``smooth_fix`` hold a row at its start spectrum plus that
     trust times the correction the rounds have averaged, ``n`` being the
-    row's own events in phase two (mean over the rounds that moved it);
-    without it a row with enough events for phase two is corrected whole.
+    row's events (mean over the rounds that moved it): with
+    ``row_event_count`` of ``'own'`` the events phase two measured the row
+    on, with ``'clear'`` the fluorophore's clearly positive events of
+    phase one, which a round counts for every fluorophore and which do not
+    shrink when phase two keeps only a part of them. Without the trust a
+    row with enough events for phase two is corrected whole.
     With ``source_event_trust`` the trust is a source's weight in phase
     one from ``source_events_low`` excess events up (none below), in the
     place of the ramp from ``source_events_low`` to ``source_events_high``.
+    ``event_trust_floor`` (0: none) is a number of events taken off ``n``
+    before either trust, ``(n - floor) / (n - floor + k)``: no trust at the
+    floor and a rise from there, in the place of a step up at the least
+    number of events a row or a source is corrected with.
 
     ``mode_polish`` is off. The negativity boundary of each fluorophore
     (``negative_bound``) and the lines of phase one are placed at a
@@ -701,8 +709,10 @@ class FixSettings:
     glasso_share: bool = True               # lasso agreement scaled by the share of the lasso's fits that keep the pair
     glasso_size_ramp: bool = False          # glasso_share: the lasso's size cut (glasso_tolerance) is a ramp on the share
     mode_polish: bool = False               # modes (negativity boundaries, lines) are peaks of a smoothed density
-    row_event_trust: float = 0.0            # 0: off; else k of the trust n / (n + k) in a row's own events (smooth_fix)
+    row_event_trust: float = 0.0            # 0: off; else k of the trust n / (n + k) in a row's events (smooth_fix)
     source_event_trust: float = 0.0         # 0: off; else k of the same trust as a source's weight in phase one
+    row_event_count: str = 'own'            # the n of row_event_trust: 'own' events of phase two, or 'clear' positives
+    event_trust_floor: float = 0.0          # events taken off n before either trust: none at the floor, rising from it
     eligibility_ramp: bool = True           # a pair's coverage, rise and span tests are ramps about their cuts
     eligibility_low: float = 0.5            # eligibility_ramp: no trust at this multiple of a cut
     eligibility_high: float = 2.0           # eligibility_ramp: full trust from this multiple
@@ -2518,6 +2528,8 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('The unstained quantiles must lie between 0.5 and 1.')
     if s.row_event_trust < 0 or s.source_event_trust < 0:
         raise ValueError('An event trust is 0 (off) or a positive number of events.')
+    if s.row_event_count not in ('own', 'clear') or s.event_trust_floor < 0:
+        raise ValueError("row_event_count is 'own' or 'clear', and the event trust floor is 0 or more events.")
     if not set(s.plausibility_ramp_parts) <= {'projection', 'trial', 'step'}:
         raise ValueError("plausibility_ramp_parts may hold 'projection', 'trial' and 'step'.")
     if s.plausibility_ramp != 0 and not s.plausibility_ramp > 1.0:
@@ -2535,6 +2547,12 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('The AF exclusion needs a number of directions of 0 (off) or more.')
     if not 0.0 < s.eligibility_low < s.eligibility_high:
         raise ValueError('The eligibility ramp needs 0 < low < high.')
+
+
+def event_trust(n, k: float, floor: float = 0.0) -> np.ndarray:
+    """Trust ``m / (m + k)`` in ``n`` events, ``m`` being the events above ``floor`` (no trust at or below it)."""
+    above = np.maximum(np.asarray(n, dtype=float) - floor, 0.0)
+    return above / (above + k)
 
 
 def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, spread: np.ndarray | None,
@@ -2555,7 +2573,7 @@ def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, sprea
     stratified subsample, which keeps small populations whole). The weight
     rises smoothly from 0 at ``source_events_low`` excess events to 1 at
     ``source_events_high``; with ``source_event_trust`` (``k``) it is
-    ``excess / (excess + k)`` from ``source_events_low`` up and 0 below.
+    ``event_trust`` of the excess from ``source_events_low`` up and 0 below.
 
     Returns ``t_clear`` (n, F) per-event boundaries, ``bound`` (F,), per
     source ``n_clear``, ``baseline``, ``excess`` and ``weight``, and each
@@ -2585,7 +2603,8 @@ def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, sprea
     baseline = clear0.mean(axis=0) * n_events
     excess = n_clear - baseline
     if s.source_event_trust > 0:
-        weight = np.where(excess >= s.source_events_low, excess / (excess + s.source_event_trust), 0.0)
+        weight = np.where(excess >= s.source_events_low,
+                          event_trust(excess, s.source_event_trust, s.event_trust_floor), 0.0)
     else:
         weight = smoothstep(excess, s.source_events_low, s.source_events_high)
     return {'t_clear': t_clear, 'bound': bound, 'n_clear': n_clear, 'baseline': baseline, 'excess': excess,
@@ -3832,12 +3851,12 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
                 clear = {e['source']: e['clear_events'] for e in result.source_log}
                 for e in result.signature_log:
                     if step[e['index']]:
-                        own = e.get('n_events')
+                        own = e.get('n_events') if s.row_event_count == 'own' else None
                         events_seen[e['index']] += own if own is not None and np.isfinite(own) \
                             else clear.get(e['fluorophore'], 0)
                 whole_rows.update(whole)
                 seen = events_seen / np.maximum(steps_taken, 1)
-                row_trust = np.where(steps_taken > 0, seen / (seen + s.row_event_trust), 1.0)
+                row_trust = np.where(steps_taken > 0, event_trust(seen, s.row_event_trust, s.event_trust_floor), 1.0)
                 row_trust[sorted(whole_rows)] = 1.0     # a row taken whole from a tandem's majority line stays whole
                 given = _normalise_rows(start + row_trust[:, None] * (current - start))
         log.append({'round': r + 1, 'n_events': int(len(keep)), 'stop_reason': result.settings['stop_reason'],

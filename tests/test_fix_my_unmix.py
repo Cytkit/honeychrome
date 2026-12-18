@@ -1226,6 +1226,26 @@ def test_event_trust_holds_a_row_part_of_the_way_and_weights_a_source_by_its_eve
         expected = row['excess_events'] / (row['excess_events'] + 125.0) if row['excess_events'] >= 200 else 0.0
         assert row['source_weight'] == pytest.approx(0.0 if row['fixed'] else expected)
 
+    # the count: a fluorophore's clearly positive events in the place of the events phase two kept for its row
+    counted = {}
+    for count in ('own', 'clear'):
+        res = _rounds(wrong, names, unstained, stained, truth, row_event_trust=285.0, row_event_count=count)
+        counted[count] = next(e for e in res.signature_log if e['index'] == 4)['event_trust']
+    assert 0.0 < counted['own'] < 1.0 and 0.0 < counted['clear'] < 1.0 and counted['own'] != counted['clear']
+
+    # the floor: no trust at it, a rise from it, and less trust than without it at every number of events
+    assert fmc.event_trust([200.0, 485.0, 5200.0], 285.0, 200.0) == pytest.approx([0.0, 0.5, 5000.0 / 5285.0])
+    assert np.all(fmc.event_trust([300.0, 5200.0], 285.0, 200.0) < fmc.event_trust([300.0, 5200.0], 285.0))
+    held = _rounds(wrong, names, unstained, stained, truth, row_event_trust=285.0, event_trust_floor=1e9)
+    assert fmc.row_angle(wrong, held.spectra)[4] == pytest.approx(0.0, abs=1e-6)
+    res = run(wrong, names, unstained, stained,
+              fmc.FixSettings(source_event_trust=125.0, event_trust_floor=200.0), truth)
+    for row in res.source_log:
+        above = row['excess_events'] - 200.0
+        assert row['source_weight'] == pytest.approx(0.0 if row['fixed'] or above < 0 else above / (above + 125.0))
+    with pytest.raises(ValueError, match='row_event_count'):
+        _rounds(wrong, names, unstained, stained, truth, row_event_trust=285.0, row_event_count='all')
+
 
 def test_mode_polish_does_not_jump_when_a_few_events_leave_the_sample():
     rng = np.random.default_rng(5)
