@@ -8,12 +8,15 @@ import re
 from PySide6.QtWidgets import (QApplication, QMainWindow, QPushButton, QWidget, QVBoxLayout, QHBoxLayout, QDialog, QScrollArea, QFormLayout, QLineEdit, QCheckBox, QSpinBox, QDoubleSpinBox, QDialogButtonBox, QComboBox, QLabel, QButtonGroup, QFileDialog, QFrame, QMessageBox)
 from PySide6.QtCore import Qt, QSettings
 
+from honeychrome.settings import appearance
+from honeychrome.view_components.appearance import APPEARANCES
 from honeychrome.settings import (colourmap_choice, graphics_export_formats, hist2dtype, colormap_name, graphics_export_format, cytometry_plot_width_target,
                       tile_size_nxn_grid, subsample, max_display_events, hist_bins, density_cutoff, trigger_channel, adc_channels, width_channels, height_channels,
                       use_dummy_instrument, magnitude_ceilings, magnitude_ceiling, raw_settings, unmixed_settings, experiments_folder,
                       magnitude_ceilings_int, spectral_positive_gate_percent, spectral_negative_gate_percent, report_include_raw, report_include_unmixed, report_include_process, send_debug_data, detailed_log,
                       heatmap_colourmap_name, heatmap_colourmap_choice, spectral_cleaning_n_candidates, spectral_cleaning_n_spectral,
-                      spectral_cleaning_refine, auto_clean_controls, unmixing_cache_gb, sample_name_separators)
+                      spectral_cleaning_refine, spectral_cleaning_positive_fit, auto_clean_controls, unmixing_cache_gb,
+                      sample_name_separators)
 import honeychrome.settings as settings
 from honeychrome.controller_components import experiment_paths
 from honeychrome.controller_components.job_gate import guard_while_busy
@@ -223,6 +226,15 @@ class AppConfigDialog(QDialog):
         self.graphics_export_format_combo.addItems(graphics_export_formats)
         form.addRow("Graphics Export Format:", self.graphics_export_format_combo)
 
+        self.appearance_combo = QComboBox()
+        self.appearance_combo.installEventFilter(WheelBlocker(self.appearance_combo))
+        for key, text in APPEARANCES.items():
+            self.appearance_combo.addItem(text, key)
+        self.appearance_combo.setToolTip("Light or dark for the whole application, including plots and exported "
+                                         "figures, or follow the operating system. Takes effect when Honeychrome "
+                                         "is next started.")
+        form.addRow("Appearance (after restart):", self.appearance_combo)
+
         separators_row = QWidget()
         separators_layout = QHBoxLayout(separators_row)
         separators_layout.setContentsMargins(0, 0, 0, 0)
@@ -343,6 +355,14 @@ class AppConfigDialog(QDialog):
         self.spectral_cleaning_refine_cb.setToolTip(
             'After cleaning, re-measure each spectrum on the whole gated population of its control and '
             'check the full panel for residual spillover (robust fit).')
+
+        self.spectral_cleaning_positive_fit_cb = QCheckBox()
+        form.addRow("Control cleaning: re-measure spectra on the positives with an offset:", self.spectral_cleaning_positive_fit_cb)
+        self.spectral_cleaning_positive_fit_cb.setToolTip(
+            'After cleaning, re-measure each spectrum on all of its control\'s stained events (those above the '
+            'unstained), each less its scatter-matched unstained neighbours, as offset + brightness x spectrum. '
+            'A background the stained cells carry beyond their unstained neighbours then goes into the offset '
+            'instead of the spectrum. Controls with an unstained negative only.')
 
         self.auto_clean_controls_cb = QCheckBox()
         form.addRow("Control cleaning: clean automatically after Auto generate (new experiments):", self.auto_clean_controls_cb)
@@ -465,6 +485,9 @@ class AppConfigDialog(QDialog):
         if index >= 0:
             self.graphics_export_format_combo.setCurrentIndex(index)
 
+        self._appearance_loaded = str(self.settings.value("appearance", appearance))
+        self.appearance_combo.setCurrentIndex(max(self.appearance_combo.findData(self._appearance_loaded), 0))
+
         self._show_separators(self.settings.value("sample_name_separators", sample_name_separators, type=str))
         self.cytometry_plot_size_spin.setValue(self.settings.value("cytometry_plot_size", cytometry_plot_width_target, type=int))
         self.nxn_tile_size_spin.setValue(self.settings.value("nxn_tile_size", tile_size_nxn_grid, type=int))
@@ -478,6 +501,7 @@ class AppConfigDialog(QDialog):
         self.spectral_cleaning_n_candidates_spin.setValue(self.settings.value("spectral_cleaning_n_candidates", spectral_cleaning_n_candidates, type=int))
         self.spectral_cleaning_n_spectral_spin.setValue(self.settings.value("spectral_cleaning_n_spectral", spectral_cleaning_n_spectral, type=int))
         self.spectral_cleaning_refine_cb.setChecked(self.settings.value("spectral_cleaning_refine", spectral_cleaning_refine, type=bool))
+        self.spectral_cleaning_positive_fit_cb.setChecked(self.settings.value("spectral_cleaning_positive_fit", spectral_cleaning_positive_fit, type=bool))
         self.auto_clean_controls_cb.setChecked(self.settings.value("auto_clean_controls", auto_clean_controls, type=bool))
 
         self.report_include_raw_cb.setChecked(self.settings.value("report_include_raw", report_include_raw, type=bool))
@@ -499,6 +523,7 @@ class AppConfigDialog(QDialog):
         self.settings.setValue("colourmap", self.colourmap_combo.currentText())
         self.settings.setValue("heatmap_colourmap", self.heatmap_colourmap_combo.currentText())
         self.settings.setValue("graphics_export_format", self.graphics_export_format_combo.currentText())
+        self.settings.setValue("appearance", self.appearance_combo.currentData() or appearance)
         self.settings.setValue("sample_name_separators", self._chosen_separators())
         self.settings.setValue("cytometry_plot_size", self.cytometry_plot_size_spin.value())
         self.settings.setValue("nxn_tile_size", self.nxn_tile_size_spin.value())
@@ -512,6 +537,7 @@ class AppConfigDialog(QDialog):
         self.settings.setValue("spectral_cleaning_n_candidates", self.spectral_cleaning_n_candidates_spin.value())
         self.settings.setValue("spectral_cleaning_n_spectral", self.spectral_cleaning_n_spectral_spin.value())
         self.settings.setValue("spectral_cleaning_refine", self.spectral_cleaning_refine_cb.isChecked())
+        self.settings.setValue("spectral_cleaning_positive_fit", self.spectral_cleaning_positive_fit_cb.isChecked())
         self.settings.setValue("auto_clean_controls", self.auto_clean_controls_cb.isChecked())
         self.settings.setValue("report_include_raw", self.report_include_raw_cb.isChecked())
         self.settings.setValue("report_include_unmixed", self.report_include_unmixed_cb.isChecked())
@@ -531,6 +557,9 @@ class AppConfigDialog(QDialog):
         gate = getattr(self.controller, 'job_gate', None)
         if gate is not None and gate.is_held():
             return
+        if (self.appearance_combo.currentData() or appearance) != self._appearance_loaded:
+            QMessageBox.information(self, "Appearance",
+                                    "The new appearance takes effect when Honeychrome is next started.")
         self.save_settings()
         self.accept()
         importlib.reload(settings)
@@ -600,6 +629,7 @@ class AppConfigDialog(QDialog):
         index = self.graphics_export_format_combo.findText(graphics_export_format)
         if index >= 0:
             self.graphics_export_format_combo.setCurrentIndex(index)
+        self.appearance_combo.setCurrentIndex(max(self.appearance_combo.findData(appearance), 0))
         self._show_separators(sample_name_separators)
         self.cytometry_plot_size_spin.setValue(cytometry_plot_width_target)
         self.nxn_tile_size_spin.setValue(tile_size_nxn_grid)
@@ -613,6 +643,7 @@ class AppConfigDialog(QDialog):
         self.spectral_cleaning_n_candidates_spin.setValue(spectral_cleaning_n_candidates)
         self.spectral_cleaning_n_spectral_spin.setValue(spectral_cleaning_n_spectral)
         self.spectral_cleaning_refine_cb.setChecked(spectral_cleaning_refine)
+        self.spectral_cleaning_positive_fit_cb.setChecked(spectral_cleaning_positive_fit)
         self.auto_clean_controls_cb.setChecked(auto_clean_controls)
         self.report_include_raw_cb.setChecked(report_include_raw)
         self.report_include_unmixed_cb.setChecked(report_include_unmixed)

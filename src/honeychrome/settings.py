@@ -45,6 +45,7 @@ half_uint16 = 65536*0.5
 experiments_folder = 'Experiments'
 file_extension = 'kit'
 graphics_export_format = 'png' # png, pdf or svg
+appearance = 'auto'  # auto (follow the system), light or dark; read at startup
 graphics_export_formats = ['png', 'pdf', 'svg']
 sample_name_source = 'filename'
 metadata_sample_name_sources = ['tubename', 'fil']
@@ -113,6 +114,7 @@ spectral_negative_gate_percent = 25 # take the bottom few percent of events
 spectral_cleaning_n_candidates = 1000 # cosine filter: top-N events by peak channel, ranked before AF-similarity filtering
 spectral_cleaning_n_spectral = 200 # cosine filter: number of least-AF-similar events kept for the cleaned profile
 spectral_cleaning_refine = False # re-measure cleaned spectra on all gated events and check the panel for residual spillover
+spectral_cleaning_positive_fit = False # re-measure cleaned spectra on the positives as offset + brightness x spectrum
 auto_clean_controls = True # new experiments: Auto generate continues into Clean Controls (needs Show AutoSpectral Cleaning)
 
 spectral_model_column_labels = {
@@ -273,6 +275,7 @@ q_settings = QSettings("honeychrome", "app_configuration")
 hist2dtype_retrieved = str(q_settings.value("hist2dtype", hist2dtype))
 colourmap_name_retrieved = str(q_settings.value("colourmap", colormap_name))
 graphics_export_format_retrieved = str(q_settings.value("graphics_export_format", graphics_export_format))
+appearance_retrieved = str(q_settings.value("appearance", appearance))
 sample_name_separators_retrieved = q_settings.value("sample_name_separators", sample_name_separators, type=str)
 cytometry_plot_width_target_retrieved = q_settings.value("cytometry_plot_size", cytometry_plot_width_target, type=int)
 tile_size_nxn_grid_retrieved = q_settings.value("nxn_tile_size", tile_size_nxn_grid, type=int)
@@ -301,6 +304,7 @@ spectral_negative_gate_percent_retrieved = q_settings.value("spectral_negative_g
 spectral_cleaning_n_candidates_retrieved = q_settings.value("spectral_cleaning_n_candidates", spectral_cleaning_n_candidates, type=int)
 spectral_cleaning_n_spectral_retrieved = q_settings.value("spectral_cleaning_n_spectral", spectral_cleaning_n_spectral, type=int)
 spectral_cleaning_refine_retrieved = q_settings.value("spectral_cleaning_refine", spectral_cleaning_refine, type=bool)
+spectral_cleaning_positive_fit_retrieved = q_settings.value("spectral_cleaning_positive_fit", spectral_cleaning_positive_fit, type=bool)
 auto_clean_controls_retrieved = q_settings.value("auto_clean_controls", auto_clean_controls, type=bool)
 
 report_include_raw_retrieved = q_settings.value("report_include_raw", report_include_raw, type=bool)

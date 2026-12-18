@@ -22,6 +22,7 @@ import numpy as np
 from honeychrome import __version__
 from honeychrome.settings import experiments_folder, send_debug_data, detailed_log
 from honeychrome.settings import q_settings as q_settings_app_config
+from honeychrome.settings import appearance as appearance_default
 
 current_file_path = Path(__file__).resolve()
 
@@ -363,6 +364,10 @@ def main():
 
     # Use Fusion style (works consistently across platforms)
     app.setStyle("Fusion")
+    # Light, dark or the system's appearance (App Configuration), before any
+    # window or plot reads the palette.
+    from honeychrome.view_components.appearance import apply_appearance
+    apply_appearance(app, str(q_settings_app_config.value("appearance", appearance_default)))
     # In dark mode on Windows, Qt gives check boxes and radio buttons their
     # own palette that fills the box with the system accent colour, ticked or
     # not. Give them the application palette instead, so the box matches the
