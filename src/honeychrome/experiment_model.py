@@ -43,8 +43,10 @@ import warnings
 import os
 import uuid
 from flowio import FlowData
+from packaging.version import InvalidVersion, Version
 from typing import Optional
 
+from honeychrome import __version__
 from honeychrome.controller_components.functions import generate_transformations, assign_default_transforms
 from honeychrome.controller_components.gml_functions_mod_from_flowkit import to_gml
 from honeychrome.controller_components.particle_type import update_bead_samples
@@ -94,6 +96,26 @@ class ExperimentFileError(ValueError):
     """An experiment file that cannot be read as an experiment; the message is for the user."""
 
 
+def _add_experiment_type(file_data):
+    file_data['settings'].setdefault('experiment_type', 'raw')
+
+
+# (first Honeychrome version that saves the new format, upgrade for files saved before it).
+# An upgrade may run again on an upgraded file, as releases before 1.1 drop 'version' when they save.
+_UPGRADES = [
+    ('1.1.0', _add_experiment_type),
+]
+
+
+def _saved_version(file_data, experiment_path):
+    """The Honeychrome version that saved *file_data*; 0 when the file is from before versions were saved."""
+    try:
+        return Version(str(file_data.get('version') or '0'))
+    except InvalidVersion:
+        logger.warning(f'{experiment_path}: version {file_data.get("version")!r} not understood, read as 0')
+        return Version('0')
+
+
 class ExperimentModel:
     def __init__(self):
         ### experiment_path is file path and data directory (minus extension) ###
@@ -112,8 +134,15 @@ class ExperimentModel:
         # True for an experiment saved before ids existed: its plugin state
         # may still be in QSettings, to be moved to the folder once.
         self.legacy_plugin_state: bool = False
+        # The version that saved the experiment when it is newer than this one, else None.
+        self.saved_by_newer_version: Optional[str] = None
 
         self.progress_indicator = 0
+
+    @property
+    def experiment_type(self) -> str:
+        """'raw' (from raw detector data) or 'unmixed' (from already-unmixed files)."""
+        return self.settings['experiment_type']
 
     def create(self, experiment_path):
         self.experiment_path = str(experiment_path)
@@ -199,6 +228,12 @@ class ExperimentModel:
                 f'downloading.') from e
         self.experiment_path = str(experiment_path)
 
+        saved_version = _saved_version(file_data, experiment_path)
+        for introduced_in, upgrade in _UPGRADES:
+            if saved_version < Version(introduced_in):
+                upgrade(file_data)
+        self.saved_by_newer_version = str(saved_version) if saved_version > Version(__version__) else None
+
         self.settings = file_data['settings']
         self.samples = file_data['samples']
         self.process = file_data['process']
@@ -222,6 +257,7 @@ class ExperimentModel:
         if self.experiment_path is None:
             raise ValueError("No file path set for saving")
         file_data = {
+            'version': __version__,
             'settings':self.settings,
             'samples':self.samples,
             'process':self.process,

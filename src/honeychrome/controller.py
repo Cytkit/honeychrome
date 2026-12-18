@@ -43,6 +43,7 @@ from copy import deepcopy
 from multiprocessing import shared_memory
 import time
 
+from honeychrome import __version__
 from honeychrome.controller_components.per_sample_gating_functions import install_custom_gate, copy_gate_geometry, serialize_custom_sample_gates
 from honeychrome.experiment_model import ExperimentModel, check_fcs_matches_experiment
 from honeychrome.controller_components.functions import apply_gates_in_place, gate_lookup_tables, apply_transfer_matrix, build_transfer_matrix, generate_transformations, update_transforms, initialise_hists, calc_hists, calc_stats, initialise_stats, assign_default_transforms, define_quad_gates, define_range_gate, define_polygon_gate, define_rectangle_gate, define_ellipse_gate, add_recent_file, empty_queue_nowait, define_process_plots, get_set_or_initialise_label_offset, sample_from_fcs, build_display_label_map, ensure_af_channels, sync_af_index_transform, resolve_base_gate, gate_channels, prune_gating_to_channels, prune_plots_to_channels
@@ -344,6 +345,14 @@ class Controller(QObject):
         if self.experiment.load(experiment_path):
             # Keep the id just given to an experiment saved before ids existed.
             self.experiment.save()
+        if self.experiment.saved_by_newer_version:
+            text = (f'This experiment was saved with Honeychrome {self.experiment.saved_by_newer_version}. '
+                    f'You are using {__version__}. Saving it may lose settings that this version does not support.')
+            logger.warning(f'Controller: {experiment_path}: {text}')
+            if self.warning_collector is not None:
+                self.warning_collector.append(text)
+            elif self.bus is not None:
+                self.bus.warningMessage.emit(text)
         self.experiment_dir = self.experiment.generate_subdirs()
         add_recent_file(experiment_path)
         experiment_paths.migrate(self.experiment_dir)

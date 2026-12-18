@@ -279,6 +279,7 @@ unmixed_settings = {
 }
 
 settings_default = {
+    'experiment_type': 'raw',
     'raw':raw_settings,
     'unmixed':unmixed_settings,
     'unmixing_method': 'OLS',

@@ -28,8 +28,10 @@ from pathlib import Path
 
 import pytest
 
+import honeychrome
 from honeychrome.controller import Controller
 from honeychrome.controller_components.import_fcs_controller import ImportFCSController
+from honeychrome.experiment_model import ExperimentModel
 
 import experiment_results as results
 
@@ -126,6 +128,74 @@ def test_old_kit_keeps_its_results_when_saved_again(version, tmp_path):
     differences = results.differences(before, _results(kit))
     assert not differences, (f'{version}: {len(differences)} result(s) changed by saving:\n'
                              + '\n'.join(sorted(differences)[:40]))
+
+
+def _saved(kit):
+    return json.loads(Path(kit).read_text(encoding='utf-8'))
+
+
+def _write(kit, data):
+    Path(kit).write_text(json.dumps(data), encoding='utf-8')
+
+
+@pytest.mark.parametrize('version', VERSIONS)
+def test_old_kit_is_saved_again_as_a_raw_experiment_of_this_version(version, tmp_path):
+    kit = _copy(OLD_KITS, version, tmp_path)
+    assert 'version' not in _saved(kit) and 'experiment_type' not in _saved(kit)['settings']
+    controller = Controller()
+    controller.load_experiment(kit)
+    assert controller.experiment.experiment_type == 'raw'
+    controller.save_experiment()
+
+    saved = _saved(kit)
+    assert saved['version'] == honeychrome.__version__
+    assert saved['settings']['experiment_type'] == 'raw'
+
+
+def test_new_experiment_is_saved_as_a_raw_experiment_of_this_version(tmp_path):
+    Controller().new_experiment(tmp_path / 'new')
+
+    saved = _saved(tmp_path / 'new.kit')
+    assert saved['version'] == honeychrome.__version__
+    assert saved['settings']['experiment_type'] == 'raw'
+
+
+def test_kit_saved_again_by_an_older_release_keeps_its_experiment_type(tmp_path):
+    """An older release drops 'version' when it saves, so the upgrade runs again on a file that has a type."""
+    kit = _copy(OLD_KITS, '1.0.0', tmp_path)
+    data = _saved(kit)
+    data['settings']['experiment_type'] = 'unmixed'
+    _write(kit, data)
+
+    model = ExperimentModel()
+    model.load(kit)
+    assert model.experiment_type == 'unmixed'
+
+
+def test_kit_from_a_newer_version_opens_with_a_warning(tmp_path):
+    kit = _copy(OLD_KITS, '1.0.0', tmp_path)
+    data = _saved(kit)
+    data['version'] = '99.0.0'
+    _write(kit, data)
+    controller = Controller()
+    warnings = controller.warning_collector = []
+
+    controller.load_experiment(kit)
+    assert any('99.0.0' in w and honeychrome.__version__ in w for w in warnings)
+
+
+@pytest.mark.parametrize('saved_by', ['this version', 'an older release'])
+def test_kit_from_this_or_an_older_version_opens_without_a_version_warning(saved_by, tmp_path):
+    kit = _copy(OLD_KITS, '1.0.0', tmp_path)
+    if saved_by == 'this version':
+        data = _saved(kit)
+        data['version'] = honeychrome.__version__
+        _write(kit, data)
+    controller = Controller()
+    warnings = controller.warning_collector = []
+
+    controller.load_experiment(kit)
+    assert not [w for w in warnings if 'saved with Honeychrome' in w]
 
 
 def _forward_slashes(value):
