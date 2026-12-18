@@ -204,6 +204,15 @@ class ExperimentModel:
         self.process = file_data['process']
         self.samples.setdefault('unstained_samples', [])  # not present in older .kit files
         self.samples.setdefault('collapsed_folders', [])  # not present in older .kit files
+        # Assignments naming AF profiles that are no longer stored are dropped;
+        # a sample left with none is unassigned (an explicit empty one stays).
+        stored = self.process.get('af_profiles') or {}
+        assigned = {}
+        for key, names in (self.samples.get('sample_af_profiles') or {}).items():
+            kept = [n for n in names or [] if n in stored]
+            if kept or not names:
+                assigned[key] = kept
+        self.samples['sample_af_profiles'] = assigned
         self.cytometry = file_data['cytometry']
         self.statistics = file_data['statistics']
 
