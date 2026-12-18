@@ -7,16 +7,41 @@ experiment has more than one, they can differ: a sample from another tissue
 or preparation can be twice as bright as the controls' own unstained cells.
 
 Every non-bead sample marked as unstained, or named as unstained
-(is_unstained_name), is a candidate. Each candidate's dimmest cells are compared with those
-of the cell single-stain controls: the quarter of base-gate events whose
-brightest detector is lowest, which in a control are mostly its unstained
-cells. The mismatch is the median over detectors of
-|log2(candidate / reference)|, where the reference is the per-detector median
-across all cell controls. A mismatch of 0.25 is about a 19% difference in
-brightness; the controls themselves typically sit about 0.12 from the
-reference. Among the candidates within MATCH_TOLERANCE, the one with the most
-base-gate events is chosen, since more cells give a steadier AF estimate.
-When none is within it, the closest is chosen and a warning is logged.
+(is_unstained_name), is a candidate. The choice is made on forward and side
+scatter, which tells apart cells of different tissues and preparations far
+better than their AF: each candidate's log10(FSC) x log10(SSC) is modelled as
+a Gaussian mixture, each cell single-stain control is matched to the single
+candidate under which its scatter is most likely (af_auto_assign, the same
+model the AF profile assignment uses), and the candidate matching the most
+controls is chosen. On the 7C panel, 34 of the 46 controls match their own
+unstained and 12 the spleen unstained; none match lung or liver.
+
+When candidates tie on matches, or no control could be matched, the tied
+candidates are compared on AF instead. Each candidate's dimmest cells are
+compared with those of the cell single-stain controls: the quarter of
+base-gate events whose brightest detector is lowest, which in a control are
+mostly its unstained cells. The reference is the per-detector median of these
+spectra across all cell controls.
+
+The mismatch looks at both the overall brightness and the shape of the AF
+spectrum, on the detectors that carry AF: those whose reference is at least
+AF_DETECTOR_FRACTION of the brightest reference detector (dimmer detectors
+hold mostly noise). On these, with r = log2(candidate / reference):
+  brightness = median(r), the overall brightness difference;
+  shape = the SHAPE_QUANTILE quantile of |r - brightness|, how far the worst
+          tenth of the detectors depart once the brightness is taken out.
+The mismatch is the larger of |brightness| and shape. A sample from another
+tissue can match in brightness on most detectors and still differ where its
+own AF peaks: on the 7C panel, the lung unstained is 2 to 2.5 times brighter
+than the controls' cells on UV6-UV11 (shape 0.81), while the controls' own
+unstained is about 8% dimmer throughout (brightness -0.12, shape 0.10).
+
+Among the tied candidates, the one with the smallest mismatch is chosen.
+Above MATCH_TOLERANCE (about 19% brightness difference) a warning is logged.
+The number of events decides only when no mismatch could be measured: tissue
+unstained samples are often acquired at many times the events of the
+controls' own unstained, and every candidate already has enough events for
+an AF estimate.
 
 Events are read as a random preview of at most PREVIEW_EVENTS per file, which
 gives the same scores as the whole files and keeps the comparison to a few
@@ -33,6 +58,8 @@ from honeychrome.controller_components.particle_type import is_bead_sample
 logger = logging.getLogger(__name__)
 
 MATCH_TOLERANCE = 0.25
+AF_DETECTOR_FRACTION = 0.1
+SHAPE_QUANTILE = 0.9
 PREVIEW_EVENTS = 20000
 
 _UNSTAINED_WORD = re.compile(r'unstained', re.IGNORECASE)
@@ -81,13 +108,19 @@ def cell_unstained_candidates(samples: dict) -> list:
 
 def default_cell_unstained(samples: dict, process: dict) -> str | None:
     """Tube name of the default unstained cell sample: the one stored in
-    process['default_cell_unstained'] while it is still a candidate, else the
-    first candidate; None without candidates."""
-    names = [samples['all_samples'][path] for path in cell_unstained_candidates(samples)]
+    process['default_cell_unstained'] (by select_cell_unstained) while it is
+    still a candidate; else the first candidate among the single-stain
+    controls, one named as unstained before one only marked as unstained;
+    else the first candidate; None without candidates."""
+    candidates = cell_unstained_candidates(samples)
+    names = [samples['all_samples'][path] for path in candidates]
     stored = process.get('default_cell_unstained')
     if stored in names:
         return stored
-    return names[0] if names else None
+    controls = set(samples.get('single_stain_controls', []))
+    in_controls = [path for path in candidates if path in controls]
+    in_controls.sort(key=lambda path: not is_unstained_name(samples['all_samples'][path], path))
+    return samples['all_samples'][in_controls[0]] if in_controls else (names or [None])[0]
 
 
 def dim_cells_spectrum(events: np.ndarray) -> np.ndarray:
@@ -97,24 +130,34 @@ def dim_cells_spectrum(events: np.ndarray) -> np.ndarray:
 
 
 def af_mismatch(spectrum: np.ndarray, reference: np.ndarray) -> float:
-    """Median over detectors of |log2(spectrum / reference)|, values below 1 taken as 1."""
-    ratio = np.clip(spectrum, 1, None) / np.clip(reference, 1, None)
-    return float(np.median(np.abs(np.log2(ratio))))
+    """Larger of the brightness and shape differences between two AF spectra,
+    in log2 units, on the detectors whose reference is at least
+    AF_DETECTOR_FRACTION of the brightest (see the module docstring). Values
+    below 1 are taken as 1."""
+    reference = np.asarray(reference, dtype=np.float64)
+    keep = reference >= AF_DETECTOR_FRACTION * reference.max()
+    ratio = np.log2(np.clip(spectrum[keep], 1, None) / np.clip(reference[keep], 1, None))
+    brightness = np.median(ratio)
+    shape = np.quantile(np.abs(ratio - brightness), SHAPE_QUANTILE)
+    return float(max(abs(brightness), shape))
 
 
 def choose_cell_unstained(rows: list) -> str | None:
-    """Path chosen from select_cell_unstained's rows: the most base-gate events
-    among those within MATCH_TOLERANCE, else the smallest mismatch. Without any
+    """Path chosen from select_cell_unstained's rows: the most scatter matches;
+    among candidates tied on matches, the smallest mismatch; without any
     mismatch (no cell controls could be read), the most base-gate events."""
     if not rows:
         return None
+    top = max(row['votes'] for row in rows)
+    rows = [row for row in rows if row['votes'] == top]
+    if len(rows) == 1:
+        return rows[0]['path']
     scored = [row for row in rows if row['mismatch'] is not None]
     if not scored:
-        return max(rows, key=lambda row: row['n_events'])['path']
-    matched = [row for row in scored if row['mismatch'] <= MATCH_TOLERANCE]
-    if matched:
-        return max(matched, key=lambda row: row['n_events'])['path']
+        return max(rows, key=lambda row: row['n_events'] or 0)['path']
     closest = min(scored, key=lambda row: row['mismatch'])
+    if closest['mismatch'] <= MATCH_TOLERANCE:
+        return closest['path']
     logger.warning(
         'No unstained cell sample matches the cell controls\' autofluorescence within %.2f; '
         'using the closest, "%s" (mismatch %.2f).', MATCH_TOLERANCE, closest['name'], closest['mismatch'])
@@ -160,9 +203,30 @@ def _base_gate_events(controller, path: str, gating, base_gate: str, layout: dic
     return gated, n_estimate
 
 
+def scatter_votes(controller, candidates: list, controls: list) -> dict:
+    """{candidate path: number of cell controls whose scatter is most likely
+    under that candidate's scatter model} (af_auto_assign, single best
+    reference). Empty when the scatter channels are unknown."""
+    from honeychrome.controller_components.af_auto_assign import suggest_af_profiles
+    from honeychrome.controller_components.particle_type import scatter_channel_pair, scatter_ceilings
+
+    raw_settings = controller.experiment.settings['raw']
+    pair = scatter_channel_pair(raw_settings, controller.experiment.cytometry.get('raw_plots'))
+    if pair is None or not controls:
+        return {}
+    names = controller.experiment.samples['all_samples']
+    found = suggest_af_profiles(controller.experiment_dir, {path: [names[path]] for path in candidates},
+                                controls, pair, scatter_ceilings(raw_settings, pair), max_references=1)
+    votes = {}
+    for detail in found['details'].values():
+        votes[detail['references'][0]] = votes.get(detail['references'][0], 0) + 1
+    return votes
+
+
 def select_cell_unstained(controller, gating, base_gate: str):
     """Path of the default unstained cell sample and the rows it was chosen
-    from (path, name, estimated base-gate events, mismatch). With one
+    from (path, name, scatter matches, estimated base-gate events, mismatch;
+    the last two are measured only for candidates tied on matches). With one
     candidate it is returned without reading any file; (None, []) without
     candidates. *gating* is the raw SampleGating, *base_gate* the gate the
     spectral controls are drawn from."""
@@ -173,34 +237,42 @@ def select_cell_unstained(controller, gating, base_gate: str):
     if len(candidates) <= 1:
         return (candidates[0] if candidates else None), []
 
-    layout = raw_layout(controller)
-    reference_spectra = []
-    for path in _reference_controls(samples, candidates):
-        try:
-            events, _ = _base_gate_events(controller, path, gating, base_gate, layout)
-        except Exception as e:
-            logger.warning(f'select_cell_unstained: could not read control "{path}": {e}')
-            continue
-        if len(events) >= 2:
-            reference_spectra.append(dim_cells_spectrum(events))
-    reference = np.median(reference_spectra, axis=0) if reference_spectra else None
+    controls = _reference_controls(samples, candidates)
+    try:
+        votes = scatter_votes(controller, candidates, controls)
+    except Exception as e:
+        logger.warning(f'select_cell_unstained: scatter matching failed: {e}')
+        votes = {}
+    rows = [{'path': path, 'name': samples['all_samples'][path], 'votes': votes.get(path, 0),
+             'n_events': None, 'mismatch': None} for path in candidates]
+    top = max(row['votes'] for row in rows)
+    tied = [row for row in rows if row['votes'] == top]
 
-    rows = []
-    for path in candidates:
-        row = {'path': path, 'name': samples['all_samples'][path], 'n_events': 0, 'mismatch': None}
-        try:
-            events, row['n_events'] = _base_gate_events(controller, path, gating, base_gate, layout)
-            if reference is not None and len(events) >= 2:
-                row['mismatch'] = af_mismatch(dim_cells_spectrum(events), reference)
-        except Exception as e:
-            logger.warning(f'select_cell_unstained: could not read unstained "{path}": {e}')
-        rows.append(row)
+    if len(tied) > 1:
+        layout = raw_layout(controller)
+        reference_spectra = []
+        for path in controls:
+            try:
+                events, _ = _base_gate_events(controller, path, gating, base_gate, layout)
+            except Exception as e:
+                logger.warning(f'select_cell_unstained: could not read control "{path}": {e}')
+                continue
+            if len(events) >= 2:
+                reference_spectra.append(dim_cells_spectrum(events))
+        reference = np.median(reference_spectra, axis=0) if reference_spectra else None
+        for row in tied:
+            try:
+                events, row['n_events'] = _base_gate_events(controller, row['path'], gating, base_gate, layout)
+                if reference is not None and len(events) >= 2:
+                    row['mismatch'] = af_mismatch(dim_cells_spectrum(events), reference)
+            except Exception as e:
+                logger.warning(f'select_cell_unstained: could not read unstained "{row["path"]}": {e}')
 
     chosen = choose_cell_unstained(rows)
     summary = '; '.join(
-        f'"{row["name"]}" {row["n_events"]} events, mismatch '
-        + ('n/a' if row['mismatch'] is None else f'{row["mismatch"]:.2f}')
+        f'"{row["name"]}" {row["votes"]} matches'
+        + ('' if row['mismatch'] is None else f', mismatch {row["mismatch"]:.2f}')
         for row in rows)
-    logger.info(f'select_cell_unstained: {len(reference_spectra)} cell controls as reference; {summary}; '
+    logger.info(f'select_cell_unstained: scatter of {len(controls)} cell controls; {summary}; '
                 f'chose "{samples["all_samples"].get(chosen, chosen)}"')
     return chosen, rows

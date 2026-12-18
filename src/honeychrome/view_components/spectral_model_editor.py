@@ -46,6 +46,8 @@ SSC_BACKUP_FIELDS = ("particle_type", "gate_channel", "gate_channel_locked", "sa
                      "gate_label", "neg_gate_label", "universal_negative_name", "use_cleaned")
 PARTICLE_TYPES = ["Beads", "Cells"]
 NEGATIVE_TYPES = ["Internal Negative", "Unstained Negative"]
+# item data of the bulk-negative entry that leaves the cell unstained to auto-generate
+AUTO_CELL_NEGATIVE = 'auto'
 
 
 
@@ -440,8 +442,8 @@ class SpectralControlsEditor(QFrame):
         self.bulk_negative_combo = QComboBox()
         self.bulk_negative_combo.installEventFilter(WheelBlocker(self.bulk_negative_combo))
         self.bulk_negative_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        # A cell unstained picked here is auto-generate's preference; until one is
-        # picked, auto-generate chooses the best-matching unstained itself.
+        # A cell unstained picked here is auto-generate's preference; with the Auto
+        # entry, auto-generate chooses the best-matching unstained itself.
         self._chosen_cell_negative = None
         self.bulk_negative_combo.activated.connect(self._on_bulk_negative_chosen)
         bulk_neg_layout.addWidget(self.bulk_negative_combo)
@@ -751,14 +753,23 @@ class SpectralControlsEditor(QFrame):
         prev = self.bulk_negative_combo.currentText()
         self.bulk_negative_combo.blockSignals(True)
         self.bulk_negative_combo.clear()
-        self.bulk_negative_combo.addItems([INTERNAL_NEGATIVE_SENTINEL] + options)
-        # Cells: show the user's pick, else the default cell unstained.
+        self.bulk_negative_combo.addItem(INTERNAL_NEGATIVE_SENTINEL)
+        if particle_type == 'Cells' and options:
+            # the unstained auto-generate chose, or before it has run, the default
+            # (the controls' own unstained when the single-stain controls hold one)
+            used = default_cell_unstained(self.samples, self.controller.experiment.process)
+            self.bulk_negative_combo.addItem(f'Auto: {used}' if used in options else 'Auto (best match)',
+                                             AUTO_CELL_NEGATIVE)
+        self.bulk_negative_combo.addItems(options)
+        # Cells: show the user's pick, else Auto.
         # Beads: restore the previous selection if still available.
         # Otherwise default to the first available unstained sample instead
         # of Internal Negative.
         if particle_type == 'Cells':
-            shown = self._chosen_cell_negative or default_cell_unstained(self.samples, self.controller.experiment.process)
+            shown = self._chosen_cell_negative
             idx = self.bulk_negative_combo.findText(shown) if shown else -1
+            if idx < 0:
+                idx = self.bulk_negative_combo.findData(AUTO_CELL_NEGATIVE)
         else:
             idx = self.bulk_negative_combo.findText(prev) if prev and prev != INTERNAL_NEGATIVE_SENTINEL else -1
         if idx >= 0:
@@ -769,9 +780,11 @@ class SpectralControlsEditor(QFrame):
         self.bulk_negative_combo.blockSignals(False)
 
     def _on_bulk_negative_chosen(self):
-        """Remember a cell unstained the user picked, as auto-generate's preference."""
+        """Remember a cell unstained the user picked, as auto-generate's preference;
+        the Auto entry clears it."""
         if self.bulk_particle_type_combo.currentText() == 'Cells':
-            self._chosen_cell_negative = self.bulk_negative_combo.currentText()
+            auto = self.bulk_negative_combo.currentData() == AUTO_CELL_NEGATIVE
+            self._chosen_cell_negative = None if auto else self.bulk_negative_combo.currentText()
 
     def _has_unstained_cell_sample(self) -> bool:
         """True if at least one loaded sample is tagged/named "unstained"
@@ -826,6 +839,8 @@ class SpectralControlsEditor(QFrame):
         """Set universal_negative_name for all controls matching the selected particle type."""
         particle_type = self.bulk_particle_type_combo.currentText()
         new_negative = self.bulk_negative_combo.currentText()
+        if self.bulk_negative_combo.currentData() == AUTO_CELL_NEGATIVE:
+            new_negative = default_cell_unstained(self.samples, self.controller.experiment.process)
         if not new_negative:
             return
 
@@ -1300,6 +1315,7 @@ class SpectralControlsEditor(QFrame):
     def refresh_table_and_enable(self):
         # self.model.layoutChanged.emit() # consider refreshing at this point... but it may cause crash
         self.refresh_comboboxes()
+        self._refresh_bulk_negative_combo()
         self.setEnabled(True)
         # show the selected controls' profiles (all of them when none is selected)
         QTimer.singleShot(300, self._show_selected_profiles)
