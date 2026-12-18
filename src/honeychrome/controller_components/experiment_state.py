@@ -26,7 +26,7 @@ import logging
 import shutil
 from pathlib import Path
 
-from honeychrome.controller_components import experiment_paths
+from honeychrome.controller_components import audit, experiment_paths
 from honeychrome.experiment_model import safe_save
 
 log = logging.getLogger(__name__)
@@ -89,7 +89,8 @@ class ExperimentStateStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             text = json.dumps({'experiment_id': self.experiment_id, 'values': self._values},
                               indent=1, default=_jsonable)
-            safe_save(text, str(self.path))
+            saved = safe_save(text, str(self.path))
+            audit.state_written(self.path, text, saved)
             self._dirty = False
         except Exception:
             log.exception("could not write %s", self.path)

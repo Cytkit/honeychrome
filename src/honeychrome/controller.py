@@ -65,7 +65,7 @@ from honeychrome.controller_components.autospectral_functions import (
         refresh_envelope_entry,
      )
 from honeychrome.settings import af_index_channel
-from honeychrome.controller_components import af_posterior, experiment_paths, unmix_method
+from honeychrome.controller_components import af_posterior, audit, experiment_paths, unmix_method
 from honeychrome.controller_components.job_gate import JobGate
 from honeychrome.controller_components.sample_loader import AFState
 
@@ -112,6 +112,7 @@ class Controller(QObject):
         # file io
         self.experiment = ExperimentModel()
         self.experiment_dir = None
+        self.audit_service = None
         self.current_sample = None
         self.current_sample_path = None
         self.live_sample_path = None
@@ -210,6 +211,7 @@ class Controller(QObject):
     def new_experiment(self, experiment_path, template_path=None):
         # get experiment_path from gui
         experiment_path = Path(experiment_path).with_suffix('.kit')
+        self._close_audit_service()
         if template_path is not None:
             self.experiment.load(template_path)
             logger.info(f'Controller: template loaded {template_path}')
@@ -222,6 +224,7 @@ class Controller(QObject):
 
         add_recent_file(experiment_path)
         self.experiment_dir = self.experiment.generate_subdirs()
+        self.audit_service = audit.open_service(self.experiment_dir, experiment_path, created=True)
         self.current_mode = 'raw'
         self.initialise_ephemeral_data()
         logger.info(f'Controller: new experiment created {self.experiment_dir}')
@@ -341,10 +344,13 @@ class Controller(QObject):
 
     @with_busy_cursor
     def load_experiment(self, experiment_path):
-        if self.experiment.load(experiment_path):
+        needs_id = self.experiment.load(experiment_path)
+        self._close_audit_service()
+        if needs_id:
             # Keep the id just given to an experiment saved before ids existed.
             self.experiment.save()
         self.experiment_dir = self.experiment.generate_subdirs()
+        self.audit_service = audit.open_service(self.experiment_dir, experiment_path)
         add_recent_file(experiment_path)
         experiment_paths.migrate(self.experiment_dir)
         experiment_paths.prune_cache(self.experiment_dir)
@@ -371,6 +377,11 @@ class Controller(QObject):
         #     print(f'Controller: set current sample path to {self.current_sample_path}')
         # else:
         #     self.current_sample_path = None
+
+    def _close_audit_service(self):
+        if self.audit_service is not None:
+            self.audit_service.close()
+            self.audit_service = None
 
     def _save_cleaned_events(self):
         """Write cleaned_events to JSON meta (.kit) and numpy sidecar (.cleaned.npz)."""
