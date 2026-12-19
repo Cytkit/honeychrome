@@ -114,7 +114,13 @@ class MainWindow(QMainWindow):
         self.cytometry_grid_unmixed = CytometryGridWidget(bus, parent=self, mode='unmixed', gating_tree=self.gating_tree_unmixed)
         self.tip_unmixed = QWidget()
         container_layout = QVBoxLayout(self.tip_unmixed)
-        container_layout.addWidget(QLabel('Unmixed data requires a spectral model.\nTo see unmixed data, first define the spectral controls (spectral process tab) and calculate the unmixing matrix.'))
+        if self.controller.experiment.experiment_type == 'unmixed':
+            tip = ('This experiment analyses FCS files that are already unmixed.\n'
+                   'Put them in the Unmixed folder of the experiment, then use File > Import FCS Files.')
+        else:
+            tip = ('Unmixed data requires a spectral model.\nTo see unmixed data, first define the spectral controls '
+                   '(spectral process tab) and calculate the unmixing matrix.')
+        container_layout.addWidget(QLabel(tip))
         container_layout.addStretch(100)
         self.cytometry_toolbar_unmixed = CytometryToolbar(bus, parent=self.cytometry_grid_unmixed)
         self.cytometry_grid_unmixed.set_toolbar(self.cytometry_toolbar_unmixed)
@@ -137,6 +143,8 @@ class MainWindow(QMainWindow):
         # file menu actions
         action_new = QAction(icon('file'), "New Experiment (default template)", self)
         action_new.triggered.connect(self.bus.newExpRequested)
+        action_new_unmixed = QAction(icon('file'), "New Experiment (unmixed FCS files)", self)
+        action_new_unmixed.triggered.connect(self.bus.newUnmixedExpRequested)
         action_new_from_this_template = QAction(icon('file-plus'), "New Experiment (this experiment as template)", self)
         action_new_from_this_template.triggered.connect(self.bus.newExpRequestedFromThisTemplate)
         action_new_from_choose_template = QAction(icon("file-spark"), "New Experiment (choose template)", self)
@@ -164,6 +172,7 @@ class MainWindow(QMainWindow):
         self.populate_recent_menu(recent_menu)
 
         file_menu.addAction(action_new)
+        file_menu.addAction(action_new_unmixed)
         file_menu.addAction(action_new_from_this_template)
         file_menu.addAction(action_new_from_choose_template)
         file_menu.addAction(action_open)
@@ -176,7 +185,8 @@ class MainWindow(QMainWindow):
         file_menu.addAction(action_generate_report)
         file_menu.addAction(action_quit)
         # these replace the experiment or run a heavy job
-        guard_while_busy(self.controller, action_new, action_new_from_this_template, action_new_from_choose_template,
+        guard_while_busy(self.controller, action_new, action_new_unmixed, action_new_from_this_template,
+                         action_new_from_choose_template,
                          action_open, recent_menu.menuAction(), action_import_fcs_files, action_export_all)
 
         # edit menu
@@ -373,6 +383,10 @@ class MainWindow(QMainWindow):
         autospectral_tab_widget.setLayout(autospectral_tab_layout)
         autospectral_tab_layout.addWidget(self.autospectral_widget)
         self.tabs.addTab(autospectral_tab_widget, AUTOSPECTRAL_TAB_NAME)
+        if self.controller.experiment.experiment_type == 'unmixed':
+            index = self.tabs.indexOf(autospectral_tab_widget)
+            self.tabs.setTabEnabled(index, False)
+            self.tabs.setTabToolTip(index, 'Not used for experiments made from unmixed FCS files')
 
         # --- Unmixed ---
         self.unmixed_tab = QWidget()
@@ -623,7 +637,7 @@ class MainWindow(QMainWindow):
         if not self.autospectral_widget.show_page(name):
             return
         index = self.tabs.indexOf(self.autospectral_widget.parentWidget())
-        if index >= 0:
+        if index >= 0 and self.tabs.isTabEnabled(index):
             self.tabs.setCurrentIndex(index)
 
     @Slot(bool)

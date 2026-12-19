@@ -2629,15 +2629,18 @@ class Controller(QObject):
                 self.experiment.cytometry['gating'] = to_gml(unmixed_gating)
                 unmixed_gate_names = [g[0] for g in unmixed_gating.get_gate_ids()]
 
-                # copy all non-fl plots from raw
+                # copy all non-fl plots from raw; fl plots too when the raw channels are the unmixed ones
+                copy_fluorescence = self.experiment.experiment_type == 'unmixed'
                 self.experiment.cytometry['plots'] = []
                 for plot in self.data_for_cytometry_plots_raw['plots']:
                     if plot['type'] == 'hist1d':
-                        if self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_x']) in self.data_for_cytometry_plots_raw['fluoro_indices']:
+                        if (not copy_fluorescence and self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_x'])
+                                in self.data_for_cytometry_plots_raw['fluoro_indices']):
                             continue
                     elif plot['type'] == 'hist2d':
-                        if (self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_x']) in self.data_for_cytometry_plots_raw['fluoro_indices']
-                        or self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_y']) in self.data_for_cytometry_plots_raw['fluoro_indices']):
+                        if not copy_fluorescence and (
+                                self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_x']) in self.data_for_cytometry_plots_raw['fluoro_indices']
+                                or self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_y']) in self.data_for_cytometry_plots_raw['fluoro_indices']):
                             continue
                     elif plot['type'] == 'ribbon':
                         continue

@@ -6,11 +6,17 @@ The scenarios use files a user would really have: unmixed FCS files exported by 
 Honeychrome experiment, and files laid out as other software exports them.
 """
 
+import json
+import queue
 import shutil
 from pathlib import Path
 
 import numpy as np
 import pytest
+import shiboken6
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QFileDialog, QLabel
 
 from honeychrome.controller import Controller
 from honeychrome.controller_components import functions as fn
@@ -262,3 +268,124 @@ def test_files_with_different_channels_are_refused(tmp_path):
     message = str(next(w.message for w in refused if 'same channels' in str(w.message)))
     assert 'APC-A' in message and 'PE-A' in message
     assert controller.experiment.process['spectral_model'] == []
+
+
+def test_unmixed_experiment_shows_a_histogram_of_each_fluorescence_channel(tmp_path):
+    files, _shown = _honeychrome_exports(tmp_path)
+    controller = _import(_new_unmixed_experiment(tmp_path), files)
+
+    histograms = [p['channel_x'] for p in controller.experiment.cytometry['plots'] if p['type'] == 'hist1d']
+    assert set(syn.FLUOR_LABELS) <= set(histograms)
+
+
+# --- The main window ---------------------------------------------------------------------
+
+@pytest.fixture
+def view(qtbot, monkeypatch):
+    """The app's View and Controller, without network, plugins, recent files or saved window layout."""
+    from honeychrome import view as view_module
+    from honeychrome.controller_components import plugin_loaders
+    from honeychrome.view_components import main_window, splash_dialog
+
+    monkeypatch.setattr(view_module, 'add_recent_file', lambda path: None)
+    monkeypatch.setattr(splash_dialog, 'check_for_updates', lambda: None)
+    monkeypatch.setattr(main_window.MainWindow, 'save_state', lambda self: None)
+    monkeypatch.setattr(plugin_loaders, 'load_plugin_modules', lambda: {})
+    controller = Controller(oscilloscope_traces_queue=queue.Queue())  # no instrument: the oscilloscope stays empty
+    app_view = view_module.View(controller=controller)
+    controller.bus = app_view.bus
+    qtbot.addWidget(app_view.splash)
+    yield app_view
+    window = app_view.main_window
+    if window is not None and shiboken6.isValid(window):
+        qtbot.waitUntil(lambda: not window._plugin_loader.isRunning())
+        window.close()
+
+
+def _choose_new_file(monkeypatch, path):
+    """Answer the New Experiment file dialog with *path*."""
+    from honeychrome import view as view_module
+
+    class Dialog:
+        def __init__(self, parent):
+            pass
+
+        def exec(self):
+            return QFileDialog.Accepted
+
+        def selectedFiles(self):
+            return [str(path)]
+
+    monkeypatch.setattr(view_module, 'NewFileDialog', Dialog)
+
+
+def _tab(window, title):
+    return next(i for i in range(window.tabs.count()) if window.tabs.tabText(i) == title)
+
+
+def _current_tab(window):
+    return window.tabs.tabText(window.tabs.currentIndex())
+
+
+def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(view, qtbot, monkeypatch, tmp_path):
+    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
+    qtbot.mouseClick(view.splash.btn_new_unmixed, Qt.MouseButton.LeftButton)
+
+    window = view.main_window
+    assert view.controller.experiment.experiment_type == 'unmixed'
+    assert _current_tab(window) == 'Unmixed Data' and view.controller.current_mode == 'unmixed'
+    assert not window.tabs.isTabEnabled(_tab(window, 'AutoSpectral'))
+    assert window.tabs.isTabEnabled(_tab(window, 'Raw Data'))
+    assert window.tabs.isTabEnabled(_tab(window, 'Spectral Process'))
+    assert 'Import FCS Files' in window.tip_unmixed.findChild(QLabel).text()
+
+
+def test_raw_experiment_still_opens_on_raw_data_with_every_tab(view, qtbot, monkeypatch, tmp_path):
+    _choose_new_file(monkeypatch, tmp_path / 'raw')
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+
+    window = view.main_window
+    assert view.controller.experiment.experiment_type == 'raw'
+    assert _current_tab(window) == 'Raw Data' and view.controller.current_mode == 'raw'
+    assert all(window.tabs.isTabEnabled(i) for i in range(window.tabs.count()))
+
+
+def test_file_menu_creates_an_unmixed_experiment(view, qtbot, monkeypatch, tmp_path):
+    _choose_new_file(monkeypatch, tmp_path / 'raw')
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
+    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
+
+    action = next(a for a in view.main_window.findChildren(QAction) if a.text() == 'New Experiment (unmixed FCS files)')
+    action.trigger()
+    assert view.controller.experiment.experiment_type == 'unmixed'
+    assert _current_tab(view.main_window) == 'Unmixed Data'
+
+
+def test_unmixed_experiment_shows_its_data_once_the_files_are_imported(view, qtbot, monkeypatch, tmp_path):
+    (tmp_path / 'exports').mkdir()
+    files, shown = _honeychrome_exports(tmp_path / 'exports')
+    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
+    qtbot.mouseClick(view.splash.btn_new_unmixed, Qt.MouseButton.LeftButton)
+    controller = view.controller
+    for path in files:
+        shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)
+    ImportFCSController(controller.experiment).reconfigure_experiment_from_fcs_files()
+    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
+
+    view.bus.reloadExpRequested.emit()  # what the Import FCS Files dialog does when it has finished
+    window = view.main_window
+    assert controller.experiment.process['unmixing_matrix'] is not None
+    assert _current_tab(window) == 'Unmixed Data'
+    assert window.tip_unmixed.isHidden() and not window.cytometry_grid_unmixed.isHidden()
+    kit = Path(controller.experiment.experiment_path)
+    qtbot.waitUntil(lambda: json.loads(kit.read_text(encoding='utf-8'))['process']['unmixing_matrix'] is not None,
+                    timeout=10000)
+
+    sample = _sample(controller, 'plain_sample')
+    with qtbot.waitSignal(view.bus.statusMessage, timeout=10000,
+                          check_params_cb=lambda message: 'Loaded sample' in message):
+        view.bus.loadSampleRequested.emit(sample)
+    pnn = controller.experiment.settings['unmixed']['event_channels_pnn']
+    np.testing.assert_allclose(controller.unmixed_event_data[:, pnn.index('F1')], shown['plain_sample']['F1'],
+                               rtol=1e-5, atol=1e-2)

@@ -111,6 +111,7 @@ class View(QObject):
     def _connect_signals(self):
         # file actions
         self.bus.newExpRequested.connect(self.new_experiment)
+        self.bus.newUnmixedExpRequested.connect(self.new_unmixed_experiment)
         self.bus.newExpRequestedFromTemplate.connect(self.new_from_template)
         self.bus.newExpRequestedFromThisTemplate.connect(self.new_from_this_template)
         self.bus.openExpRequested.connect(self.open_experiment)
@@ -220,16 +221,23 @@ class View(QObject):
         self.load_main_window_with_experiment_and_template(self.controller.experiment.experiment_path)
 
     @Slot(str)
-    def load_main_window_with_experiment_and_template(self, experiment_file, new=False, template_path=None):
+    def load_main_window_with_experiment_and_template(self, experiment_file, new=False, template_path=None,
+                                                      experiment_type='raw'):
         if self._reload_refused():
             return
         try:
             self.current_window.blockSignals(True)
 
             if new:
-                self.controller.new_experiment(experiment_file, template_path=template_path)
+                self.controller.new_experiment(experiment_file, template_path=template_path,
+                                               experiment_type=experiment_type)
             else:
                 self.controller.load_experiment(experiment_file)
+            process = self.controller.experiment.process
+            unmixed = self.controller.experiment.experiment_type == 'unmixed'
+            if unmixed and process['spectral_model'] and not process['unmixing_matrix']:
+                # just imported: unmix with the channel assignment the import made, before the window is built
+                self.controller.refresh_spectral_process()
 
             self.main_window = MainWindow(bus=self.bus, controller=self.controller, is_dark=self.is_dark)
             self.main_window.restore_state()
@@ -238,7 +246,13 @@ class View(QObject):
             self.current_window.close() #used to crash on this line complaining Internal C++ object (MainWindow) already deleted, cytometry_grid_widget.py line 245, in init_grid, 'NoneType' object is not subscriptable
 
             self.init_plot_grids_and_gating_trees()
-            self.controller.set_mode('Raw Data')
+            if unmixed:
+                self.main_window.tabs.blockSignals(True)
+                self.main_window.tabs.setCurrentWidget(self.main_window.unmixed_tab)
+                self.main_window.tabs.blockSignals(False)
+                self.controller.set_mode('Unmixed Data')
+            else:
+                self.controller.set_mode('Raw Data')
             self.current_window = self.main_window
 
             self.bus.setMainWindowTitle.emit(str(self.controller.experiment_dir))
@@ -344,6 +358,13 @@ class View(QObject):
 
     @Slot()
     def new_experiment(self):
+        self._new_experiment('raw')
+
+    @Slot()
+    def new_unmixed_experiment(self):
+        self._new_experiment('unmixed')
+
+    def _new_experiment(self, experiment_type):
         if self._reload_refused():
             return
         # Modal: the experiment is loaded only after the native save panel has
@@ -352,7 +373,7 @@ class View(QObject):
         if new_file_dialog.exec() == QFileDialog.Accepted:
             file = Path(new_file_dialog.selectedFiles()[0]).with_suffix('.kit')
             add_recent_file(file)
-            self.load_main_window_with_experiment_and_template(file, new=True)
+            self.load_main_window_with_experiment_and_template(file, new=True, experiment_type=experiment_type)
 
     @Slot()
     def open_experiment(self):
