@@ -142,9 +142,9 @@ class ExperimentModel:
     @property
     def experiment_type(self) -> str:
         """'raw' (from raw detector data) or 'unmixed' (from already-unmixed files)."""
-        return self.settings['experiment_type']
+        return self.settings.get('experiment_type', 'raw')
 
-    def create(self, experiment_path):
+    def create(self, experiment_path, experiment_type='raw'):
         self.experiment_path = str(experiment_path)
         ### copy defaults from experiment settings ###
         self.settings = deepcopy(settings_default)
@@ -153,6 +153,11 @@ class ExperimentModel:
         self.cytometry = deepcopy(cytometry_default)
         self.statistics = []
         self.new_identity()
+        self.settings['experiment_type'] = experiment_type
+        if experiment_type == 'unmixed':
+            # Unmixed/ holds the input files; exports go to Export/Unmixed
+            self.settings['raw']['raw_samples_subdirectory'] = 'Unmixed'
+            self.settings['raw']['single_stain_controls_subdirectory'] = 'Unmixed/Single stain controls'
 
         ### set up default raw gating, raw transforms, raw plots ---- check that this corresponds with default channels
         self.cytometry['raw_transforms'] = assign_default_transforms(self.settings['raw'])

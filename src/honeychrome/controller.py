@@ -208,7 +208,7 @@ class Controller(QObject):
         # signals: note controller actions are connected in view
         self.bus = None
 
-    def new_experiment(self, experiment_path, template_path=None):
+    def new_experiment(self, experiment_path, template_path=None, experiment_type='raw'):
         # get experiment_path from gui
         experiment_path = Path(experiment_path).with_suffix('.kit')
         if template_path is not None:
@@ -217,7 +217,7 @@ class Controller(QObject):
             self.experiment.experiment_path = str(experiment_path)
             self.experiment.new_identity()
         else:
-            self.experiment.create(experiment_path) # initialises and saves experiment
+            self.experiment.create(experiment_path, experiment_type) # initialises and saves experiment
         self.experiment.settings['auto_clean_controls'] = settings.auto_clean_controls_retrieved  # app default for new experiments
         self.experiment.save()
 
@@ -893,7 +893,9 @@ class Controller(QObject):
 
     def initialise_ephemeral_data(self, scope=None):
         # called when an experiment is created or loaded (or spectral process is refreshed)
-        self.experiment_compatible_with_acquisition = settings.event_channels_pnn == self.experiment.settings['raw']['event_channels_pnn'] #todo should refer to instrument/analyst/acq config rather than defaults
+        self.experiment_compatible_with_acquisition = (
+            self.experiment.experiment_type == 'raw'
+            and settings.event_channels_pnn == self.experiment.settings['raw']['event_channels_pnn'])  #todo should refer to instrument/analyst/acq config rather than defaults
         self.filter_raw_fluorescence_channels()
 
         if scope is None:

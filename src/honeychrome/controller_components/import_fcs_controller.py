@@ -7,7 +7,7 @@ from PySide6.QtCore import QObject, Signal, Slot, QTimer
 from flowkit import GatingStrategy, Dimension, gates
 from flowio import FlowData
 
-from honeychrome.controller_components.functions import timer, apply_gates_in_place, apply_transfer_matrix, calc_stats, all_same, assign_default_transforms, generate_transformations
+from honeychrome.controller_components.functions import timer, apply_gates_in_place, apply_transfer_matrix, calc_stats, all_same, assign_default_transforms, generate_transformations, parse_spillover
 from honeychrome.controller_components.gml_functions_mod_from_flowkit import to_gml
 from honeychrome.settings import settings_default, process_default, cytometry_default, af_channels
 from honeychrome.controller_components.cytometer_whitelist import resolve_cytometer_params
@@ -45,6 +45,40 @@ def unrecognised_fluorescence_ids(pnn, whitelisted):
         and ch not in _HONEYCHROME_DERIVED_CHANNELS
         and not _NON_FLUOR_PATTERN.search(ch)
     ]
+
+
+def unmixed_spectral_process(fl_pnn, pns_by_pnn, spillover_texts):
+    """(spectral model, profiles, spillover, note) for files that are already unmixed.
+
+    Each fluorescence channel is assigned to itself, as Channel Assignment in the
+    spectral model editor does, so the unmixing matrix is the identity; its $PnS
+    becomes the antigen. The files' $SPILLOVER is used when every file carries
+    the same one, as their values are taken to be not yet compensated.
+    """
+    model = []
+    for ch in fl_pnn:
+        antigen = (pns_by_pnn.get(ch) or '').strip()
+        model.append({'label': ch, 'antigen': antigen if antigen != ch else '',
+                      'control_type': 'Channel Assignment', 'particle_type': '', 'gate_channel': ch,
+                      'sample_name': '', 'sample_path': '', 'gate_label': ''})
+    profiles = {ch: np.eye(len(fl_pnn))[i].tolist() for i, ch in enumerate(fl_pnn)}
+
+    note = None
+    matrices = []
+    for path, text in spillover_texts.items():
+        try:
+            matrices.append(None if text is None else parse_spillover(text, fl_pnn))
+        except ValueError as e:
+            note = f'The compensation matrix ($SPILLOVER) of {path} could not be read ({e}); none is applied.'
+            matrices = []
+            break
+    spillover = np.eye(len(fl_pnn))
+    if matrices and matrices[0] is not None and all(m is not None and np.array_equal(m, matrices[0]) for m in matrices):
+        spillover = matrices[0]
+    elif any(m is not None for m in matrices):
+        note = ('The files do not all carry the same compensation matrix ($SPILLOVER); none is applied. '
+                'Set the compensation in the Spectral Process tab.')
+    return model, profiles, spillover.tolist(), note
 
 
 def _extract_pnv_values(text_dict, n_channels):
@@ -158,12 +192,14 @@ class ImportFCSController(QObject):
 
         if len(raw_samples) > 0:
             try:
+                unmixed = self.experiment.experiment_type == 'unmixed'
                 # load samples one by one, print name, datetime, number of events, file location
                 # all_sample_meta = {}
                 # all_sample_channels = {}
                 all_sample_pnn = {}
                 all_sample_pnr = {}
                 all_sample_pnv = {}
+                all_sample_spillover = {}
                 first_sample_metadata = None
                 for n, sample_path in enumerate(raw_samples):
                     # Replace NA keyword values before any numeric conversion.
@@ -174,6 +210,8 @@ class ImportFCSController(QObject):
                     all_sample_pnn[sample_path] = _fd.pnn_labels
                     all_sample_pnr[sample_path] = _fd.pnr_values
                     all_sample_pnv[sample_path] = _extract_pnv_values(_fd.text, len(_fd.pnn_labels))
+                    all_sample_spillover[sample_path] = next(
+                        (v for k, v in _fd.text.items() if k.lower().lstrip('$') in ('spillover', 'spill')), None)
                     if first_sample_metadata is None:
                         first_sample_metadata = _fd
 
@@ -189,6 +227,7 @@ class ImportFCSController(QObject):
                 cyt_info = resolve_cytometer_params(
                     all_pnn=representative_pnn,
                     text_keywords=sample_metadata.text,
+                    unmixed=unmixed,
                 )
                 channel_mismatch_note = None  # set below if files differ; folded into the single end-of-import dialog
                 time_missing_note = None  # set below if no Time channel; folded into the same dialog
@@ -213,6 +252,7 @@ class ImportFCSController(QObject):
                     _fl_ids = [
                         i for i in cyt_info.fluorescence_channel_ids
                         if representative_pnn[i] in _common_pnn
+                        and representative_pnn[i] not in _HONEYCHROME_DERIVED_CHANNELS
                     ]
                     _sc_base = [ch.rsplit('-', 1)[0] for ch in cyt_info.scatter_param]
                     _sc_extra_pat = (
@@ -235,6 +275,20 @@ class ImportFCSController(QObject):
                     )
                 else:
                     whitelisted_pnn = [ch for ch in representative_pnn if ch in _common_pnn]
+
+                # Honeychrome exports carry the AF channels only for samples with an AF profile
+                unmixed_drops = {sp: [ch for ch in chs if ch not in _HONEYCHROME_DERIVED_CHANNELS]
+                                 for sp, chs in _per_file_drops.items()}
+                unmixed_drops = {sp: chs for sp, chs in unmixed_drops.items() if chs}
+                if unmixed and unmixed_drops:
+                    listed = '\n'.join(f'  {sp}: ' + ', '.join(chs) for sp, chs in unmixed_drops.items())
+                    text = ('Cannot set up the experiment file:\n'
+                            'All the files of an unmixed experiment must have the same channels. '
+                            'These channels are not in every file:\n' + listed)
+                    warnings.warn(text)
+                    if self.bus:
+                        self.bus.warningMessage.emit(text)
+                    return
 
                 if _per_file_drops:
                     # Stash rather than emit immediately — combined into the single
@@ -449,6 +503,16 @@ class ImportFCSController(QObject):
                     self.experiment.settings['raw']['scatter_display_ceiling'] = (
                         cyt_info.scatter_display_ceiling if cyt_info is not None else {}
                     )
+
+                    spillover_note = None
+                    if unmixed:
+                        fl_pnn = [event_channels_pnn[i] for i in fluorescence_channel_ids]
+                        model, profiles, spillover, spillover_note = unmixed_spectral_process(
+                            fl_pnn, dict(zip(sample_metadata.pnn_labels, sample_metadata.pns_labels)),
+                            all_sample_spillover)
+                        self.experiment.process.update({'fluorescence_channel_filter': 'all_fluorescence',
+                                                        'spectral_model': model, 'profiles': profiles,
+                                                        'spillover': spillover})
 
                     # set up raw transforms — restrict to whitelisted channels to avoid
                     # building hundreds of transforms for FACSDiscover derived parameters
@@ -673,6 +737,7 @@ class ImportFCSController(QObject):
                             time_missing_note,
                             voltage_mismatch_note,
                             voltage_unavailable_note,
+                            spillover_note,
                         ) if n
                     ]
                     if landmark_note:

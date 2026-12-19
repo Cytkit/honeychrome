@@ -780,6 +780,29 @@ def _format_spillover(fl_pnn: list[str], spillover: np.ndarray) -> str:
     names = ','.join(fl_pnn)
     return f'{n},{names},{vals}'
 
+
+def parse_spillover(text, fl_pnn: list[str]) -> np.ndarray | None:
+    """
+    The FCS $SPILLOVER *text* as a square matrix over *fl_pnn*, the reverse of _format_spillover.
+    Channels the text does not name keep 1 on the diagonal; None when it names none of *fl_pnn*.
+    Raises ValueError when the text is not a $SPILLOVER matrix.
+    """
+    parts = [p.strip() for p in str(text).split(',')]
+    n = int(parts[0])
+    names = parts[1:1 + n]
+    values = np.array([float(v) for v in parts[1 + n:]])
+    if len(names) != n or values.size != n * n:
+        raise ValueError(f'$SPILLOVER names {len(names)} channels with {values.size} values, expected {n} and {n * n}')
+    values = values.reshape(n, n)
+    position = {name: i for i, name in enumerate(names)}
+    named = [i for i, ch in enumerate(fl_pnn) if ch in position]
+    if not named:
+        return None
+    spillover = np.eye(len(fl_pnn))
+    rows = [position[fl_pnn[i]] for i in named]
+    spillover[np.ix_(named, named)] = values[np.ix_(rows, rows)]
+    return spillover
+
 def write_fcs(
     event_data: np.ndarray,  # (n_events, n_channels), float32 written row-major
     keywords: dict[str, str],

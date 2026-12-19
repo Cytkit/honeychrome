@@ -270,6 +270,7 @@ class CytometerInfo:
 def resolve_cytometer_params(
     all_pnn: list[str],
     text_keywords: dict[str, str],
+    unmixed: bool = False,
 ) -> Optional[CytometerInfo]:
     """
     Identify the cytometer and derive the fluorescence channel indices.
@@ -282,6 +283,9 @@ def resolve_cytometer_params(
     text_keywords : dict[str, str]
         The FCS TEXT segment as a flat dict (FlowData.text).  Keys are used
         case-insensitively.
+    unmixed : bool
+        True for already-unmixed files, whose fluorescence channels are named
+        after fluorophores: the detector-name pattern is not applied.
 
     Returns
     -------
@@ -305,7 +309,7 @@ def resolve_cytometer_params(
     if matched is None:
         return None
 
-    detector_names = _derive_detector_cols(all_pnn, matched)
+    detector_names = _derive_detector_cols(all_pnn, matched, positive=not unmixed)
     detector_names = _order_detectors(detector_names, matched.db_col, bare_names=matched.db_col_bare_names)
 
     # Map back to indices in the original all_pnn list
@@ -436,7 +440,7 @@ def _match_cytometer(
 # Internal derivation logic  (mirrors .derive_detector_cols in R)
 # ---------------------------------------------------------------------------
 
-def _derive_detector_cols(all_pnn: list[str], params: _CytParams) -> list[str]:
+def _derive_detector_cols(all_pnn: list[str], params: _CytParams, positive: bool = True) -> list[str]:
     """Apply exclusion (and optionally positive) filters to the $PnN list."""
 
     excl_pattern = "|".join(params.non_spectral_pat)
@@ -447,7 +451,7 @@ def _derive_detector_cols(all_pnn: list[str], params: _CytParams) -> list[str]:
     ]
 
     # Positive pass — FACSDiscover only
-    if params.spectral_pat:
+    if positive and params.spectral_pat:
         cols = [ch for ch in cols if re.search(params.spectral_pat, ch)]
         if not cols:
             logger.error(
