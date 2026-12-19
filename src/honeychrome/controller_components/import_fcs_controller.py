@@ -296,8 +296,11 @@ class ImportFCSController(QObject):
                 all_sample_pnr = [list(all_sample_pnr[sample_path]) for sample_path in raw_samples]
 
                 if True:  # always proceed — consistency guaranteed by subset check above
-                    # other bits of experiment reset to default
+                    # other bits of experiment reset to default, except the user's export folder
+                    export_folder = self.experiment.settings['unmixed'].get('unmixed_samples_subdirectory')
                     self.experiment.settings['unmixed'] = deepcopy(settings_default['unmixed'])
+                    if export_folder:
+                        self.experiment.settings['unmixed']['unmixed_samples_subdirectory'] = export_folder
                     self.experiment.process = deepcopy(process_default)
                     self.experiment.cytometry = deepcopy(cytometry_default)
 

@@ -261,7 +261,7 @@ raw_settings = {
 }
 
 unmixed_settings = {
-    'unmixed_samples_subdirectory': 'Unmixed',
+    'unmixed_samples_subdirectory': 'Export/Unmixed',
     'area_channels': None,
     'height_channels': None,
     'width_channels': None,

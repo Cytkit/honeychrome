@@ -526,7 +526,6 @@ def calculate_spectral_process(raw_settings, spectral_model, profiles,
     af_channel_ids = [event_channels_pnn.index(c) for c in settings.af_channels]
 
     unmixed_settings = {
-        'unmixed_samples_subdirectory': 'Unmixed',
         'area_channels': area_channels,
         'height_channels': height_channels,
         'width_channels': width_channels,

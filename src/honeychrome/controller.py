@@ -2656,6 +2656,7 @@ class Controller(QObject):
                     self._carry_over_unmixed_cytometry(previous_unmixed)
         elif not (spectral_model and spectral_model_valid):
             unmixed_settings = settings_default['unmixed'].copy()
+            unmixed_settings.pop('unmixed_samples_subdirectory')  # the user's export folder stays
             self.experiment.settings['unmixed'].update(unmixed_settings)
 
             self.experiment.process.update({'condition_number': None, 'similarity_matrix': None, 'hotspot_matrix': None, 'unmixing_matrix': None, 'spillover': None})

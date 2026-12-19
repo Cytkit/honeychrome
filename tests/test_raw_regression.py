@@ -157,7 +157,8 @@ def _synthetic_results(folder):
 
     UnmixedExporter('Raw', False, None, reopened).run()
     for sample in experiment.samples['all_samples']:
-        path = syn.exported_path(reopened.experiment_dir, results.plain(sample))
+        path = syn.exported_path(reopened.experiment_dir, results.plain(sample),
+                                 experiment.settings['unmixed']['unmixed_samples_subdirectory'])
         pnn, events, _text = syn.read_fcs(path)
         out['export'][sample] = {
             'pnn': pnn,
