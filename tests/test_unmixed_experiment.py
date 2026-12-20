@@ -158,7 +158,7 @@ def _fluorescence(controller):
     return [raw['event_channels_pnn'][i] for i in raw['fluorescence_channel_ids']]
 
 
-def _vendor_files(folder, cytometer, creator, names, markers, n_files=2, spillover=None):
+def _vendor_files(folder, cytometer, creator, names, markers, n_files=2, spillover=None, keywords_by_file=None):
     """Unmixed FCS files laid out as other software exports them; returns the files and their events."""
     rng = np.random.default_rng(len(names))
     files, events = [], {}
@@ -174,6 +174,7 @@ def _vendor_files(folder, cytometer, creator, names, markers, n_files=2, spillov
                 keywords[f'$P{i}S'] = markers[name]
         if spillover is not None:
             keywords['$SPILLOVER'] = spillover
+        keywords.update((keywords_by_file or {}).get(n, {}))
         path = Path(folder) / f'{cytometer.split()[0]}_{n}.fcs'
         path.parent.mkdir(parents=True, exist_ok=True)
         fn.write_fcs(data, keywords, path)
@@ -251,6 +252,27 @@ def test_facsdiscover_unmixed_files_can_be_imported(tmp_path):
     controller = _import(_new_unmixed_experiment(tmp_path), files)
 
     assert _fluorescence(controller) == ['BV421-A', 'PE-A']
+
+
+@pytest.mark.parametrize('experiment_type', ['raw', 'unmixed'])
+def test_notes_about_unmixing_with_controls_are_for_raw_experiments_only(experiment_type, tmp_path, recwarn):
+    # two instruments, and BV421 detector settings far apart
+    files, _ = _vendor_files(tmp_path / 'files', 'Aurora', 'SpectroFlo', ['Time', 'FSC-A', 'SSC-A', 'BV421-A', 'PE-A'],
+                             {}, keywords_by_file={0: {'$CYTSN': 'R1001', '$P4V': '400'},
+                                                   1: {'$CYTSN': 'R2002', '$P4V': '800'}})
+    controller = Controller()
+    controller.new_experiment(tmp_path / experiment_type, experiment_type=experiment_type)
+    samples_folder = controller.experiment_dir / controller.experiment.settings['raw']['raw_samples_subdirectory']
+    for path in files:
+        shutil.copy2(path, samples_folder / path.name)
+    ImportFCSController(controller.experiment).reconfigure_experiment_from_fcs_files()
+
+    notes = [str(w.message) for w in recwarn]
+    about_controls = [n for n in notes if 'different instruments' in n or 'voltage/gain' in n or 'AutoSpectral' in n]
+    if experiment_type == 'raw':
+        assert any('different instruments' in n for n in about_controls)
+    else:
+        assert about_controls == []
 
 
 def test_files_with_different_channels_are_refused(tmp_path):

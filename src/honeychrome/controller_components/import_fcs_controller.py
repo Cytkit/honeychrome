@@ -454,10 +454,13 @@ class ImportFCSController(QObject):
 
                     # Instrument identity check. Controls and samples from
                     # different instruments (or models) cannot share one
-                    # unmixing matrix reliably.
+                    # unmixing matrix reliably. Already-unmixed files are not
+                    # unmixed again, so this and the settings checks below are
+                    # for raw experiments only.
+                    check_unmixing_inputs = not unmixed
                     _models = sorted({all_sample_instrument[sp][0] for sp in raw_samples} - {None})
                     _serials = sorted({all_sample_instrument[sp][1] for sp in raw_samples} - {None})
-                    if len(_models) > 1 or len(_serials) > 1:
+                    if check_unmixing_inputs and (len(_models) > 1 or len(_serials) > 1):
                         _parts = []
                         if len(_models) > 1:
                             _parts.append(f'models {", ".join(_models)}')
@@ -479,7 +482,7 @@ class ImportFCSController(QObject):
                     # median setting of the single-stain controls and only
                     # differences beyond the cytometer's tolerance are flagged
                     # (10% for Cytek gains, 2% for PMT voltages and others).
-                    fluor_names = [event_channels_pnn[i] for i in fluorescence_channel_ids]
+                    fluor_names = [event_channels_pnn[i] for i in fluorescence_channel_ids] if check_unmixing_inputs else []
                     voltage_by_file = {
                         sp: dict(zip(all_sample_pnn[sp], all_sample_pnv[sp]))
                         for sp in raw_samples
@@ -551,7 +554,7 @@ class ImportFCSController(QObject):
                     # ID7000 files carry no $PnV/$PnG keywords at all, so a
                     # mismatch can never be detected either way — warn
                     # unconditionally instead.
-                    if cyt_info is not None and cyt_info.db_col == 'ID7000':
+                    if check_unmixing_inputs and cyt_info is not None and cyt_info.db_col == 'ID7000':
                         voltage_unavailable_note = (
                             'Unmixing in Honeychrome assumes identical settings '
                             'between controls and samples. ID7000 files run on '
