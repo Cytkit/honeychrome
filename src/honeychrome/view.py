@@ -245,11 +245,13 @@ class View(QObject):
                 QTimer.singleShot(0, self.bus.cleaningResultsReady.emit)
             self.current_window.close() #used to crash on this line complaining Internal C++ object (MainWindow) already deleted, cytometry_grid_widget.py line 245, in init_grid, 'NoneType' object is not subscriptable
 
-            self.init_plot_grids_and_gating_trees()
             if unmixed:
+                # before the plots are made: plots made on a visible tab and laid out once it is hidden stay hidden
                 self.main_window.tabs.blockSignals(True)
                 self.main_window.tabs.setCurrentWidget(self.main_window.unmixed_tab)
                 self.main_window.tabs.blockSignals(False)
+            self.init_plot_grids_and_gating_trees()
+            if unmixed:
                 self.controller.set_mode('Unmixed Data')
             else:
                 self.controller.set_mode('Raw Data')

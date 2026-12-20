@@ -389,3 +389,25 @@ def test_unmixed_experiment_shows_its_data_once_the_files_are_imported(view, qtb
     pnn = controller.experiment.settings['unmixed']['event_channels_pnn']
     np.testing.assert_allclose(controller.unmixed_event_data[:, pnn.index('F1')], shown['plain_sample']['F1'],
                                rtol=1e-5, atol=1e-2)
+
+
+def test_raw_data_tab_of_an_unmixed_experiment_shows_its_plots(view, qtbot, monkeypatch, tmp_path):
+    (tmp_path / 'exports').mkdir()
+    files, _shown = _honeychrome_exports(tmp_path / 'exports')
+    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
+    qtbot.mouseClick(view.splash.btn_new_unmixed, Qt.MouseButton.LeftButton)
+    controller = view.controller
+    for path in files:
+        shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)
+    ImportFCSController(controller.experiment).reconfigure_experiment_from_fcs_files()
+    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
+    view.bus.reloadExpRequested.emit()
+    window = view.main_window
+    qtbot.wait(600)  # the user looks at Unmixed Data while the grids lay out their plots (300 ms debounce)
+
+    raw_plots = window.cytometry_grid_raw.plot_widgets
+    assert raw_plots
+    # a hidden plot stays hidden when its tab is shown, unless a resize happens to lay the grid out again
+    assert not any(plot.isHidden() for plot in raw_plots)
+    window.tabs.setCurrentIndex(_tab(window, 'Raw Data'))
+    qtbot.waitUntil(lambda: all(plot.isVisible() for plot in raw_plots), timeout=2000)
