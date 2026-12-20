@@ -278,6 +278,37 @@ def test_unmixed_experiment_shows_a_histogram_of_each_fluorescence_channel(tmp_p
     assert set(syn.FLUOR_LABELS) <= set(histograms)
 
 
+def _nxn_histograms(kit, first_tab):
+    """The NxN histograms of the Spectral Process (Compensation) tab, opened after *first_tab*."""
+    controller = Controller()
+    controller.load_experiment(kit)
+    controller.set_mode(first_tab)
+    controller.load_sample(_sample(controller, 'plain_sample'))
+    controller.set_mode('Spectral Process')
+    process = controller.data_for_cytometry_plots_process
+    assert len(process['histograms']) == len(process['plots'])
+    return [histogram.copy() for histogram in process['histograms']]
+
+
+@pytest.mark.parametrize('experiment_type', ['raw', 'unmixed'])
+def test_nxn_plots_are_the_same_whichever_tab_was_open_before(experiment_type, tmp_path):
+    # an unmixed experiment always opens on Unmixed Data before the Compensation tab
+    if experiment_type == 'raw':
+        controller = _raw_experiment(tmp_path)
+    else:
+        files, _shown = _honeychrome_exports(tmp_path)
+        controller = _import(_new_unmixed_experiment(tmp_path), files)
+    controller.save_experiment()  # as the autosave does
+    kit = Path(controller.experiment.experiment_path)
+
+    expected = _nxn_histograms(kit, 'Spectral Process')
+    assert expected and any(histogram.any() for histogram in expected)
+    after_unmixed_data = _nxn_histograms(kit, 'Unmixed Data')
+    assert len(after_unmixed_data) == len(expected)
+    for got, want in zip(after_unmixed_data, expected):
+        np.testing.assert_array_equal(got, want)
+
+
 # --- The main window ---------------------------------------------------------------------
 
 @pytest.fixture

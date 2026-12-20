@@ -2123,9 +2123,12 @@ class Controller(QObject):
                 self.data_for_cytometry_plots = self.data_for_cytometry_plots_raw
             elif tab_name == 'Spectral Process':
                 self.current_mode = 'process'
-                self.data_for_cytometry_plots_process['histograms'] = self.data_for_cytometry_plots_unmixed['histograms']
-                self.data_for_cytometry_plots_process['statistics'] = self.data_for_cytometry_plots_unmixed['statistics']
-                self.data_for_cytometry_plots = self.data_for_cytometry_plots_process
+                process = self.data_for_cytometry_plots_process
+                # same gates as Unmixed Data, so the same statistics; the NxN plots need histograms of their own
+                process['statistics'] = self.data_for_cytometry_plots_unmixed['statistics']
+                if len(process['histograms'] or []) != len(process['plots'] or []):
+                    process['histograms'] = []
+                self.data_for_cytometry_plots = process
             elif tab_name == 'Unmixed Data':
                 self.current_mode = 'unmixed'
                 self.data_for_cytometry_plots = self.data_for_cytometry_plots_unmixed
