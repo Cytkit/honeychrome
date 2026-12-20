@@ -15,7 +15,7 @@ from honeychrome.controller_components.spectral_functions import get_profile, ge
 from honeychrome.controller_components.spread_model import raw_layout
 from honeychrome.controller_components.per_sample_gating_functions import SampleGating
 from honeychrome.controller_components.label_matching import match_fluorophore, match_marker, get_fluorophore_db, get_marker_db
-from honeychrome.controller_components.particle_type import is_bead_sample, match_bead_unstained
+from honeychrome.controller_components.particle_type import is_bead_sample, match_bead_unstained, control_tube_path
 from honeychrome.controller_components.unstained_selection import (
     default_cell_unstained, is_unstained_name, select_cell_unstained,
 )
@@ -32,6 +32,7 @@ from honeychrome.controller_components.stain_detection import (
 )
 from honeychrome.controller_components.spectral_refinement import (
     RefineSettings, refine_row, subsample_negative, make_check_pool, crosstalk_check,
+    UnmixedRefinementSettings, refine_row_unmixed,
 )
 from honeychrome.controller_components.functions import sample_from_fcs
 from honeychrome.experiment_model import check_fcs_matches_experiment
@@ -221,37 +222,45 @@ def control_label_from_tubename(tubename: str) -> tuple[str, str]:
     """Control label and antigen auto-generate reads from a tube name: the text
     before any bracket or trailing "cells"/"beads", without a plate-position
     prefix such as "A1 ", as the canonical fluorophore when one is recognised
-    (else that text) and the canonical marker (else '')."""
+    (else that text) and the canonical marker (else ''). Names whose parts are
+    joined by hyphens ("AU1-A647") are matched when the stricter match finds
+    nothing."""
     match = re.findall(r'^(.*?)(?=\s*[\(\[]|\s+(?:cells?|beads?)\s*$)', tubename, re.IGNORECASE)
     raw_label = match[0].strip() if match else tubename
     raw_label = re.sub(r'^[A-H]\d{1,2}\s+', '', raw_label).strip()
-    label = match_fluorophore(raw_label, get_fluorophore_db()) or raw_label
-    antigen = match_marker(raw_label, get_marker_db()) or ''
+    fluorophore_db, marker_db = get_fluorophore_db(), get_marker_db()
+    label = (match_fluorophore(raw_label, fluorophore_db)
+             or match_fluorophore(raw_label, fluorophore_db, hyphen_separated=True)
+             or raw_label)
+    antigen = (match_marker(raw_label, marker_db)
+               or match_marker(raw_label, marker_db, hyphen_separated=True)
+               or '')
     return label, antigen
 
 
 def alternate_control_paths(samples: dict, control: dict, exclude_names) -> list[str]:
-    """Other single-stain control tubes for the fluorophore of *control*, in
-    sample order: tubes whose name gives the same label as the control's own
-    tube, with the same particle type, that are not unstained and not named in
-    *exclude_names* (tubes already used by a row of the spectral model)."""
+    """Other single-stain control tubes for the fluorophore of *control*:
+    tubes whose name gives the same label as the control's own tube, that are
+    not unstained and not named in *exclude_names* (tubes already used by a
+    row of the spectral model). Tubes of the control's particle type come
+    first, then those of the other type (beads for a cell control, cells for
+    a bead control), each in sample order."""
     own_name = control.get('sample_name') or ''
     if not own_name:
         return []
     label = control_label_from_tubename(own_name)[0]
     want_beads = control.get('particle_type') == 'Beads'
     unstained = set(samples.get('unstained_samples', []))
-    paths = []
+    same, other = [], []
     for path in samples.get('single_stain_controls', []):
         name = samples['all_samples'].get(path)
         if (not name or name == own_name or name in exclude_names or path in unstained
                 or _UNSTAINED_TUBE.search(name) or _UNSTAINED_TUBE.search(path)):
             continue
-        if is_bead_sample(samples, path, name) != want_beads:
+        if control_label_from_tubename(name)[0] != label:
             continue
-        if control_label_from_tubename(name)[0] == label:
-            paths.append(path)
-    return paths
+        (same if is_bead_sample(samples, path, name) == want_beads else other).append(path)
+    return same + other
 
 
 def restore_user_labels(spectral_model, profiles, previous_controls):
@@ -361,7 +370,7 @@ class ProfileUpdater:
                 or not control.get('sample_name') or not control.get('gate_label')):
             return None
         all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
-        sample_path = all_samples_rev.get(control['sample_name'])
+        sample_path = control_tube_path(self.samples, control)
         if sample_path is None:
             return None
         gating = control_gating(self.controller)
@@ -533,9 +542,11 @@ class ProfileUpdater:
             try:
                 if control['sample_name'] and control['gate_label']:
                     gating_signature = self.gating_signature(control)
-                    all_samples_reverse_lookup = {v: k for k, v in self.samples['all_samples'].items()}
                     tubename = control['sample_name']
-                    sample_path = all_samples_reverse_lookup[tubename]
+                    sample_path = control_tube_path(self.samples, control)
+                    if sample_path is None:
+                        raise ValueError(f'"{tubename}" does not identify one sample of the experiment '
+                                         f'(no sample has that name, or several do and none is the stored file).')
                     nevents = self.samples['all_sample_nevents'][sample_path]
                     if nevents > 0:
                         full_sample_path = str(self.experiment_dir / sample_path)
@@ -1322,6 +1333,8 @@ class SpectralCleaner(QObject):
         self.warnings: list[str] = []              # final list for the caller, read after cleaningFinished
         self.refine = settings.spectral_cleaning_refine_retrieved
         self.refine_settings = RefineSettings()
+        self.unmixed_refinement = settings.spectral_cleaning_unmixed_refinement_retrieved
+        self.unmixed_refinement_settings = UnmixedRefinementSettings()
         self._check_pools: dict = {}         # label -> CheckPool, for this run only
         self._negative_refs: dict = {}       # unstained tube -> (float32 subsample, mean spectrum)
         self._rng = np.random.default_rng(0)
@@ -1390,6 +1403,8 @@ class SpectralCleaner(QObject):
 
         all_eligible = eligible_external + eligible_internal
         total = len(all_eligible) * (2 if self.refine else 1)
+        if self.unmixed_refinement:
+            total += len(eligible_external)
 
         for n, control in enumerate(eligible_external):
             if self.bus:
@@ -1410,10 +1425,13 @@ class SpectralCleaner(QObject):
         self._rescue_by_gate(eligible_external)
         self._replace_unclear_controls(all_eligible)
         self._check_unstained_lookalikes(eligible_external)
+        t_unmixed = time.perf_counter()
+        self._refine_unmixed(eligible_external, progress_offset=len(all_eligible), progress_total=total)
+        n_unmixed = len(eligible_external) if self.unmixed_refinement else 0
 
         t_cleaned = time.perf_counter()
         if self.refine:
-            self._check_panel(progress_offset=len(all_eligible), progress_total=total)
+            self._check_panel(progress_offset=len(all_eligible) + n_unmixed, progress_total=total)
         t_checked = time.perf_counter()
 
         if self.bus:
@@ -1423,7 +1441,8 @@ class SpectralCleaner(QObject):
                     f'and {len(eligible_internal)} internal/bead controls.')
         logger.info(
             f'SpectralCleaner: timing — cleaning {t_cleaned - t_start:.1f} s '
-            f'(of which row refinement {self._refine_seconds:.1f} s), '
+            f'(of which row refinement {self._refine_seconds:.1f} s, '
+            f'unmixed-space refinement {t_cleaned - t_unmixed:.1f} s), '
             f'residual spillover check {t_checked - t_cleaned:.1f} s.'
         )
         self._check_pools = {}
@@ -1462,8 +1481,8 @@ class SpectralCleaner(QObject):
         """[relative path, size, modification time] of the control's file and
         its negative's, so a file replaced under the same name is cleaned again."""
         all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
-        rel_paths = [all_samples_rev.get(name or '')
-                     for name in (control.get('sample_name'), control.get('universal_negative_name'))]
+        rel_paths = [control_tube_path(self.samples, control),
+                     all_samples_rev.get(control.get('universal_negative_name') or '')]
         return file_records(self.experiment_dir, [path for path in rel_paths if path is not None])
 
     def _gating_fingerprint(self, control: dict, gating=None) -> str:
@@ -1474,7 +1493,7 @@ class SpectralCleaner(QObject):
         base_gate_label, _ = resolve_base_gate(self.raw_gating, self.controller.experiment.process.get('base_gate_priority_order', []))
         all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
         parts = []
-        rel_path = all_samples_rev.get(control.get('sample_name'))
+        rel_path = control_tube_path(self.samples, control)
         if rel_path is not None:
             parts.append(gating.chain_signature(rel_path, [base_gate_label]))
         neg_path = all_samples_rev.get(control.get('universal_negative_name') or '')
@@ -1516,8 +1535,7 @@ class SpectralCleaner(QObject):
         # --- load base-gate fluorescence + scatter events ---
         # Use the base gate (same pool as the autogenerator), not the narrow per-control positive gate.
         # The cleaner selects its own positives via  cosine filter.
-        all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
-        rel_path = all_samples_rev.get(control['sample_name'])
+        rel_path = control_tube_path(self.samples, control)
         if rel_path is None:
             raise FileNotFoundError(f'Sample "{control["sample_name"]}" not found in the experiment.')
         gating = self._control_gating(control, gating)
@@ -1912,7 +1930,7 @@ class SpectralCleaner(QObject):
             return gating
         name, _ = self._scatter_gate()
         rev = {v: k for k, v in self.samples['all_samples'].items()}
-        tube = rev.get(control.get('sample_name'))
+        tube = control_tube_path(self.samples, control)
         negative = rev.get(control.get('universal_negative_name') or '')
         own = gating.overrides.get(str(tube), {}) if tube is not None else {}
         if name is None or negative is None or name not in own:
@@ -1968,7 +1986,6 @@ class SpectralCleaner(QObject):
         if name is None:
             return
         names = self.samples['all_samples']
-        rev = {v: k for k, v in names.items()}
         negatives = [names[p] for p in self.samples.get('unstained_samples', [])
                      if p in names and not is_bead_sample(self.samples, p, names[p])]
         threshold = cosine_qc_warning_threshold(self._cytometer_key)
@@ -1986,7 +2003,7 @@ class SpectralCleaner(QObject):
         for control in controls:
             label = control['label']
             entry = self.cleaned_events.get(label)
-            tube = rev.get(control.get('sample_name'))
+            tube = control_tube_path(self.samples, control)
             if (not entry or tube is None or control.get('particle_type') != 'Cells'
                     or name in existing.get(str(tube), {})):
                 continue
@@ -2047,14 +2064,20 @@ class SpectralCleaner(QObject):
         whole = self._scatter_rectangle(name, pair, (limits[0][0], limits[0][1], limits[1][0], limits[1][1]))
         gating = control_gating(self.controller)
         rev = {v: k for k, v in self.samples['all_samples'].items()}
-        for sample_name in (control.get('sample_name'), control.get('universal_negative_name')):
-            key = rev.get(sample_name)
+        for key in (control_tube_path(self.samples, control), rev.get(control.get('universal_negative_name') or '')):
             if key is not None:
                 gating.overrides[str(key)] = dict(gating.overrides.get(str(key), {}), **{name: whole})
         return gating
 
     def _replace_unclear_controls(self, controls: list[dict]):
-        """Rescue each control whose cleaned result shows no clear stain.
+        """Rescue each control whose cleaned result shows no clear stain or
+        fails the cosine QC against its reference spectrum.
+
+        In plain terms: a tube can hold no usable stain (a dim or failed
+        stain), or a clear stain of the wrong dye (a tube mislabelled or
+        stained with another fluorophore). Either way, another single-stain
+        tube of the same fluorophore in the experiment may be good, including
+        one of the other particle type (a bead control for a cell control).
 
         A wrong major channel makes a good control look unstained: the
         cleaner then picks the brightest events on a channel the dye barely
@@ -2064,57 +2087,81 @@ class SpectralCleaner(QObject):
         (gate_channel_locked). If that finds another channel and a clear
         stain, the control keeps its tube on the new channel.
 
-        Otherwise the clearest other single-stain tube of the same fluorophore
-        and particle type in the experiment is used, when one shows a clear
-        stain. Each candidate tube is cleaned as the control would be (its
-        major channel found on its own events, its negative the bead unstained
-        matching it for bead controls, else the control's). A candidate shows
-        a clear stain when its spectrum passes the reference cosine QC or its
-        background check finds no problem; among those, ones passing the
-        cosine QC come first, then the highest signal over the unstained.
+        Otherwise the best other single-stain tube of the same fluorophore in
+        the experiment (alternate_control_paths) is used, when one shows a
+        clear stain. Each candidate tube is cleaned as the control would be
+        (_clean_alternate). A candidate passes when its spectrum meets the
+        cosine QC threshold against the reference library
+        (cosine_qc_warning_threshold); for a control showing no clear stain,
+        a candidate whose background check finds no problem passes too.
+        Candidates of the control's particle type come first, then those
+        passing the cosine QC, then the highest cosine similarity (or, among
+        the rest, signal over the unstained).
 
         The chosen cleaned result replaces the control's and the fields to set
-        on the control are added to self.substitutions. Controls left without
-        one are listed in self.unresolved for the caller's library fallback,
-        with the other tubes assessed for them and the outcome of each in
-        self.tried.
+        on the control are added to self.substitutions. Controls showing no
+        clear stain and left without one are listed in self.unresolved for
+        the caller's library fallback, with the other tubes assessed for them
+        and the outcome of each in self.tried. Controls failing only the
+        cosine QC and left without one keep their tube, with a warning naming
+        the tubes tried.
         Controls whose tube was chosen by hand (sample_locked) are left as
         they are.
         """
         used = {c.get('sample_name') for c in self.spectral_model if c.get('sample_name')}
-        all_samples_rev = {v: k for k, v in self.samples['all_samples'].items()}
+        threshold = cosine_qc_warning_threshold(self._cytometer_key)
         swapped = []
+        swapped_cosine = []
         redetected = []
+        kept = []
         for control in controls:
             label = control['label']
             original = self.cleaned_events.get(label)
-            if (control.get('sample_locked') or not original
-                    or not (original.get('background_check') or {}).get('verdict')):
+            if control.get('sample_locked') or not original:
                 continue
+            unclear = bool((original.get('background_check') or {}).get('verdict'))
+            before = None if unclear else self._reference_cosine(label, original.get('spectrum'))
+            if not unclear and (before is None or before >= threshold):
+                continue
+
+            def assess(trial):
+                cosine = self._reference_cosine(label, trial['entry'].get('spectrum'))
+                passed = cosine is not None and cosine >= threshold
+                check = trial['entry'].get('background_check')
+                clear = passed or (unclear and check is not None and not check.get('verdict'))
+                return clear, passed, cosine, check
+
             best = None
             tried = []
-            own_path = None if control.get('gate_channel_locked') else all_samples_rev.get(control['sample_name'])
+            own_path = None if control.get('gate_channel_locked') else control_tube_path(self.samples, control)
             own = self._clean_alternate(control, own_path) if own_path else None
             if (own is not None
                     and own['entry']['expected_peak_ch_idx'] != original.get('expected_peak_ch_idx')
-                    and not (own['entry'].get('background_check') or {}).get('verdict')):
+                    and assess(own)[0]):
                 best = own
             else:
                 for path in alternate_control_paths(self.samples, control, used):
+                    tube = self.samples['all_samples'][path]
                     trial = self._clean_alternate(control, path)
                     if trial is None:
-                        tried.append((self.samples['all_samples'][path], 'could not be cleaned'))
+                        tried.append((tube, 'could not be cleaned'))
                         continue
-                    check = trial['entry'].get('background_check')
-                    if check and check.get('verdict'):
-                        tried.append((self.samples['all_samples'][path], 'no clear stain'))
+                    clear, passed, cosine, check = assess(trial)
+                    if not clear:
+                        tried.append((tube, 'no clear stain' if (check or {}).get('verdict')
+                                      else f'cosine similarity {cosine:.3f}' if cosine is not None
+                                      else 'no reference spectrum to check it against'))
                         continue
-                    rank = (check is not None, -((check or {}).get('ratio') or 0.0))
+                    score = (cosine or 0.0) if passed else ((check or {}).get('ratio') or 0.0)
+                    rank = (trial['control']['particle_type'] != control.get('particle_type'), not passed, -score)
                     if best is None or rank < best['rank']:
-                        best = dict(trial, rank=rank)
+                        best = dict(trial, rank=rank, cosine=cosine)
             if best is None:
-                self.unresolved.append(label)
-                self.tried[label] = tried
+                if unclear:
+                    self.unresolved.append(label)
+                    self.tried[label] = tried
+                elif tried:
+                    kept.append((label, control['sample_name'], before, tried))
                 continue
             self.cleaned_events[label] = best['entry']
             if best['pool'] is not None:
@@ -2125,6 +2172,8 @@ class SpectralCleaner(QObject):
                     self._low_events.entries.append(entry)
             new = best['control']
             used.add(new['sample_name'])
+            # the substitute was cleaned without any narrowed scatter gate found for the old result
+            self.gate_rescues = [rescue for rescue in self.gate_rescues if rescue['label'] != label]
             new_channel = self.event_channels_pnn[self.fluor_ch_ids[best['entry']['expected_peak_ch_idx']]]
             self.substitutions.append({
                 'label': label,
@@ -2139,8 +2188,17 @@ class SpectralCleaner(QObject):
                 logger.info(f'SpectralCleaner: "{label}" shows no clear stain on '
                             f'"{control.get("gate_channel")}"; using its major channel "{new_channel}" instead.')
                 continue
-            swapped.append((label, control['sample_name'], new['sample_name']))
-            logger.info(f'SpectralCleaner: "{label}" — "{control["sample_name"]}" shows no clear stain; '
+            note = ''
+            if new['particle_type'] != control.get('particle_type'):
+                note = f' ({new["particle_type"].lower()} in place of {str(control.get("particle_type")).lower()})'
+            if unclear:
+                swapped.append(f'  \u2022 {label}: "{control["sample_name"]}" \u2192 "{new["sample_name"]}"{note}')
+            else:
+                swapped_cosine.append(
+                    f'  \u2022 {label}: "{control["sample_name"]}" (cosine {before:.3f}) \u2192 '
+                    f'"{new["sample_name"]}" (cosine {best["cosine"]:.3f}){note}')
+            logger.info(f'SpectralCleaner: "{label}" \u2014 "{control["sample_name"]}" '
+                        f'{"shows no clear stain" if unclear else f"has cosine {before:.3f} to the reference"}; '
                         f'using "{new["sample_name"]}" instead.')
         if redetected:
             self._collected_warnings.append(
@@ -2150,23 +2208,61 @@ class SpectralCleaner(QObject):
         if swapped:
             self._collected_warnings.append(
                 'These controls showed no clear stain, so another single-stain control for the same '
-                'fluorophore in this experiment is used instead:\n'
-                + '\n'.join(f'  \u2022 {label}: "{old}" \u2192 "{new}"' for label, old, new in swapped))
+                'fluorophore in this experiment is used instead:\n' + '\n'.join(swapped))
+        if swapped_cosine:
+            self._collected_warnings.append(
+                f'These controls were below the cosine QC threshold ({threshold}) against their reference '
+                'spectrum, so another single-stain control for the same fluorophore in this experiment that '
+                'passes it is used instead:\n' + '\n'.join(swapped_cosine))
+        if kept:
+            self._collected_warnings.append(
+                f'These controls are below the cosine QC threshold ({threshold}) against their reference '
+                'spectrum, and no other single-stain control for the same fluorophore in this experiment '
+                'passes it, so they keep their own tube:\n'
+                + '\n'.join(f'  \u2022 {label}: "{tube}" (cosine {cosine:.3f}); tried '
+                             + '; '.join(f'"{name}" ({outcome})' for name, outcome in tried)
+                             for label, tube, cosine, tried in kept))
+
+    def _reference_cosine(self, label: str, spectrum) -> float | None:
+        """Cosine similarity of *spectrum* to the reference library spectrum
+        of *label* on this instrument, as the cosine QC measures it; None
+        when there is no reference."""
+        if not self._cytometer_key or not spectrum:
+            return None
+        return cosine_similarity_to_reference(
+            np.asarray(spectrum, dtype=float), [self.event_channels_pnn[i] for i in self.fluor_ch_ids],
+            label, self._cytometer_key)
+
+    def _cell_negative(self) -> str:
+        """The unstained negative most cell controls in the spectral model
+        use, else the internal negative."""
+        names = Counter(c.get('universal_negative_name') for c in self.spectral_model
+                        if c.get('particle_type') == 'Cells'
+                        and c.get('universal_negative_name') not in (None, '', INTERNAL_NEGATIVE_SENTINEL))
+        return names.most_common(1)[0][0] if names else INTERNAL_NEGATIVE_SENTINEL
 
     def _clean_alternate(self, control: dict, path: str) -> dict | None:
         """Clean tube *path* in place of the control's own, leaving the
         control's cleaned result, check pool and collected warnings as they
-        were. Returns the trial control, its cleaned entry and check pool, and
-        the warnings and low-event entries it raised; None when it could not
-        be cleaned or has no unstained negative to check it against."""
-        label = control['label']
-        trial = dict(control, sample_name=self.samples['all_samples'][path],
-                     sample_path=str(self.experiment_dir / path), gate_channel='')
-        if control.get('particle_type') == 'Beads':
+        were. The trial takes the particle type of the tube: a bead tube is
+        cleaned with the bead unstained matching it, else its internal
+        negative; a cell tube standing in for a bead control with the
+        unstained most cell controls use (_cell_negative); otherwise with the
+        control's negative. Returns the trial control, its cleaned entry and
+        check pool, and the warnings and low-event entries it raised; None
+        when it could not be cleaned."""
+        name = self.samples['all_samples'][path]
+        beads = (control.get('particle_type') == 'Beads' if name == control.get('sample_name')
+                 else is_bead_sample(self.samples, path, name))
+        trial = dict(control, sample_name=name, sample_path=str(self.experiment_dir / path), gate_channel='',
+                     particle_type='Beads' if beads else 'Cells')
+        if beads:
             match = match_bead_unstained(self.samples, path)
             trial['universal_negative_name'] = (self.samples['all_samples'][match] if match
                                                 else INTERNAL_NEGATIVE_SENTINEL)
-        if trial.get('universal_negative_name') in (None, '', INTERNAL_NEGATIVE_SENTINEL):
+        elif control.get('particle_type') == 'Beads':
+            trial['universal_negative_name'] = self._cell_negative()
+        if not trial.get('universal_negative_name'):
             return None
         return self._clean_trial(trial, find_peak=True)
 
@@ -2219,6 +2315,96 @@ class SpectralCleaner(QObject):
             negative, af_basis = self._negative_refs[tube]
         return make_check_pool(loaded['pos_events'], row, negative, af_basis,
                                self.refine_settings, self._rng)
+
+    def _refine_unmixed(self, controls: list[dict], progress_offset: int = 0, progress_total: int = 0):
+        """Unmixed-space refinement of each single-stained cell control's
+        cleaned row (spectral_refinement.refine_row_unmixed), with the
+        setting on.
+
+        In plain terms: once every control has a row, each single-stained
+        control is unmixed against the whole panel and its row is adjusted
+        until its positive events read in every other fluorophore what its
+        dim events of matching FSC/SSC read. Each row is refined with the
+        other rows held at their cleaned values, so the order of the controls
+        does not matter.
+
+        The row before this refinement is kept as
+        'spectrum_before_unmixed_refinement' in the cleaned result and is the
+        starting row every time the refinement runs, so a control whose
+        cleaning was current is refined from its cleaned row, not twice. With
+        the setting off, a row refined in an earlier run is put back to its
+        cleaned row. Controls that opt out of their cleaned spectrum, or have
+        an internal negative, are left as they are. Needs a profile for every
+        control in the spectral model; without one the refinement is skipped.
+        """
+        if not self.unmixed_refinement:
+            for control in controls:
+                entry = self.cleaned_events.get(control.get('label') or '')
+                if entry and entry.get('spectrum_before_unmixed_refinement') is not None:
+                    entry['spectrum'] = entry.pop('spectrum_before_unmixed_refinement')
+                    entry.pop('unmixed_refinement', None)
+            return
+
+        profiles = self.controller.experiment.process.get('profiles', {})
+        n_det = len(self.fluor_ch_ids)
+        labels, rows = [], []
+        for control in self.spectral_model:
+            label = control.get('label') or ''
+            if label in labels:
+                continue
+            entry = self.cleaned_events.get(label)
+            if entry and entry.get('spectrum') and control.get('use_cleaned') is not False:
+                row = entry.get('spectrum_before_unmixed_refinement') or entry['spectrum']
+            else:
+                row = profiles.get(label)
+            if row is None or len(row) != n_det:
+                logger.info(f'SpectralCleaner: no profile for "{label}" yet — unmixed-space refinement skipped.')
+                return
+            labels.append(label)
+            rows.append(row)
+        if not labels:
+            return
+        spectra = np.asarray(rows, dtype=float)
+        spectra /= np.maximum(spectra.max(axis=1, keepdims=True), np.finfo(float).eps)
+        if np.linalg.matrix_rank(spectra) < len(labels):
+            logger.warning('SpectralCleaner: spectral profiles are rank-deficient — unmixed-space refinement skipped.')
+            return
+
+        for n, control in enumerate(controls):
+            if self.bus:
+                self.bus.progress.emit(progress_offset + n, progress_total)
+            label = control['label']
+            entry = self.cleaned_events.get(label)
+            if not entry or not entry.get('spectrum') or control.get('use_cleaned') is False or label not in labels:
+                continue
+            try:
+                loaded = self._load_events(control)
+                if loaded is None or loaded['use_internal'] or len(loaded['pos_scatter']) != len(loaded['pos_events']):
+                    continue
+                index = labels.index(label)
+                result = refine_row_unmixed(spectra, index, loaded['pos_events'], loaded['pos_scatter'],
+                                                  loaded['neg_events'], loaded['neg_scatter'], self.unmixed_refinement_settings)
+            except Exception as e:
+                logger.warning(f'SpectralCleaner: unmixed-space refinement failed for "{label}": {e}')
+                continue
+            last = result.log[-1] if result.log else {}
+            start = spectra[index]
+            cos = float(result.row @ start / (np.linalg.norm(result.row) * np.linalg.norm(start) + np.finfo(float).eps))
+            moved = float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+            if result.accepted:
+                entry['spectrum_before_unmixed_refinement'] = start.tolist()
+                entry['spectrum'] = result.row.tolist()
+            else:
+                entry.pop('spectrum_before_unmixed_refinement', None)
+                entry['spectrum'] = start.tolist()
+            entry['unmixed_refinement'] = {'log': result.log, 'angle': moved}
+            logger.info(
+                f'SpectralCleaner: "{label}" unmixed-space refinement — '
+                f'{"moved " + format(moved, ".2f") + " deg" if result.accepted else "left as cleaned"}, '
+                f'{len(result.log)} pass(es), {result.log[0]["n_events"] if result.log else 0} positive event(s), '
+                f'dim pool {last.get("dim_pool")}'
+                f'{", stopped: " + last["stop"] if last.get("stop") else ""}.'
+            )
 
     def _check_panel(self, progress_offset: int = 0, progress_total: int = 0):
         """Residual spillover from every refined control into the rest of the

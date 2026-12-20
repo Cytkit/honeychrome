@@ -163,6 +163,23 @@ def test_stored_prior_and_fingerprint(tmp_path, library, events, monkeypatch):
     assert attached.posterior is not None and state.posterior is None
 
 
+def test_scratch_keeps_fits_out_of_the_store(tmp_path, library, events, monkeypatch):
+    fl, af, pre = library
+    raw, _raw_fl, _ssc = events
+    ctx = _context(tmp_path, raw)
+    ctx = ap.AFNoiseContext(**{**ctx.__dict__, 'scratch': {}})
+    state = AFState(profile_names=('P',), precomputed=pre, spectra=af)
+    first = ctx.posterior_for(state, syn.AF_SAMPLE)
+    assert first is not None and len(ctx.scratch) == 1
+    assert not (tmp_path / 'AutoSpectral' / ap.PRIORS_FILE).exists()
+
+    def no_fit(*_a, **_k):
+        raise AssertionError('refitted although kept')
+
+    monkeypatch.setattr(ap.AFNoiseContext, '_fit', no_fit)
+    assert ctx.posterior_for(state, syn.AF_SAMPLE).prior == first.prior
+
+
 def test_live_sample_uses_reference_prior(tmp_path, library, events):
     fl, af, pre = library
     raw, _raw_fl, _ssc = events

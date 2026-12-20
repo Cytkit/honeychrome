@@ -37,6 +37,16 @@ Statistics, per comparison:
   ``e_bayes``); with pairing or covariates, residuals of the model without
   the group terms are permuted (Freedman & Lane 1983), within pairs when
   pairing is set, and every feature is refitted with ``lm_fit``;
+* with the individual as a random effect (several samples per mouse or
+  donor, each individual in one group; ``pairing_mode``), every feature is
+  fitted by generalised least squares with the correlation between an
+  individual's samples (limma's duplicateCorrelation, estimated once from
+  the observed labels), and the null moves the group labels individual by
+  individual, so an individual's samples keep one label. Few individuals
+  give few distinct labellings: all of them are used when there are no
+  more than the permutations asked for, and a comparison with fewer than
+  ``min_relabelings`` is not tested (the smallest p-value is about one
+  over their number);
 * NES = ES / mean of the null ES of the same sign; p from the same-sign
   null, (1 + exceedances) / (1 + permutations) so it is never zero
   (Phipson & Smyth 2010); BH FDR over the testable states of a
@@ -115,6 +125,7 @@ MIN_GROUP_SAMPLES = 10
 MIN_SET_SIZE = 5
 DEFAULT_N_PERM = 2000
 MAX_N_PERM = 20000
+DEFAULT_MIN_RELABELINGS = 100   # distinct individual-level labellings a comparison needs (p can reach 0.01)
 DEFAULT_SEED = 42
 PERM_CHUNK = 250
 FEATURE_TYPES = ('positivity', 'subset', 'abundance', 'marker')
@@ -126,6 +137,7 @@ _P_FLOOR_LOG10 = 300.0
 __all__ = [
     'FORMAT_VERSION', 'MIN_TOTAL_SAMPLES', 'MIN_GROUP_SAMPLES', 'MIN_SET_SIZE',
     'DEFAULT_N_PERM', 'MAX_N_PERM', 'DEFAULT_SEED', 'FEATURE_TYPES', 'RANK_METRICS',
+    'DEFAULT_MIN_RELABELINGS', 'individual_relabellings', 'enough_relabellings',
     'FseaBlocked', 'FseaCancelled',
     'default_anchor', 'anchor_choices', 'build_features', 'collapse_redundant',
     'comparison_plans', 'prepare', 'group_rank_stats', 'enrichment_scores', 'running_sum',
@@ -367,10 +379,14 @@ def collapse_redundant(values: pd.DataFrame, meta: pd.DataFrame
 def comparison_plans(samples: list[str], groups: dict, *, group_order=None,
                      contrast_mode: str = 'reference', reference: str = '',
                      pairing: dict | None = None, covariates: pd.DataFrame | None = None,
-                     numeric_covariates=None, enforce_min_samples: bool = True
+                     numeric_covariates=None, enforce_min_samples: bool = True,
+                     pairing_mode: str = 'fixed'
                      ) -> tuple[list[dict], list[dict], list[str]]:
     """Designs to fit and the comparisons read from them, as the Results
-    page builds them (``ag_results.run_statistics``).
+    page builds them (``ag_results.run_statistics``). *pairing_mode* is
+    ``differential_stats.resolve_pairing``'s: when the pairing resolves to
+    a random effect, it is left out of the design and each plan's
+    'block_vec' holds every sample's individual (None otherwise).
 
     Returns (plans, blocked, used samples). Each plan: samples, X, columns
     ({other group: design column}), group_codes (base 0, others 1…),
@@ -404,6 +420,11 @@ def comparison_plans(samples: list[str], groups: dict, *, group_order=None,
         return None
 
     pvec_all = [str((pairing or {}).get(s, '')) for s in used] if pairing else None
+    random_effect = False
+    if pvec_all is not None:
+        _fixed, block_all, _mode = ds.resolve_pairing([groups[s] for s in used], pvec_all, pairing_mode)
+        if block_all is not None:
+            random_effect, pvec_all = True, None
     parts = ds.comparison_plan([groups[s] for s in used], contrasts, pvec_all, cov_all,
                                contrast_mode)
     if parts is not None:
@@ -436,7 +457,9 @@ def comparison_plans(samples: list[str], groups: dict, *, group_order=None,
         if not ok:
             continue
         base = comps[0][0]
-        pvec = [str((pairing or {}).get(s, '')) for s in sub] if pairing and use_pairing else None
+        pvec = ([str((pairing or {}).get(s, '')) for s in sub]
+                if pairing and use_pairing and not random_effect else None)
+        bvec = [str((pairing or {}).get(s, '')) for s in sub] if random_effect else None
         X, _cn, gcols = ds.build_design(gvec, base, pvec, cov)
         group_idx = sorted(gcols.values())
         reduced = np.delete(X, group_idx, axis=1)
@@ -444,8 +467,8 @@ def comparison_plans(samples: list[str], groups: dict, *, group_order=None,
         code = {g: i for i, g in enumerate(order)}
         plans.append({'samples': sub, 'group_vec': gvec, 'X': X, 'columns': gcols,
                       'group_codes': np.array([code[g] for g in gvec]), 'groups': order,
-                      'comparisons': ok, 'pairing_vec': pvec, 'reduced': reduced,
-                      'fast': pvec is None and cov is None})
+                      'comparisons': ok, 'pairing_vec': pvec, 'block_vec': bvec, 'reduced': reduced,
+                      'fast': pvec is None and cov is None and bvec is None})
     return plans, blocked, used
 
 
@@ -543,12 +566,15 @@ def group_rank_stats(Y: np.ndarray, codes: np.ndarray, metric: str = 'signed_log
     return out
 
 
-def _model_rank_stats(Y: np.ndarray, X: np.ndarray, cols: dict, metric: str) -> dict:
-    """``lm_fit`` + ``e_bayes`` for one design; {group: {'logFC','t','df','r'}}
-    with (features,) arrays."""
+def _model_rank_stats(Y: np.ndarray, X: np.ndarray, cols: dict, metric: str,
+                      block=None, rho: float = 0.0) -> dict:
+    """``lm_fit`` + ``e_bayes`` for one design, or with *block* the
+    generalised least squares fit with correlation *rho* between an
+    individual's samples; {group: {'logFC','t','df','r'}} with (features,)
+    arrays."""
     from honeychrome.controller_components import moderated_stats as ms
 
-    fit = ms.e_bayes(ms.lm_fit(Y, X))
+    fit = ms.e_bayes(ms.lm_fit(Y, X) if block is None else ms.gls_lm_fit(Y, X, block, rho))
     out = {}
     for g, c in cols.items():
         b = fit.coefficients[:, c]
@@ -570,6 +596,70 @@ def _within_block_permutation(rng, blocks: np.ndarray | None, n: int,
         members = idx[part]
         out[members] = rng.permutation(members)
     return out
+
+
+def _distinct_arrangements(labels: list):
+    """Every distinct ordering of the multiset *labels*, in a fixed order."""
+    if len(labels) <= 1:
+        yield tuple(labels)
+        return
+    for first in sorted(set(labels)):
+        rest = list(labels)
+        rest.remove(first)
+        for tail in _distinct_arrangements(rest):
+            yield (first,) + tail
+
+
+def individual_relabellings(codes: np.ndarray, block, compared: np.ndarray, n_perm: int,
+                            seed: int = DEFAULT_SEED) -> tuple[np.ndarray, int, bool]:
+    """
+    Relabellings that move group labels individual by individual.
+
+    codes    : (samples,) group codes; block : each sample's individual;
+    compared : (samples,) True for the two groups compared (only their
+               individuals exchange labels).
+
+    Returns (perms, total, exhaustive): perms are (relabellings, samples)
+    index permutations whose ``codes[perm]`` is a relabelled code vector
+    (only that vector is used); total counts the distinct relabellings,
+    the observed one included; with total - 1 at most *n_perm* every
+    other relabelling is listed once (exhaustive), otherwise *n_perm* are
+    drawn with *seed*. Raises FseaBlocked when an individual's compared
+    samples carry more than one group.
+    """
+    from math import factorial
+    codes = np.asarray(codes)
+    block = np.asarray([str(b) for b in block], dtype=object)
+    idx = np.flatnonzero(compared)
+    units = list(dict.fromkeys(block[idx]))
+    unit_code = []
+    for u in units:
+        cs = set(codes[idx[block[idx] == u]].tolist())
+        if len(cs) > 1:
+            raise FseaBlocked(f"Individual {u!r} has samples in both compared groups, so labels cannot be "
+                              "moved individual by individual. Use fixed pairing for this design.")
+        unit_code.append(cs.pop())
+    total = factorial(len(units))
+    for c in set(unit_code):
+        total //= factorial(unit_code.count(c))
+    members = [idx[block[idx] == u] for u in units]
+    by_code = {c: np.flatnonzero(codes == c) for c in set(unit_code)}
+
+    def as_perm(new_codes) -> np.ndarray:
+        perm = np.arange(codes.size)
+        for rows, c in zip(members, new_codes):
+            perm[rows] = by_code[c][0]
+        return perm
+
+    exhaustive = total - 1 <= n_perm
+    if exhaustive:
+        observed = tuple(unit_code)
+        arrangements = [a for a in _distinct_arrangements(unit_code) if a != observed]
+    else:
+        rng = np.random.default_rng(int(seed))
+        arrangements = [tuple(rng.permutation(unit_code)) for _ in range(int(n_perm))]
+    perms = np.array([as_perm(a) for a in arrangements], dtype=int).reshape(len(arrangements), codes.size)
+    return perms, int(total), bool(exhaustive)
 
 
 # ---------------------------------------------------------------------------
@@ -819,11 +909,15 @@ def run_enrichment(summaries: dict, samples: list[str], groups: dict, gate_defs:
                    exclude_gating_markers: bool = True, channel_antigens: dict | None = None,
                    cell_type_overrides: dict | None = None, n_perm: int = DEFAULT_N_PERM,
                    seed: int = DEFAULT_SEED, min_set_size: int = MIN_SET_SIZE,
-                   enforce_min_samples: bool = True, progress=None, stop_check=None) -> dict:
+                   enforce_min_samples: bool = True, pairing_mode: str = 'auto',
+                   min_relabelings: int = DEFAULT_MIN_RELABELINGS, progress=None,
+                   stop_check=None) -> dict:
     """Flow Set Enrichment Analysis of gated results.
 
-    groups, pairing, covariates, numeric_covariates, contrast_mode and
-    reference are as for ``ag_results.run_statistics``. library is a
+    groups, pairing, pairing_mode, covariates, numeric_covariates,
+    contrast_mode and reference are as for ``ag_results.run_statistics``.
+    With the individual as a random effect, a comparison whose individuals
+    give fewer than *min_relabelings* distinct labellings is not tested. library is a
     ``ag_fsea_library.load_library`` table; library_info is stored with the
     result (path, sha256, version, messages).
 
@@ -848,7 +942,9 @@ def run_enrichment(summaries: dict, samples: list[str], groups: dict, gate_defs:
     plans, blocked, used = comparison_plans(
         samples, groups, group_order=group_order, contrast_mode=contrast_mode,
         reference=reference, pairing=pairing, covariates=covariates,
-        numeric_covariates=numeric_covariates, enforce_min_samples=enforce_min_samples)
+        numeric_covariates=numeric_covariates, enforce_min_samples=enforce_min_samples,
+        pairing_mode=pairing_mode)
+    plans = enough_relabellings(plans, blocked, min_relabelings)
     if not plans:
         raise FseaBlocked("No comparison has enough samples for enrichment.\n"
                           + "\n".join(b['reason'] for b in blocked))
@@ -870,8 +966,12 @@ def run_enrichment(summaries: dict, samples: list[str], groups: dict, gate_defs:
     states, members, ranks = enrich_sets(kept_values, meta, sets, plans, rank_metric=rank_metric,
                                          n_perm=n_perm, seed=seed, min_set_size=min_set_size,
                                          progress=_progress)
-    engine = ('group-label permutation' if all(p['fast'] for p in plans)
-              else 'residual permutation (Freedman–Lane)')
+    if any(p.get('block_vec') is not None for p in plans):
+        engine = 'individual relabelling (random individual effect)'
+    elif all(p['fast'] for p in plans):
+        engine = 'group-label permutation'
+    else:
+        engine = 'residual permutation (Freedman–Lane)'
     return {
         'format_version': FORMAT_VERSION,
         'settings': {'anchor': anchor, 'feature_types': list(feature_types),
@@ -881,7 +981,10 @@ def run_enrichment(summaries: dict, samples: list[str], groups: dict, gate_defs:
                      'min_marker_events': int(min_marker_events),
                      'min_parent_events': int(min_parent_events),
                      'exclude_gating_markers': bool(exclude_gating_markers),
-                     'enforce_min_samples': bool(enforce_min_samples), 'engine': engine},
+                     'enforce_min_samples': bool(enforce_min_samples), 'engine': engine,
+                     'pairing_mode': pairing_mode, 'min_relabelings': int(min_relabelings),
+                     'block_correlation': {f"{o} vs {b}": p['block_correlation'] for p in plans
+                                           if 'block_correlation' in p for b, o in p['comparisons']}},
         'library': dict(library_info or {}),
         'samples': list(used), 'group_vec': [groups[s] for s in used],
         'comparisons': [list(c) for p in plans for c in p['comparisons']],
@@ -892,6 +995,36 @@ def run_enrichment(summaries: dict, samples: list[str], groups: dict, gate_defs:
         'cell_types': {k: v for k, v in pop_map.items()},
         'seconds': round(time.perf_counter() - t_start, 2),
     }
+
+
+def enough_relabellings(plans: list[dict], blocked: list[dict], min_relabelings: int) -> list[dict]:
+    """The plans with only the comparisons that have at least
+    *min_relabelings* distinct labellings; plans without a random
+    individual effect are kept whole. Each comparison left out is added to
+    *blocked* with the reason."""
+    kept = []
+    for plan in plans:
+        block = plan.get('block_vec')
+        if block is None:
+            kept.append(plan)
+            continue
+        codes = plan['group_codes']
+        ok = []
+        for base, other in plan['comparisons']:
+            compared = (codes == 0) | (codes == plan['groups'].index(other))
+            _perms, total, _exhaustive = individual_relabellings(codes, block, compared, 0)
+            if total < int(min_relabelings):
+                n_ind = len({str(b) for b, c in zip(block, compared) if c})
+                blocked.append({'comparison': f"{other} vs {base}",
+                                'reason': f"{other} vs {base}: {n_ind} individuals give {total} distinct "
+                                          f"labellings; enrichment needs at least {int(min_relabelings)} "
+                                          "(the least distinct labellings setting)."})
+            else:
+                ok.append((base, other))
+        if ok:
+            plan['comparisons'] = ok
+            kept.append(plan)
+    return kept
 
 
 def enrich_sets(values: pd.DataFrame, meta: pd.DataFrame, sets: list[dict], plans: list[dict], *,
@@ -907,8 +1040,11 @@ def enrich_sets(values: pd.DataFrame, meta: pd.DataFrame, sets: list[dict], plan
     permutations(plan, base, other) : optional; returns the relabellings to
               use for one comparison as (relabellings, plan samples) index
               permutations that move only the samples of the two compared
-              groups (within pairs when the plan is paired). By default
-              ``n_perm`` random permutations are drawn with *seed*.
+              groups (within pairs when the plan is paired; for a plan
+              with 'block_vec', only ``codes[perm]`` is used, as the
+              relabelled groups). By default ``n_perm`` random permutations
+              are drawn with *seed* (individual by individual with
+              'block_vec').
     progress(fraction, message) : optional; called between permutation
               chunks (it may raise to stop).
 
@@ -938,8 +1074,14 @@ def enrich_sets(values: pd.DataFrame, meta: pd.DataFrame, sets: list[dict], plan
         Y = values.loc[sub].to_numpy(dtype=float).T          # (features, samples)
         codes = plan['group_codes']
         feats = np.array(values.columns)
+        block = plan.get('block_vec')
+        rho = 0.0
+        if block is not None:
+            bc = ms.block_correlation(Y, plan['X'], block)
+            rho = float(bc.consensus) if np.isfinite(bc.consensus) else 0.0
+            plan['block_correlation'] = rho
         # Observed fit with the Results page's model.
-        obs_stats = _model_rank_stats(Y, plan['X'], plan['columns'], rank_metric)
+        obs_stats = _model_rank_stats(Y, plan['X'], plan['columns'], rank_metric, block, rho)
         for base, other in plan['comparisons']:
             k = plan['groups'].index(other)
             ob = obs_stats[other]
@@ -966,7 +1108,26 @@ def enrich_sets(values: pd.DataFrame, meta: pd.DataFrame, sets: list[dict], plan
             null = np.zeros((n_null, len(sets_eval)))
             mt_null = np.zeros((n_null, len(sets_eval)))
             compared = (codes == 0) | (codes == k)
-            if given is not None and sets_eval:
+            if block is not None and sets_eval:
+                if given is None:
+                    given, _total, _exhaustive = individual_relabellings(codes, block, compared, n_perm,
+                                                                         int(rng.integers(2 ** 31)))
+                    n_null = len(given)
+                    null = np.zeros((n_null, len(sets_eval)))
+                    mt_null = np.zeros((n_null, len(sets_eval)))
+                col = plan['columns'][other]
+                for i, perm in enumerate(given):
+                    Xp = plan['X'].copy()
+                    relabelled = codes[perm]
+                    for g, c in plan['columns'].items():
+                        Xp[:, c] = (relabelled == plan['groups'].index(g)).astype(float)
+                    st = _model_rank_stats(Yu, Xp, {other: col}, rank_metric, block, rho)[other]
+                    null[i] = enrichment_scores(np.nan_to_num(st['r'])[None, :], sets_eval)[0]
+                    mt_null[i] = _set_mean_t(st['t'], sets_eval)[0]
+                    done += 1
+                    if (i + 1) % 50 == 0 or i + 1 == n_null:
+                        _progress(done / total_steps, f"{comp}: {i + 1} of {n_null} relabellings")
+            elif given is not None and sets_eval:
                 Xr = plan['reduced']
                 fit_r = ms.lm_fit(Yu, Xr)
                 fitted = np.nan_to_num(fit_r.coefficients) @ Xr.T

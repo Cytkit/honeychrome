@@ -38,23 +38,42 @@ histogram.</li>
 <li><b>2dsep</b>: a threshold on each of two channels, giving four
 quadrants. A population is one quadrant or several joined.</li>
 <li><b>singlets</b>: a band around the diagonal of a scatter area against
-height plot. Its width is measured with a median-based spread, so doublets
-beside the diagonal do not widen it. Events piled at the top of either
+height plot, through the origin, so that debris and dead cells on the
+diagonal stay in it and only doublets are removed. Its width is measured
+with a median-based spread, so doublets beside the diagonal do not widen
+it. Events piled at the top of either
 scatter axis (saturated) are left out of the fit; they stay in the gate when
-they fall inside the band.</li>
+they fall inside the band. <b>singlets_mixture</b> instead fits the
+populations on the height-to-area ratio (for example neutrophils and
+lymphocytes, which sit at different ratios) and takes the band from their
+own spread (<i>Singlet width</i> SDs either side), leaving out doublets at
+about half the ratio. It runs to the top of the axis, and needs debris
+removed above it (a <i>not_debris</i> gate).</li>
 <li><b>free</b>: a shape on two scatter channels. The <b>cells</b> algorithm
 draws a rectangle. Its lower side on forward scatter is the <i>debris
-cut</i>, placed by a threshold algorithm (default <i>mixture</i>: one
-Gaussian for the debris and dead cells, one for the cells, cut where they
-are equally dense; any threshold algorithm can be chosen). Its other sides
+cut</i>, placed by a threshold algorithm (default <i>mixture</i>: three
+Gaussians on log forward scatter, for debris, dead cells and live cells,
+cut where the dead and live cells are equally dense; any threshold
+algorithm can be chosen). Its other sides
 are where the cells' density falls below the <i>fall-off</i> fraction of
-its peak. <b>all</b> takes the convex hull of the parent population.</li>
+its peak. <b>not_debris</b> keeps everything but the debris corner: the
+events above a curve where forward x side scatter is constant, placed from
+a mixture fitted to log forward plus log side scatter. Cells low on forward
+scatter but higher on side scatter (neutrophils in fixed whole blood) stay
+in, wherever they sit. Its <i>factor</i> moves the curve out from the
+corner (above 1) or in towards it (below 1) on both axes, and its forward
+scatter <i>weight</i> changes the curve's shape: above 1 it turns towards a
+forward-scatter cut, below 1 towards a side-scatter cut. <b>all</b> takes the convex hull of the parent
+population.</li>
 <li><b>replicate</b> (gate type): reuses another gate's boundary on a
 different parent.</li>
-<li><b>tail</b>: threshold just above the negative population, which is
-mirrored around zero (negatives are symmetric on a logicle axis).
-<b>Tail fraction</b> is the share of that mirrored population left above
-the threshold: smaller is stricter.</li>
+<li><b>tail</b>: threshold just above the negative population. The
+negatives are the tallest peak in the lower half of the axis range (so a
+larger positive population, such as CD4 T cells outnumbering CD8 and DN
+cells, is not taken for them); their lower half is mirrored about that peak
+(negatives are symmetric on a logicle axis). <b>Tail fraction</b> is the
+share of that mirrored population left above the threshold: smaller is
+stricter.</li>
 <li><b>mixture</b>: threshold where two (or three) Gaussian components
 cross. Good for two clear peaks.</li>
 <li><b>kde_min</b> and <b>bimodal</b>: threshold at the lowest density
@@ -72,6 +91,34 @@ tree.</li>
 <li><b>Factor</b> (threshold factor): multiplies a calculated threshold in
 raw intensity units. 2 is stricter, 0.5 more lenient, 1 leaves it as
 calculated.</li>
+<li><b>Boundary</b> (straight or sloped): a straight threshold is one value
+for every event. A sloped boundary is a tail curve along the other channel
+of the plot. The events below the algorithm's straight threshold are the
+negatives. Their lower edge (the <b>tail fraction</b> quantile, whatever the
+algorithm, so the Tail fraction box is shown beside a sloped boundary) is
+traced in slices across
+their main body on the other channel (2% to 98% of them), smoothed,
+extended a little past each end and held flat beyond, then mirrored about
+the negatives' peak onto the positive side (with <i>mixture</i> the line is
+then shifted so that, at the negatives' middle on the other channel, it
+passes through the straight mixture threshold). So the boundary opens wherever
+the negatives spread, as in the trumpet that spillover spread draws (CD4 T
+cells spreading wider on the CD8 axis the brighter their CD4), and sits just
+above them, where a straight threshold between the populations is too high
+for the negatives and too low for the positives. <b>Factor</b> nudges the
+whole line up or down. <b>Negatives</b> <i>Rare population</i> is for
+positives too few to form a population of their own (antigen-specific T
+cells, say): in each slice every population with a density peak counts as
+negative (a peak counts from 5% of the slice's tallest), and the one
+furthest up the separation channel is traced and mirrored about its own
+peak. Where that population trails further up than down, as spillover does,
+its own upper edge is used instead, so the line never cuts into it. Above the
+top of the traced range the boundary closes off horizontally, so nothing
+above it counts as positive, as when a gate is drawn under the stream. A stream
+of spillover leaning beside the main population (Spike PE against bright
+CD57 SBUV540) then stays on the negative side and the boundary follows it
+diagonally. Negatives, main body, slices and events per slice are under
+Advanced parameters.</li>
 <li><b>Same-named gates</b>: gates imported under one name (for example
 <i>TIGIT+</i> drawn on many subsets). They are kept on one algorithm
 unless you set them differently.</li>
@@ -114,14 +161,23 @@ positive population sits clearly to the right of it.</p>
 main window's plots.</li>
 <li>The model is trained in these scales, saves them, and the Run page
 gates samples in them.</li>
-<li>The population's events are pooled from the training samples (or, with
-none chosen, the samples ticked on the Run page). About 30,000 events are
-used in all, an equal share from each sample. Each sample is unmixed and
-gated as the main window does.</li>
+<li>The population's events are pooled from the samples chosen with the
+<b>Samples</b> button: tick single samples or whole folders, filter by name,
+and use All, None or Invert. By default up to six of the training samples
+are used (or, with none chosen, of the samples ticked on the Run page).
+About 30,000 events are used in all, an equal share from each sample and at
+least 2,000 per sample. Each sample is unmixed and gated as the main window
+does.</li>
 <li>The upper half of an axis changes the displayed range. Axes dragged on
 the Import/Setup and Hierarchy plots change the same scales.</li>
 <li><b>Auto-transform</b> sets W for every logicle channel from the events
-shown (Parks, Roederer and Moore 2006).</li>
+shown (Parks, Roederer and Moore 2006). W is set by how far the negative
+events spread below zero, measured in each sample separately (the 5th
+percentile of its negative events) and then taking the median over the
+samples. A sample only counts when at least 1% of its events are below
+zero: in a channel where nearly every cell is positive, the few negative
+events are outliers that would make W far too wide and squash the data. A
+channel with no such sample keeps its W.</li>
 <li><b>Reset to the experiment's transforms</b> returns to the main
 window's scales.</li>
 <li><b>Apply the model's transforms</b> uses the scales a saved model was
@@ -190,6 +246,14 @@ Hierarchy page's help.</li>
 <li><b>Refresh from Unmixed Data</b> adds gates drawn since the last import and
 keeps the settings you have changed. Gates no longer on the main plots are
 marked stale rather than deleted.</li>
+<li><b>Import selected from Unmixed Data…</b> adds only the gates you tick,
+keeping the model's gates and their training. Each ticked gate whose parent
+gate is not ticked is attached to a population of the model: the one
+imported from the same population on the main plots, or with the same path
+of population names, is proposed, and you can choose another. Gates already
+in the model are marked. Sibling gates drawn on the same parameters stay
+separate gates unless you tick <b>Combine sibling gates</b>. A new gate
+whose name is taken is named after the population it is drawn on.</li>
 </ul>
 
 <h4>Details: importing from FlowJo</h4>
@@ -260,6 +324,15 @@ you add takes the side the others leave free, so adding <i>Non-B</i> beside
 the label.</li>
 <li>Renaming a population in the editor renames it for the gates below
 too.</li>
+<li>Shift- or Ctrl-click to select several gates; after a search, Ctrl+A
+selects every gate shown. <b>Delete</b> then deletes them together.</li>
+<li><b>Rename…</b> finds and replaces text in the names of the selected
+gates. Only the text found changes, so when a drop-in channel carries
+another marker, <i>CD40+</i> → <i>CD159a+</i> turns <i>CD40+ (Naive B
+cells)</i> into <i>CD159a+ (Naive B cells)</i>. Populations named with the
+same text are renamed too, and the gates below them, their statistics and
+their trained boundaries follow. The dialog previews every change and
+refuses one that would give two gates the same name.</li>
 <li><b>Add gate manually</b> creates a gate that is not on the main
 plots.</li>
 <li><b>1dsep separation axis</b> sets which plot axis carries the separation
@@ -294,9 +367,10 @@ gating.</p>
 <ol>
 <li>Select a typical sample in the sample panel: it is the <b>review
 sample</b>. Select another there to check the gates on it.</li>
-<li>Pick a population in the tree on the left (or in the
-<b>Population</b> list). Each of its gates is shown as drawn (left) and in
-its trainable form (right), level with each other.</li>
+<li>Click a population in the tree on the left to see the gate that makes
+it, on the plot it is gated on. Double-click it (or pick it in the
+<b>Population</b> list) to see the gates drawn on it. Each gate is shown as
+drawn (left) and in its trainable form (right), level with each other.</li>
 <li>Where the right-hand boundary sits where you drew it, click <b>Convert
 to trainable</b>. Where it does not, choose another algorithm, change the
 <b>Tail fraction</b> or <b>Factor</b>, or choose <b>replicate</b> with a
@@ -354,6 +428,19 @@ With three components (a negative, a dim and a bright population) the cut
 can be between the lowest two or the highest two.</li>
 <li>A <i>cells</i> gate shows its fall-off per axis beside the
 algorithm.</li>
+<li><b>Boundary</b> (threshold gates drawn on two channels):
+<i>Straight</i> or <i>Sloped</i>. A sloped
+threshold is drawn along its slices, and in edit mode its points can be
+moved. An imported gate whose separating edge leans across the plot is
+proposed as <i>Sloped</i>. A single drawn shape whose one leaning edge
+cuts both channels (drawn as X+ Y− under a diagonal stream) is proposed as a
+1D separation on the positive channel, drawn against the other. When the
+shapes as drawn hold less than 2% of the parent, the proposal traces the
+<i>Rare population</i> negatives. Negatives (default <i>Main
+population</i>), main body (2% to 98%), slices (20) and negative events per
+slice (50) are under Advanced parameters; the edge traced is the Tail
+fraction, shown beside a sloped boundary for every algorithm. With fewer than four usable slices a straight threshold is used,
+and the gate's training message says so.</li>
 <li><b>Update</b> calculates the shown gates again.</li>
 <li><b>Convert to trainable</b> makes Train calculate the gate. <b>Use shapes
 as drawn</b> reverses it. <b>Split…</b> replaces a 2dsep gate with
@@ -388,30 +475,44 @@ kept. The algorithm's tooltip gives the reason.</p>
 <i>mixture</i>; a histogram gate uses the counts recorded at import
 (<i>mixture</i> when more than 25% of the parent is positive, else
 <i>tail</i>).</li>
-<li><b>1dsep</b>, from the parent population on the separation channel:
-<ul>
-<li>At least 40% of the parent below zero: <i>tail</i>.</li>
-<li>At least 5% below zero: whichever of <i>tail</i>, <i>mixture</i> and a
-three-component <i>mixture</i> reproduces the drawn shape best.</li>
-<li>Less than 5% below zero and more than 40% drawn positive: the parent's
-own events cannot place the threshold, so it is <i>replicate</i>d from the
-anchor population. A red line then asks you to choose a reference
-population; <b>Keep</b> accepts the anchor. Gates drawn on the anchor or
-above it are not replicated.</li>
-<li>Otherwise: <i>mixture</i> when more than 25% of the parent is on the
-positive side, else <i>tail</i>.</li>
-</ul></li>
-<li><b>2dsep</b>: the combination of these candidates on the two axes that
-reproduces the drawn shapes best.</li>
-<li>Sibling gates drawn on the same two parameters become one gate with a
-population each: <i>2dsep</i>, or <i>1dsep</i> on the fluorescence
-parameter when the other is scatter. They take the quadrants that best
-match their shapes: a gate spanning both sides of a threshold keeps both
-(for example <i>CD14−</i> drawn over the whole height of the plot).</li>
-<li>A single shape on two fluorescence parameters whose edges on one
-parameter leave out at most 1% of the parent's events converts to
+<li>Every threshold axis is tried with <i>tail</i> and with a
+two-component <i>mixture</i>, and each is scored by how well its threshold
+reproduces the shapes as drawn (the share of events the calculated and the
+drawn populations have in common). <i>Tail</i> is the default: an axis takes
+a <i>mixture</i> only when the mixture agrees at least 0.05 better. The
+algorithm's tooltip gives both scores.</li>
+<li>When sibling gates draw two distinct edges on the same channel (a
+positive gate and a brighter gate above it), the gate with the lower edge
+is also tried with a three-component <i>mixture</i> cut between the lower
+two components, the gate with the upper edge cut between the upper
+two.</li>
+<li><b>1dsep</b> with less than 5% of the parent below zero and more than
+40% drawn positive: the parent's own events cannot place the threshold, so
+it is <i>replicate</i>d from the anchor population. A red line then asks
+you to choose a reference population; <b>Keep</b> accepts the anchor. Gates
+drawn on the anchor or above it are not replicated.</li>
+<li>With too few events to score: <i>tail</i> when at least 40% of the
+parent is below zero, <i>mixture</i> when the parent holds two cleanly
+separated populations, else <i>mixture</i> when more than 25% of the parent
+is on the positive side and <i>tail</i> otherwise.</li>
+<li>Sibling gates drawn on the same two parameters are grouped by their
+drawn edges: shapes whose edges agree become one <i>2dsep</i> gate with a
+population each, also when one parameter is scatter (for example CD16
+against SSC); a shape whose edge lies elsewhere (a brighter subset drawn
+beside a positive gate) goes to a gate of its own. Each shape takes every
+quadrant it covers, whatever the other shapes cover, so populations of one
+gate may overlap: a gate spanning both sides of a threshold keeps both (for
+example <i>CD14−</i> drawn over the whole height of the plot, or a
+single-marker gate drawn beside a gate on the other marker).</li>
+<li>Two sibling shapes drawn only on the same two scatter parameters that
+lie apart along one of them become one <i>1dsep</i> gate on that
+parameter: the upper shape above the threshold, the lower below.</li>
+<li>A 2dsep gate whose drawn edges on one parameter leave out at most 1% of
+the events in each shape's band on the other parameter converts to
 <i>1dsep</i> on the other parameter (for example a CD3 rectangle spanning
-the whole CD20 range).</li>
+the whole CD20 range). Edges that leave out more, such as a side scatter
+edge that keeps lymphocytes out of a granulocyte gate, keep the gate
+<i>2dsep</i>.</li>
 <li>A 2dsep gate with one population on a whole side of one parameter and
 one population in each quadrant of the other side is <b>split</b> into
 sequential 1dsep gates when converted: that parameter first (its other side
@@ -421,7 +522,16 @@ on that side.</li>
 view.</li>
 <li>Shapes drawn only on scatter parameters become <i>free</i> gates with
 the <i>cells</i> algorithm. A scatter shape drawn on the debris converts to
-a <i>cells</i> gate that keeps the debris side.</li>
+a <i>cells</i> gate that keeps the debris side. A single scatter shape
+stays a <i>cells</i> gate only when its lower forward scatter edge cuts off
+debris (it lies below the cells' peak and leaves out more than 1% of the
+events beside the shape); otherwise it converts to a threshold gate on the
+edges that leave out events (for example below a side scatter cut), with
+its algorithm chosen as for other threshold gates.</li>
+<li>A threshold gate drawn on the same channels as a gate above it, with
+the same drawn edges, only splits its parent again on the thresholds that
+defined it. The review notes it under the gate's name; it is not
+changed.</li>
 </ul>
 
 <h4>Details: the anchor population</h4>
@@ -575,6 +685,14 @@ trained so far. <b>Calculate Gates</b> then offers to <b>Resume</b> (train
 the rest on the same pooled events) or <b>Overwrite</b> (train every gate
 again). A paused run can be resumed only while the training samples, events
 per sample, gates and scales are unchanged.</li>
+<li>When some gates are trained already (after you add or edit gates),
+<b>Calculate Gates</b> offers to train only the gates that need it: those
+not trained, those changed since they were trained, and the gates below or
+replicating them. The other gates are kept as they are, including
+boundaries adjusted by hand. Renaming gates or populations does not count
+as a change. This is offered only while the training samples, events per
+sample and scales are those the kept gates were trained with; otherwise
+every gate is trained again.</li>
 <li><b>Abort</b> stops and keeps nothing from the run: the boundaries from
 before stay.</li>
 <li>Training results, and a paused run's progress, are kept with the
@@ -806,7 +924,14 @@ population whose other markers are steady, at the cost of more tests to
 correct for. Switching it updates significance without refitting. By
 default a population is not
 tested on the markers of its own and its ancestors' gates, which differ by
-construction.</li>
+construction. With <b>Leave out marker medians at background level</b> on
+(the default), a population's median of a marker it is not stained for, such
+as CD19 in T cells, is left out of the marker tests, the sample PCA and the
+predictive analysis. Such a median sits with unstained cells: less than 25%
+of the way from the unstained controls' median to the threshold of that
+channel's positivity gates. The unstained cell controls are measured through
+the scatter gates when statistics are first run after gating. Raised
+background from non-specific staining is not caught by this rule.</li>
 <li>With <b>TREAT</b> [3] on, p-values test whether the effect exceeds the
 threshold. With it off, they test for any difference and the threshold only
 filters.</li>
@@ -1141,7 +1266,13 @@ ranking, with the DOWN members negated. ES above zero means the state is
 feature refitted to give the null distribution, which keeps the correlation
 between features. Samples of other groups keep their labels. With pairing or
 covariates, the residuals of the model without the group terms are permuted
-(within pairs) [3].</li>
+(within pairs) [3]. With the individual as a random effect (<i>Individual
+effect</i>: several samples per mouse, each mouse in one group), each feature
+is fitted with the correlation between a mouse's samples and the labels move
+mouse by mouse. Few mice give few distinct labellings (5 against 3: 56); a
+comparison with fewer than <i>Least distinct labellings</i> (100 by default)
+is not tested, since its p-value cannot go below about one over their
+number. Coherence does not use the random individual effect.</li>
 <li>NES is the ES divided by the mean null ES of the same sign. p is never
 zero [4]. FDR is Benjamini–Hochberg over the states of a comparison, and
 FWER is the chance that the largest null NES of any state reaches the

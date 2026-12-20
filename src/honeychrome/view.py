@@ -45,7 +45,8 @@ import warnings
 from pathlib import Path
 
 from PySide6.QtGui import QPalette, QIcon
-from PySide6.QtWidgets import QMessageBox, QWidget, QFileDialog, QApplication
+from PySide6.QtWidgets import (QMessageBox, QWidget, QFileDialog, QApplication, QDialog, QVBoxLayout,
+                               QHBoxLayout, QLabel, QScrollArea, QDialogButtonBox, QStyle, QFrame)
 from PySide6.QtCore import Signal, QObject, Slot, QTimer, Qt
 
 import honeychrome.settings as settings
@@ -239,6 +240,10 @@ class View(QObject):
                 # just imported: unmix with the channel assignment the import made, before the window is built
                 self.controller.refresh_spectral_process()
 
+            # The new window takes the size, screen and maximised/full-screen state of the
+            # one it replaces (saved now, since that window saves its state only on closing).
+            if isinstance(self.current_window, MainWindow) and isValid(self.current_window):
+                self.current_window.save_state()
             self.main_window = MainWindow(bus=self.bus, controller=self.controller, is_dark=self.is_dark)
             self.main_window.restore_state()
             if self.controller.cleaned_events:
@@ -339,8 +344,18 @@ class View(QObject):
 
 
     @Slot(str)
-    def popup_message(self, message):
-        QMessageBox.information(self.main_window, "Honeychrome by Cytkit", f"{message}")
+    def popup_message(self, message, deferrals=0):
+        # Opened as warning_message opens warnings: after a running job has finished,
+        # window-modal and attached to the main window (a sheet on macOS), so it
+        # appears over Honeychrome on whichever screen the main window is on.
+        if QApplication.overrideCursor() is not None and deferrals < 100:
+            QTimer.singleShot(100, lambda: self.popup_message(message, deferrals + 1))
+            return
+        box = QMessageBox(QMessageBox.Information, "Honeychrome by Cytkit", f"{message}", QMessageBox.Ok,
+                          self.main_window)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setWindowModality(Qt.WindowModal)
+        box.open()
 
     @Slot(str)
     def warning_message(self, message, deferrals=0):
@@ -353,10 +368,54 @@ class View(QObject):
         if QApplication.overrideCursor() is not None and deferrals < 100:
             QTimer.singleShot(100, lambda: self.warning_message(message, deferrals + 1))
             return
-        box = QMessageBox(QMessageBox.Warning, "Warning", f"{message}", QMessageBox.Ok, self.main_window)
+        box = self._scrolling_warning_box(f"{message}")
+        if box is None:
+            box = QMessageBox(QMessageBox.Warning, "Warning", f"{message}", QMessageBox.Ok, self.main_window)
         box.setAttribute(Qt.WA_DeleteOnClose)
         box.setWindowModality(Qt.WindowModal)
         box.open()
+
+    WARNING_TEXT_WIDTH = 520         # px; width the warning text is wrapped to
+    WARNING_TEXT_MAX_HEIGHT = 360    # px; about one full warning (~22 lines); longer text scrolls
+
+    def _scrolling_warning_box(self, message: str):
+        """A warning dialog whose text scrolls, for messages taller than
+        WARNING_TEXT_MAX_HEIGHT when wrapped to WARNING_TEXT_WIDTH (typically several
+        warnings combined after a run); None when the message fits a plain message box."""
+        label = QLabel(message)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        if label.heightForWidth(self.WARNING_TEXT_WIDTH) <= self.WARNING_TEXT_MAX_HEIGHT:
+            label.deleteLater()
+            return None
+
+        dialog = QDialog(self.main_window)
+        dialog.setWindowTitle("Warning")
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(label)
+        scroll.setFixedSize(self.WARNING_TEXT_WIDTH + scroll.verticalScrollBar().sizeHint().width(),
+                            self.WARNING_TEXT_MAX_HEIGHT)
+
+        icon = QLabel()
+        icon.setPixmap(dialog.style().standardIcon(QStyle.SP_MessageBoxWarning).pixmap(48, 48))
+        icon.setAlignment(Qt.AlignTop)
+
+        row = QHBoxLayout()
+        row.addWidget(icon)
+        row.addWidget(scroll)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+        buttons.accepted.connect(dialog.accept)
+
+        layout = QVBoxLayout(dialog)
+        layout.addLayout(row)
+        layout.addWidget(buttons)
+        return dialog
 
     @Slot()
     def new_experiment(self):

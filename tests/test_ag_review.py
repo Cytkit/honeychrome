@@ -796,6 +796,29 @@ def test_single_shape_axis_that_cuts_nothing_converts_to_1dsep():
     assert ag_review.separating_axis_dropped(narrow, data, index) is None
 
 
+def test_sibling_shapes_keep_an_axis_whose_edges_leave_out_events():
+    rng = np.random.default_rng(2)
+    n = 6000
+    kind = rng.choice(3, n, p=[0.6, 0.35, 0.05])
+    cd16 = np.where(kind == 1, rng.normal(0.75, 0.05, n), rng.normal(0.2, 0.05, n))
+    ssc = np.where(kind == 0, rng.normal(0.15, 0.04, n), rng.normal(0.7, 0.06, n))
+    data, index = np.column_stack([cd16, ssc]), {'CD16': 0, 'SSC': 1}
+    regions = {'Neut': 'x+y+', 'Eos': 'x-y+'}
+    gran = _drawn('Gran', '2dsep', 'CD16', 'SSC',
+                  {'Neut': _rect(0.55, 1.0, 0.4, 1.0), 'Eos': _rect(0.0, 0.45, 0.5, 1.0)},
+                  regions=regions)
+    assert ag_review.axis_cuts(gran, data, index)['y'] > 0.5
+    assert ag_review.separating_axis_dropped(gran, data, index) is None
+    whole = _drawn('Gran', '2dsep', 'CD16', 'SSC',
+                   {'Neut': _rect(0.55, 1.0, -0.2, 1.2), 'Eos': _rect(-0.2, 0.45, -0.2, 1.2)},
+                   regions=regions)
+    assert ag_review.separating_axis_dropped(whole, data, index) == 'y'
+    one = ag_review.without_axis(whole, 'y')
+    assert (one['gate_type'], one['gate_marker_x']) == ('1dsep', 'CD16')
+    assert {p: v['region'] for p, v in one['populations'].items()} == {
+        'Neut': 'above', 'Eos': 'below'}
+
+
 def _marker_tree(values):
     """Cells (all events) → Sub (all events) → M+ histogram on M drawn from 0.3."""
     n = len(values)
@@ -817,15 +840,50 @@ def test_1dsep_centred_on_zero_proposes_tail():
     assert ag_review.evidence_axes(ev)['x'][0] == 'tail'
 
 
-def test_1dsep_spanning_zero_takes_the_better_fit():
+def test_1dsep_takes_tail_unless_a_mixture_fits_clearly_better():
     rng = np.random.default_rng(3)
     values = np.concatenate([rng.normal(0.2, 0.03, 3000), rng.normal(0.6, 0.05, 3000)])
     defs, data, index = _marker_tree(values)
     ev, _res = _evidence(defs, data, index, 'M+', zeros={'M': 0.18})
     assert ag_review.SPANS_ZERO_BELOW <= ev['below_zero']['x'] < ag_review.CENTRED_BELOW_ZERO
-    best = max(ev['fit'], key=ev['fit'].get)[0]
-    assert ag_review.evidence_axes(ev)['x'][0] == best
-    assert ag_review.convert_target(defs[2], evidence=ev)[0] == best
+    assert ev['bimodal']['x'] and ('tail',) in ev['fit'] and ('mixture',) in ev['fit']
+    algo = ag_review.FIT_CANDIDATES[ag_review._pick_fit(ev['fit'])[0]][0]
+    assert ag_review.evidence_axes(ev)['x'][0] == algo
+    assert 'tail' in ag_review.evidence_axes(ev)['x'][1]
+    assert ag_review.convert_target(defs[2], evidence=ev)[0] == algo
+
+
+def test_tail_is_kept_unless_a_mixture_agrees_clearly_better():
+    assert ag_review._pick_fit({('tail',): 0.80, ('mixture',): 0.84}) == ('tail',)
+    assert ag_review._pick_fit({('tail',): 0.80, ('mixture',): 0.86}) == ('mixture',)
+    fit = {('tail', 'tail'): 0.70, ('tail', 'mixture'): 0.90, ('mixture', 'tail'): 0.72,
+           ('mixture', 'mixture'): 0.93}
+    assert ag_review._pick_fit(fit) == ('tail', 'mixture')
+    agree = ag_review.axis_agreements(fit, ('tail', 'mixture'))
+    assert agree == [(0.90, 0.93, 'mixture'), (0.70, 0.90, 'mixture')]
+    assert ag_review._pick_fit({(None, 'tail'): 0.6, (None, 'mixture'): 0.7}) == (None, 'mixture')
+
+
+def test_siblings_with_two_edges_offer_three_component_cuts():
+    rng = np.random.default_rng(9)
+    values = np.concatenate([rng.normal(0.2, 0.03, 4000), rng.normal(0.5, 0.04, 2500),
+                             rng.normal(0.8, 0.04, 1500)])
+    defs, data, index = _marker_tree(values)
+    defs[2]['template']['M+']['range'] = [0.35, 1.0]
+    defs[2]['template']['M+']['boundary'] = _rect(0.35, 1.0, 0, 1)
+    bright = _drawn('M++', '1dsep', 'M', None, {'M++': ('range', 0.65, 1.0)}, 'Sub', 'Sub',
+                    rule='histogram')
+    defs.append(bright)
+    assert ag_review.three_component_cuts(defs[2], defs) == {'M': 'lower'}
+    assert ag_review.three_component_cuts(bright, defs) == {'M': 'upper'}
+    assert ag_review.three_component_cuts(bright, [defs[0], defs[1], bright]) == {}
+    ev, _res = _evidence(defs, data, index, 'M++', zeros={'M': 0.1})
+    assert ('mixture3_upper',) in ev['fit'] and ('mixture3_lower',) not in ev['fit']
+    algo, _reason, params = ag_review.evidence_axes(ev)['x']
+    assert algo == 'mixture' and params == {'mixture_components': 3, 'mixture_cut': 'upper'}
+    proposed = ag_review.proposed_definition(bright, evidence=ev)
+    assert proposed['gate_param']['mixture_components'] == 3
+    assert proposed['gate_param']['mixture_cut'] == 'upper'
 
 
 def test_1dsep_mostly_positive_above_zero_replicates_from_the_population_above():
@@ -896,7 +954,10 @@ def test_anchor_is_the_viable_population_then_singlets_then_cells():
     assert ag_review.default_reference(defs, on_anchor) is None
 
 
-def test_trimodal_axis_fits_a_three_component_cut():
+def test_trimodal_axis_is_proposed_a_two_component_mixture():
+    """A three-component mixture can be set by hand (threshold_mixture fits it),
+    but without sibling gates drawing a second edge on the channel the review
+    does not propose one: its cut moves between training sets."""
     rng = np.random.default_rng(7)
     values = np.concatenate([rng.normal(0.2, 0.03, 4000), rng.normal(0.45, 0.04, 2500),
                              rng.normal(0.75, 0.04, 1500)])
@@ -907,10 +968,10 @@ def test_trimodal_axis_fits_a_three_component_cut():
     defs[2]['template']['M+']['boundary'] = _rect(0.6, 1.0, 0, 1)
     ev, _res = _evidence(defs, data, index, 'M+', zeros={'M': 0.18})
     algo, reason, params = ag_review.evidence_axes(ev)['x']
-    assert algo == 'mixture' and params == {'mixture_components': 3, 'mixture_cut': 'upper'}
+    assert algo == 'mixture' and params == {'mixture_components': 2, 'mixture_cut': 'outer'}
     proposed = ag_review.proposed_definition(defs[2], evidence=ev)
-    assert proposed['gate_param']['mixture_components'] == 3
-    assert proposed['gate_param']['mixture_cut'] == 'upper'
+    assert proposed['gate_param']['mixture_components'] == 2
+    assert proposed['gate_param']['mixture_cut'] == 'outer'
 
 
 def test_split_steps_and_split_keeping_the_shapes_as_drawn():
@@ -952,6 +1013,37 @@ def test_scatter_shape_on_the_debris_keeps_the_debris_side():
     assert _evidence([cells], data, index, 'cells')[0]['cell_side'] == ag_core.CELL_SIDE_CELLS
 
 
+def test_scatter_shape_that_cuts_no_debris_becomes_a_threshold_gate():
+    rng = np.random.default_rng(8)
+    data = np.vstack([np.column_stack([rng.normal(0.45, 0.06, 6000), rng.normal(0.2, 0.04, 6000)]),
+                      np.column_stack([rng.normal(0.5, 0.06, 3000), rng.normal(0.55, 0.06, 3000)])])
+    index = {'FSC': 0, 'SSC': 1}
+    nk = _drawn('NK', 'free', 'FSC', 'SSC', {'NK': _rect(0.2, 0.75, 0.05, 0.35)}, rule=None)
+    ev, _res = _evidence([nk], data, index, 'NK')
+    assert ev['scatter_threshold'] and 'cell_side' not in ev
+    d = ev['definition']
+    assert (d['gate_type'], d['gate_marker_x'], d['gate_marker_y'], d['sep_axis']) == \
+        ('1dsep', 'SSC', 'FSC', 'y')
+    assert d['populations']['NK']['region'] == ag_core.REGION_BELOW
+    proposed = ag_review.proposed_definition(nk, evidence=ev)
+    assert proposed['gate_type'] == '1dsep' and proposed['algorithm'] in ('tail', 'mixture')
+    assert 'cell_side' not in proposed['gate_param'] and 'debris_axis' not in proposed['gate_param']
+
+
+def test_gate_repeating_the_gate_above_it_is_reported():
+    top = _drawn('Q', '2dsep', 'A', 'B', {'PP': _rect(0.5, 1, 0.4, 1), 'NN': _rect(0, 0.5, 0, 0.4)},
+                 regions={'PP': 'x+y+', 'NN': 'x-y-'})
+    again = _drawn('Q again', '2dsep', 'A', 'B',
+                   {'PP2': _rect(0.51, 1, 0.41, 1), 'NN2': _rect(0, 0.51, 0, 0.41)}, 'Q', 'PP',
+                   regions={'PP2': 'x+y+', 'NN2': 'x-y-'})
+    other = _drawn('Q other', '2dsep', 'A', 'B', {'P3': _rect(0.7, 1, 0.4, 1)}, 'Q', 'PP',
+                   regions={'P3': 'x+y+'})
+    defs = [top, again, other]
+    assert ag_review.repeated_ancestor(again, defs) == 'Q'
+    assert ag_review.repeated_ancestor(other, defs) is None
+    assert ag_review.repeated_ancestor(top, defs) is None
+
+
 def test_threshold_sides_of_a_joined_region():
     g = {'gate_type': '2dsep', 'populations': {
         'L': {'region': 'x-y-|x-y+'}, 'P': {'region': 'x+y-'}, 'Q': {'region': 'x+y+'}}}
@@ -974,3 +1066,196 @@ def test_population_tree_orders_daughters_by_channel(gates):
     # channels missing from the order follow the ones in it
     labels = [n['label'] for n in ag_review.population_tree(gates, ['CD3'])]
     assert labels == ['All events (root)', 'Cells  [anchor]', 'T', 'B', 'NK']
+
+
+# ---------------------------------------------------------------------------
+# Find-and-replace renaming of several gates
+# ---------------------------------------------------------------------------
+
+def _drop_in_model():
+    """Two same-named 'CD40+' gates on B cell subsets, a 'Perforin+' gate,
+    a gate below one CD40+ population and a gate whose name only contains
+    'Perforin' (no '+')."""
+    parent = _poly_gate('B cells', 1, 'CD19', 'CD3')
+    naive = _poly_gate('CD40+ (Naive B cells)', 2, 'BV421', 'CD3', 'B cells', 'B cells')
+    naive['populations'] = {'CD40+': {'label': 'CD40+', 'label_pos': 1}}
+    naive['name_group'] = 'CD40+'
+    memory = _poly_gate('CD40+ (Memory B cells)', 3, 'BV421', 'CD3', 'B cells', 'B cells')
+    memory['populations'] = {'CD40+': {'label': 'CD40+', 'label_pos': 1}}
+    memory['name_group'] = 'CD40+'
+    perf = _poly_gate('Perforin+ (NK)', 4, 'BV421', 'CD3', 'B cells', 'B cells')
+    perf['populations'] = {'Perforin+': {'label': 'Perforin+', 'label_pos': 1}}
+    child = _poly_gate('CD38+ (CD40+)', 5, 'CD38', 'CD3', 'CD40+ (Naive B cells)', 'CD40+')
+    child['stats_parent'] = {'CD38+ (CD40+)': 'CD40+ (Naive B cells)/CD40+'}
+    gzp = _poly_gate('CD8 Granzyme Perforin', 6, 'BV421', 'CD3', 'B cells', 'B cells')
+    return [parent, naive, memory, perf, child, gzp]
+
+
+def test_plan_text_rename_keeps_the_bracketed_part_and_renames_populations():
+    defs = _drop_in_model()
+    names = ['CD40+ (Naive B cells)', 'CD40+ (Memory B cells)']
+    changes, problems = ag_review.plan_text_rename(defs, names, 'CD40+', 'CD159a+')
+    assert problems == []
+    by_gate = {c['gate']: c for c in changes}
+    assert by_gate['CD40+ (Naive B cells)']['new_gate'] == 'CD159a+ (Naive B cells)'
+    assert by_gate['CD40+ (Memory B cells)']['new_gate'] == 'CD159a+ (Memory B cells)'
+    assert by_gate['CD40+ (Naive B cells)']['populations'] == {'CD40+': 'CD159a+'}
+    assert by_gate['CD40+ (Naive B cells)']['labels'] == {'CD40+': 'CD159a+'}
+    assert by_gate['CD40+ (Naive B cells)']['name_group'] == 'CD159a+'
+    # Gates that are not selected are untouched, even when their name matches.
+    assert 'CD38+ (CD40+)' not in by_gate
+
+
+def test_plan_text_rename_only_plans_and_leaves_definitions_unchanged():
+    defs = _drop_in_model()
+    before = [dict(g) for g in defs]
+    ag_review.plan_text_rename(defs, ['CD40+ (Naive B cells)'], 'CD40+', 'CD159a+')
+    assert [g['gate_name'] for g in defs] == [g['gate_name'] for g in before]
+    assert defs[1]['populations'] == {'CD40+': {'label': 'CD40+', 'label_pos': 1}}
+
+
+def test_plan_text_rename_plain_text_does_not_touch_names_without_the_text():
+    defs = _drop_in_model()
+    names = ['Perforin+ (NK)', 'CD8 Granzyme Perforin']
+    changes, problems = ag_review.plan_text_rename(defs, names, 'Perforin+', 'CD159a+')
+    assert problems == []
+    assert [c['gate'] for c in changes] == ['Perforin+ (NK)']
+    assert changes[0]['new_gate'] == 'CD159a+ (NK)'
+
+
+def test_plan_text_rename_without_populations_keeps_population_names():
+    defs = _drop_in_model()
+    changes, _ = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'Perforin+', 'CD159a+',
+                                            populations=False)
+    assert changes[0]['populations'] == {} and changes[0]['labels'] == {}
+
+
+def test_plan_text_rename_regular_expression_replaces_both_markers_at_once():
+    defs = _drop_in_model()
+    names = ['CD40+ (Naive B cells)', 'Perforin+ (NK)', 'CD8 Granzyme Perforin']
+    changes, problems = ag_review.plan_text_rename(defs, names, r'^(CD40|Perforin)\+', 'CD159a+',
+                                                   regex=True)
+    assert problems == []
+    assert {c['gate']: c['new_gate'] for c in changes} == {
+        'CD40+ (Naive B cells)': 'CD159a+ (Naive B cells)', 'Perforin+ (NK)': 'CD159a+ (NK)'}
+
+
+def test_plan_text_rename_reports_names_that_would_collide():
+    defs = _drop_in_model()
+    names = ['CD40+ (Naive B cells)', 'CD40+ (Memory B cells)']
+    _, problems = ag_review.plan_text_rename(defs, names, r' \(.*\)', '', regex=True)
+    assert any("More than one gate would be named 'CD40+'" in p for p in problems)
+    _, problems = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'Perforin+ (NK)', 'B cells')
+    assert any("'B cells'" in p for p in problems)
+
+
+def test_plan_text_rename_reports_an_empty_name_and_a_bad_pattern():
+    defs = _drop_in_model()
+    _, problems = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'Perforin+ (NK)', '')
+    assert any('empty' in p for p in problems)
+    with pytest.raises(ValueError):
+        ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], '(', 'x', regex=True)
+
+
+def test_plan_text_rename_case_option():
+    defs = _drop_in_model()
+    changes, _ = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'perforin+', 'CD159a+')
+    assert changes == []
+    changes, _ = ag_review.plan_text_rename(defs, ['Perforin+ (NK)'], 'perforin+', 'CD159a+',
+                                            match_case=False)
+    assert changes[0]['new_gate'] == 'CD159a+ (NK)'
+
+
+def test_plan_text_rename_applied_with_existing_helpers_keeps_children_attached():
+    """The Import/Setup tab applies a plan with rename_populations and
+    rename_references; the gate below the renamed population follows."""
+    defs = _drop_in_model()
+    trained = {'CD40+ (Naive B cells)': {'CD40+': {'threshold_x': 1.0}}}
+    changes, _ = ag_review.plan_text_rename(defs, ['CD40+ (Naive B cells)'], 'CD40+', 'CD159a+')
+    c = changes[0]
+    g = ag_core.gates_by_name(defs)[c['gate']]
+    ag_review.rename_populations(defs, c['gate'], c['populations'], trained)
+    g['populations'] = {c['populations'].get(p, p): dict(info, label=c['labels'][p])
+                        for p, info in g['populations'].items()}
+    g['gate_name'] = c['new_gate']
+    ag_review.rename_references(defs, c['gate'], c['new_gate'])
+    trained[c['new_gate']] = trained.pop(c['gate'])
+    child = ag_core.gates_by_name(defs)['CD38+ (CD40+)']
+    assert child['parent_gate'] == 'CD159a+ (Naive B cells)'
+    assert child['parent_popul'] == 'CD159a+'
+    assert child['stats_parent'] == {'CD38+ (CD40+)': 'CD159a+ (Naive B cells)/CD159a+'}
+    assert trained == {'CD159a+ (Naive B cells)': {'CD159a+': {'threshold_x': 1.0}}}
+
+
+def _imported_1dsep(boundary):
+    """An imported NSP12+ gate drawn on NSP12 (x) against CD57 (y)."""
+    return {'gate_name': 'NSP12+', 'gate_number': 1, 'gate_type': '1dsep',
+            'gate_marker_x': 'NSP12', 'gate_marker_y': 'CD57', 'sep_axis': 'x',
+            'parent_gate': None, 'parent_popul': 'root', 'algorithm': 'imported',
+            'proposed_algorithm': 'tail', 'gate_param': {}, 'stats_parent': {},
+            'origin_gate': None,
+            'populations': {'NSP12+': {'label': 'NSP12+', 'label_pos': 2, 'region': 'above'}},
+            'template': {'NSP12+': {'shape_channels': ['NSP12', 'CD57'], 'boundary': boundary,
+                                    'threshold_x': None, 'threshold_y': None,
+                                    'region': 'above'}}}
+
+
+def test_leaning_drawn_edge_proposes_a_sloped_threshold():
+    # Vertical at low CD57, then along the diagonal stream (the drawn gate in
+    # the NSP12 / CD57 example): a hinge.
+    leaning = [[0.45, 0.2], [0.45, 0.45], [0.5, 0.55], [0.6, 0.65], [0.75, 0.8],
+               [0.95, 0.85], [0.98, 0.2], [0.45, 0.2]]
+    box = [[0.45, 0.2], [0.98, 0.2], [0.98, 0.85], [0.45, 0.85], [0.45, 0.2]]
+    t = np.linspace(0, 2 * np.pi, 11)
+    ellipse = np.column_stack([0.7 + 0.2 * np.cos(t), 0.5 + 0.3 * np.sin(t)]).tolist()
+    g = _imported_1dsep(leaning)
+    assert ag_review.sloped_edge_channels(g) == {'NSP12'}
+    proposed = ag_review.proposed_definition(g)
+    assert ag_core.boundary_shape(proposed) == ag_core.BOUNDARY_SLOPED
+    for shape in (box, ellipse):
+        g = _imported_1dsep(shape)
+        assert ag_review.sloped_edge_channels(g) == set()
+        assert ag_core.boundary_shape(ag_review.proposed_definition(g)) == ag_core.BOUNDARY_STRAIGHT
+    # A shape chosen by hand is kept.
+    g = _imported_1dsep(leaning)
+    g['gate_param']['boundary_shape'] = ag_core.BOUNDARY_STRAIGHT
+    assert ag_core.boundary_shape(ag_review.proposed_definition(g)) == ag_core.BOUNDARY_STRAIGHT
+
+
+def _imported_quadrant(boundary, region='x+y-'):
+    """An imported Spike+ gate drawn as one 2dsep quadrant on Spike (x)
+    against CD57 (y)."""
+    g = _thr_gate('Spike+', 1, 'Spike', 'CD57', None, 'root', regions=(region,))
+    g['template'] = {region: {'shape_channels': ['Spike', 'CD57'], 'boundary': boundary,
+                              'threshold_x': None, 'threshold_y': None, 'region': region}}
+    return g
+
+
+def test_one_diagonal_edge_of_a_quadrant_becomes_a_sloped_1dsep():
+    # Drawn under a diagonal stream: the left edge leans with the stream and
+    # is also the shape's upper edge.
+    under = [[0.26, 0.05], [0.31, 0.14], [0.58, 0.39], [0.91, 0.66], [0.98, 0.66],
+             [0.99, 0.04], [0.35, 0.04], [0.26, 0.05]]
+    box = [[0.3, 0.05], [0.95, 0.05], [0.95, 0.6], [0.3, 0.6], [0.3, 0.05]]
+    g = _imported_quadrant(under)
+    assert ag_review.diagonal_axis_dropped(g) == 'y'
+    assert ag_review.diagonal_axis_dropped(_imported_quadrant(box)) is None
+    evidence = {'drop_axis': 'y', 'positive': {'x': 0.003}}
+    proposed = ag_review.proposed_definition(g, 'tail', None, evidence)
+    assert proposed['gate_type'] == '1dsep'
+    assert (proposed['gate_marker_x'], proposed['gate_marker_y']) == ('Spike', 'CD57')
+    assert ag_core.boundary_shape(proposed) == ag_core.BOUNDARY_SLOPED
+    assert proposed['gate_param']['slope_negatives'] == ag_core.SLOPE_NEGATIVES_RARE
+    # A common population keeps the main-population trace.
+    evidence['positive'] = {'x': 0.3}
+    assert 'slope_negatives' not in ag_review.proposed_definition(g, 'tail', None,
+                                                                  evidence)['gate_param']
+
+
+def test_sloped_shape_moves_with_the_kept_axis_of_a_dropped_2dsep():
+    g = _thr_gate('Q', 1, 'CD8', 'CD4', None, 'root', regions=('x+y-', 'x-y+'))
+    g['algorithm'] = 'mixture'
+    g['gate_param'] = {'boundary_shape_x': 'straight', 'boundary_shape_y': 'sloped'}
+    one = ag_review.without_axis(g, 'x')
+    assert one['gate_marker_x'] == 'CD4' and one['gate_marker_y'] == 'CD8'
+    assert ag_core.boundary_shape(one) == ag_core.BOUNDARY_SLOPED

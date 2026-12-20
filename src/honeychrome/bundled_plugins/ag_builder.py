@@ -29,6 +29,7 @@ calculation and application live in ``ag_core.py``.
 Not a ``*_tab.py`` file, so plugin_loaders.py does not load it as a tab.
 """
 
+import hashlib
 import json
 import os as _os
 import sys
@@ -39,7 +40,7 @@ from pathlib import Path
 
 import numpy as np
 
-from PySide6.QtCore import Qt, QObject, QTimer, Signal, QSettings, QThread
+from PySide6.QtCore import Qt, QObject, QTimer, Signal, QSettings, QThread, QItemSelectionModel
 from PySide6.QtGui import QBrush, QColor, QAction, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea,
@@ -162,6 +163,11 @@ DEFAULT_EVENTS_PER_SAMPLE = 50_000
 TRAINING_SEED = 42
 SESSION_FILE = Path(experiment_paths.STATE_FOLDER) / 'gating_model_builder' / 'session.agmodel'
 
+# Gate definition keys a trained boundary does not depend on, or that name
+# other gates (those are fingerprinted by what they point at instead).
+_FINGERPRINT_SKIP_KEYS = ('gate_name', 'gate_number', 'name_group', 'stats_parent',
+                          'parent_gate', 'parent_popul', 'origin_gate')
+
 
 # ---------------------------------------------------------------------------
 # Module-level helpers
@@ -273,7 +279,7 @@ THRESHOLD_FACTOR_TIP = (
 
 def _threshold_factor_spin(value: float) -> QDoubleSpinBox:
     """Spin box for a threshold factor (ag_core.scale_threshold)."""
-    spin = QDoubleSpinBox()
+    spin = block_wheel(QDoubleSpinBox())
     spin.setRange(*ag_core.THRESHOLD_FACTOR_RANGE)
     spin.setDecimals(2)
     spin.setSingleStep(0.1)
@@ -397,7 +403,11 @@ class GatingModelState:
         Offer single-stain controls and unstained samples in the picker.
     training_summary
         Per-run record: sample keys, events used per sample, cap, seed,
-        and the AF/QC state of the training samples.
+        and the AF/QC state of the training samples. ``run_fingerprint``
+        digests the run's samples, events per sample, seed and transforms;
+        ``gate_fingerprints`` holds each trained gate's fingerprint
+        (gate_fingerprints) when it was trained, so that gates whose
+        definitions have not changed since can be kept (stale_gates).
     model_metadata
         Free-form dict written into the .agmodel ``metadata`` block.
     algorithm_recommendations
@@ -421,6 +431,9 @@ class GatingModelState:
         Transforms tab.
     transform_view
         Channels shown on the Transforms tab (PopulationTransformsPanel.view).
+    transform_samples
+        Samples ticked on the Transforms tab; empty for the default (the
+        training samples, else the samples ticked to gate).
     model_transforms
         {channel: transform parameters} of the last saved model loaded, on
         this experiment's channels (the transforms it was trained in);
@@ -444,6 +457,7 @@ class GatingModelState:
     training_progress: dict = field(default_factory=dict)
     transform_population: str = ''
     transform_view: dict = field(default_factory=dict)
+    transform_samples: list = field(default_factory=list)
     model_transforms: dict = field(default_factory=dict)
     transforms_custom: bool = False
 
@@ -454,6 +468,71 @@ class GatingModelState:
             pop.get('boundary') or pop.get('threshold_x') is not None
             for pop in entry.values()
         )
+
+    def gate_fingerprints(self) -> dict:
+        """{gate_name: fingerprint} of what each gate's trained boundary
+        depends on: its own definition (without its name, number,
+        statistics parent or population labels) and, in place of the names
+        of the gates and populations it depends on (its parent population,
+        a replicate gate's origin, replicated thresholds' sources), the
+        fingerprints of those gates and the positions of those populations.
+        A change to a gate therefore changes the fingerprint of every gate
+        that depends on it, while renaming gates or populations changes
+        none. Empty when the hierarchy has a cycle."""
+        try:
+            ordered = ag_core.ordered_gate_defs(self.gate_definitions)
+        except ValueError:
+            return {}
+        positions = {g['gate_name']: {pop: i for i, pop in enumerate(g.get('populations') or {})}
+                     for g in self.gate_definitions}
+        out = {}
+
+        def ref(gate, pop=None):
+            return [out.get(gate), positions.get(gate, {}).get(pop)]
+
+        for g in ordered:
+            own = {k: v for k, v in g.items() if k not in _FINGERPRINT_SKIP_KEYS}
+            own['populations'] = [
+                {k: v for k, v in (meta or {}).items() if k not in ('label', 'label_pos')}
+                for meta in (g.get('populations') or {}).values()]
+            own['parent'] = ref(g.get('parent_gate'), g.get('parent_popul'))
+            own['origin'] = out.get(g.get('origin_gate'))
+            gp = dict(own.get('gate_param') or {})
+            for axis in ('x', 'y'):
+                src = gp.get(f'replicate_{axis}')
+                if not isinstance(src, dict):
+                    continue
+                unnamed = {k: v for k, v in src.items() if k not in ('gate', 'population')}
+                if src.get('gate'):
+                    unnamed['gate'] = out.get(src['gate'])
+                if src.get('population'):
+                    unnamed['population'] = ref(*ag_core.split_population_key(src['population'],
+                                                                               positions))
+                gp[f'replicate_{axis}'] = unnamed
+            own['gate_param'] = gp
+            out[g['gate_name']] = hashlib.sha256(json.dumps(
+                ag_core.to_jsonable(own), sort_keys=True, default=str).encode('utf-8')).hexdigest()
+        return out
+
+    def stale_gates(self) -> list[str]:
+        """Gates to calculate for the boundaries to match the gate
+        definitions, in hierarchy order: gates without a trained boundary,
+        gates whose fingerprint differs from the one recorded when they were
+        trained (or has none recorded), and every gate depending on one of
+        these. Every gate when the hierarchy has a cycle."""
+        current = self.gate_fingerprints()
+        if not current:
+            return [g['gate_name'] for g in self.gate_definitions]
+        recorded = self.training_summary.get('gate_fingerprints') or {}
+        stale = set()
+        out = []
+        for g in ag_core.ordered_gate_defs(self.gate_definitions):
+            name = g['gate_name']
+            if (not self.is_trained(name) or recorded.get(name) != current[name]
+                    or ag_core.gate_dependencies(g, current) & stale):
+                stale.add(name)
+                out.append(name)
+        return out
 
     def n_gates(self) -> int:
         return len(self.gate_definitions)
@@ -524,6 +603,19 @@ class GateParamDialog(QDialog):
         Threshold algorithm of a ``cells`` gate's debris cut (its lower
         side on forward scatter).  Default ``mixture``; it uses the
         tail fraction, mixture and threshold factor settings above.
+    slope_body, slope_slices, slope_min_events
+        Sloped thresholds (threshold gates on two channels): the main
+        body of the negatives on the other channel the lower edge is
+        traced over (from this quantile to 1 minus it), the number of
+        equal-width slices, and the fewest negative events a slice needs.
+        The edge traced is the tail fraction quantile. Defaults from
+        ``ag_core`` (DEFAULT_SLOPE_BODY, DEFAULT_SLOPE_SLICES,
+        DEFAULT_SLOPE_MIN_EVENTS).
+    slope_negatives
+        Which events a sloped threshold traces as negative: ``main``, the
+        population below the straight threshold (default), or ``rare``,
+        every population with a density peak, for positives too rare to
+        form a population of their own (see ag_core.SLOPE_NEGATIVES_RARE).
     """
 
     def __init__(self, gate_def: dict, parent=None):
@@ -557,7 +649,7 @@ class GateParamDialog(QDialog):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight)
 
-        self.sb_quantile_trim = QDoubleSpinBox()
+        self.sb_quantile_trim = block_wheel(QDoubleSpinBox())
         self.sb_quantile_trim.setRange(0.0, 0.1)
         self.sb_quantile_trim.setDecimals(4)
         self.sb_quantile_trim.setSingleStep(0.0005)
@@ -567,7 +659,7 @@ class GateParamDialog(QDialog):
         )
         form.addRow("Quantile trim", self.sb_quantile_trim)
 
-        self.sb_axis_lo = QDoubleSpinBox()
+        self.sb_axis_lo = block_wheel(QDoubleSpinBox())
         self.sb_axis_lo.setRange(0.0, 1.0)
         self.sb_axis_lo.setDecimals(3)
         self.sb_axis_lo.setSingleStep(0.01)
@@ -583,7 +675,7 @@ class GateParamDialog(QDialog):
         )
         form.addRow("Axis lo (calc crop)", self.sb_axis_lo)
 
-        self.sb_axis_hi = QDoubleSpinBox()
+        self.sb_axis_hi = block_wheel(QDoubleSpinBox())
         self.sb_axis_hi.setRange(0.0, 1.0)
         self.sb_axis_hi.setDecimals(3)
         self.sb_axis_hi.setSingleStep(0.01)
@@ -595,7 +687,7 @@ class GateParamDialog(QDialog):
         )
         form.addRow("Axis hi (calc crop)", self.sb_axis_hi)
 
-        self.sb_tail_fraction = DecadeSpinBox()
+        self.sb_tail_fraction = block_wheel(DecadeSpinBox())
         self.sb_tail_fraction.setValue(float(params.get('tail_fraction',
                                                         ag_core.DEFAULT_TAIL_FRACTION)))
         self.sb_tail_fraction.setToolTip(
@@ -604,7 +696,7 @@ class GateParamDialog(QDialog):
         )
         form.addRow("Tail fraction", self.sb_tail_fraction)
 
-        self.sb_mixture_components = QSpinBox()
+        self.sb_mixture_components = block_wheel(QSpinBox())
         self.sb_mixture_components.setRange(2, 6)
         self.sb_mixture_components.setValue(int(params.get('mixture_components', 2)))
         self.sb_mixture_components.setToolTip(
@@ -618,7 +710,7 @@ class GateParamDialog(QDialog):
         self.sb_threshold_factor = _threshold_factor_spin(ag_core.threshold_factor(params))
         form.addRow("Threshold factor", self.sb_threshold_factor)
 
-        self.sb_width_sd = QDoubleSpinBox()
+        self.sb_width_sd = block_wheel(QDoubleSpinBox())
         self.sb_width_sd.setRange(0.5, 10.0)
         self.sb_width_sd.setDecimals(2)
         self.sb_width_sd.setSingleStep(0.1)
@@ -646,7 +738,7 @@ class GateParamDialog(QDialog):
             self.sb_edge = {}
             for axis in ('x', 'y'):
                 ch = self.gate_def.get(f'gate_marker_{axis}') or axis.upper()
-                sb = DecadeSpinBox()
+                sb = block_wheel(DecadeSpinBox())
                 sb.setValue(float(params.get(f'edge_density_{axis}',
                                              params.get('edge_density',
                                                         ag_core.DEFAULT_EDGE_DENSITY))))
@@ -659,7 +751,56 @@ class GateParamDialog(QDialog):
                 self.sb_edge[axis] = sb
                 form.addRow(f"Cells fall-off, {ch}", sb)
 
+        self._has_slope = self.gate_def.get('gate_type') == '1dsep' \
+            and bool(self.gate_def.get('gate_marker_y'))
+        if self._has_slope:
+            self._add_slope_rows(params, form.addRow)
+
         outer.addLayout(form)
+
+    def _add_slope_rows(self, params: dict, add_row):
+        """Negatives, main body, slices and events per slice of a sloped
+        threshold."""
+        self.cb_slope_negatives = block_wheel(QComboBox())
+        for value, text in ((ag_core.SLOPE_NEGATIVES_MAIN, 'Main population'),
+                            (ag_core.SLOPE_NEGATIVES_RARE, 'Rare population')):
+            self.cb_slope_negatives.addItem(text, value)
+        current = params.get('slope_negatives', ag_core.DEFAULT_SLOPE_NEGATIVES)
+        self.cb_slope_negatives.setCurrentIndex(max(self.cb_slope_negatives.findData(current), 0))
+        self.cb_slope_negatives.setToolTip(
+            "Sloped threshold: which events are traced as negative.\n"
+            "Main population: the population below the straight threshold; for positives "
+            "that form a population of their own (CD4 against CD8).\n"
+            "Rare population: for positives too few to form a population (antigen-specific "
+            "cells, say). In each slice every population with a density peak counts as "
+            "negative, and the one furthest up this channel is traced, so a spillover stream "
+            "leaning beside the main population stays on the negative side.")
+        add_row("Sloped: negatives", self.cb_slope_negatives)
+        self.sb_slope_body = block_wheel(QDoubleSpinBox())
+        self.sb_slope_body.setRange(0.0, 0.2)
+        self.sb_slope_body.setDecimals(3)
+        self.sb_slope_body.setSingleStep(0.005)
+        self.sb_slope_body.setValue(float(params.get('slope_body', ag_core.DEFAULT_SLOPE_BODY)))
+        self.sb_slope_body.setToolTip(
+            "Sloped threshold: the lower edge is traced over the negatives' main body on the "
+            "other channel, from this quantile to 1 minus it (0.02: 2% to 98%).")
+        add_row("Sloped: main body", self.sb_slope_body)
+        self.sb_slope_slices = block_wheel(QSpinBox())
+        self.sb_slope_slices.setRange(ag_core.SLOPE_MIN_SLICES, 100)
+        self.sb_slope_slices.setValue(int(params.get('slope_slices', ag_core.DEFAULT_SLOPE_SLICES)))
+        self.sb_slope_slices.setToolTip(
+            "Sloped threshold: the number of slices of equal width the main body is cut into.")
+        add_row("Sloped: slices", self.sb_slope_slices)
+        self.sb_slope_min = block_wheel(QSpinBox())
+        self.sb_slope_min.setRange(ag_core.MIN_EVENTS, 100000)
+        self.sb_slope_min.setSingleStep(50)
+        self.sb_slope_min.setValue(int(params.get('slope_min_events',
+                                                  ag_core.DEFAULT_SLOPE_MIN_EVENTS)))
+        self.sb_slope_min.setToolTip(
+            "Sloped threshold: the fewest negative events a slice needs; smaller slices are "
+            f"left out. With fewer than {ag_core.SLOPE_MIN_SLICES} slices left, a straight "
+            "threshold is used.")
+        add_row("Sloped: events per slice", self.sb_slope_min)
 
     def _build_2dsep_ui(self, params: dict, outer: QVBoxLayout, gate_def: dict):
         """Two-column form for 2dsep gates (X axis | Y axis)."""
@@ -678,8 +819,8 @@ class GateParamDialog(QDialog):
 
         # Algorithm combos
         grid.addWidget(QLabel("Algorithm"), 1, 0)
-        self.cb_algo_x = QComboBox()
-        self.cb_algo_y = QComboBox()
+        self.cb_algo_x = block_wheel(QComboBox())
+        self.cb_algo_y = block_wheel(QComboBox())
         axis_algos = [a for a in ag_core.ALGORITHMS_BY_GATE_TYPE['2dsep']
                       if a != ag_core.ALGORITHM_IMPORTED]
         for cb, key in ((self.cb_algo_x, 'algorithm_x'),
@@ -697,8 +838,8 @@ class GateParamDialog(QDialog):
 
         # Tail fraction
         grid.addWidget(QLabel("Tail fraction"), 2, 0)
-        self.sb_tail_x = DecadeSpinBox()
-        self.sb_tail_y = DecadeSpinBox()
+        self.sb_tail_x = block_wheel(DecadeSpinBox())
+        self.sb_tail_y = block_wheel(DecadeSpinBox())
         for sb, key in ((self.sb_tail_x, 'tail_fraction_x'),
                         (self.sb_tail_y, 'tail_fraction_y')):
             sb.setValue(float(params.get(key, params.get('tail_fraction',
@@ -708,8 +849,8 @@ class GateParamDialog(QDialog):
 
         # Mixture components
         grid.addWidget(QLabel("Mixture components"), 3, 0)
-        self.sb_mix_x = QSpinBox()
-        self.sb_mix_y = QSpinBox()
+        self.sb_mix_x = block_wheel(QSpinBox())
+        self.sb_mix_y = block_wheel(QSpinBox())
         for sb, key in ((self.sb_mix_x, 'mixture_components_x'),
                         (self.sb_mix_y, 'mixture_components_y')):
             sb.setRange(2, 6)
@@ -731,7 +872,7 @@ class GateParamDialog(QDialog):
 
         # Quantile trim (shared — one row)
         grid.addWidget(QLabel("Quantile trim"), 4, 0)
-        self.sb_quantile_trim = QDoubleSpinBox()
+        self.sb_quantile_trim = block_wheel(QDoubleSpinBox())
         self.sb_quantile_trim.setRange(0.0, 0.1)
         self.sb_quantile_trim.setDecimals(4)
         self.sb_quantile_trim.setSingleStep(0.0005)
@@ -741,8 +882,8 @@ class GateParamDialog(QDialog):
 
         # Axis crop window for the calculation (R region.xmin/xmax/ymin/ymax)
         grid.addWidget(QLabel("Axis lo (calc crop)"), 5, 0)
-        self.sb_axis_lo_x = QDoubleSpinBox()
-        self.sb_axis_lo_y = QDoubleSpinBox()
+        self.sb_axis_lo_x = block_wheel(QDoubleSpinBox())
+        self.sb_axis_lo_y = block_wheel(QDoubleSpinBox())
         for sb, key, axis in ((self.sb_axis_lo_x, 'axis_lo_x', 'x'),
                               (self.sb_axis_lo_y, 'axis_lo_y', 'y')):
             sb.setRange(0.0, 1.0)
@@ -759,8 +900,8 @@ class GateParamDialog(QDialog):
         grid.addWidget(self.sb_axis_lo_y, 5, 2)
 
         grid.addWidget(QLabel("Axis hi (calc crop)"), 6, 0)
-        self.sb_axis_hi_x = QDoubleSpinBox()
-        self.sb_axis_hi_y = QDoubleSpinBox()
+        self.sb_axis_hi_x = block_wheel(QDoubleSpinBox())
+        self.sb_axis_hi_y = block_wheel(QDoubleSpinBox())
         for sb, key in ((self.sb_axis_hi_x, 'axis_hi_x'),
                         (self.sb_axis_hi_y, 'axis_hi_y')):
             sb.setRange(0.0, 1.0)
@@ -773,6 +914,17 @@ class GateParamDialog(QDialog):
             )
         grid.addWidget(self.sb_axis_hi_x, 6, 1)
         grid.addWidget(self.sb_axis_hi_y, 6, 2)
+
+        # Sloped thresholds (shared by both axes)
+        self._has_slope = True
+        rows = iter((9, 10, 11, 12))
+
+        def add_row(text, widget):
+            r = next(rows)
+            grid.addWidget(QLabel(text), r, 0)
+            grid.addWidget(widget, r, 1, 1, 2)
+
+        self._add_slope_rows(params, add_row)
 
         outer.addLayout(grid)
 
@@ -821,6 +973,11 @@ class GateParamDialog(QDialog):
                 params['debris_algorithm'] = self.cb_debris_algorithm.currentText()
                 for axis, sb in self.sb_edge.items():
                     params[f'edge_density_{axis}'] = float(sb.value())
+        if self._has_slope:
+            params['slope_negatives'] = self.cb_slope_negatives.currentData()
+            params['slope_body'] = float(self.sb_slope_body.value())
+            params['slope_slices'] = int(self.sb_slope_slices.value())
+            params['slope_min_events'] = int(self.sb_slope_min.value())
         super().accept()
 
 
@@ -955,7 +1112,7 @@ class GateEditDialog(QDialog):
         form.addRow("Gate name", self.le_name)
 
         # --- Gate type ---
-        self.cb_type = QComboBox()
+        self.cb_type = block_wheel(QComboBox())
         self.cb_type.addItems(list(GATE_TYPES))
         current_type = self.gate_def.get('gate_type', 'free')
         idx = self.cb_type.findText(current_type)
@@ -977,8 +1134,8 @@ class GateEditDialog(QDialog):
         self.cb_include_all_channels.setChecked(True)
         self.cb_include_all_channels.toggled.connect(self._populate_axis_combos)
 
-        self.cb_marker_x = QComboBox()
-        self.cb_marker_y = QComboBox()
+        self.cb_marker_x = block_wheel(QComboBox())
+        self.cb_marker_y = block_wheel(QComboBox())
         self._populate_axis_combos()
 
         self.lbl_marker_x = QLabel("X-axis channel")
@@ -988,7 +1145,7 @@ class GateEditDialog(QDialog):
 
         # 1dsep only: which plot axis carries the separation parameter.
         self.lbl_sep_axis = QLabel("Separation drawn on")
-        self.cb_sep_axis = QComboBox()
+        self.cb_sep_axis = block_wheel(QComboBox())
         self.cb_sep_axis.addItem("X axis", 'x')
         self.cb_sep_axis.addItem("Y axis", 'y')
         sep_axis = self.gate_def.get('sep_axis') or (
@@ -1006,7 +1163,7 @@ class GateEditDialog(QDialog):
         self.cb_marker_x.currentIndexChanged.connect(self._sync_side_pickers)
 
         # --- Parent gate and population ---
-        self.cb_parent_gate = QComboBox()
+        self.cb_parent_gate = block_wheel(QComboBox())
         self.cb_parent_gate.addItem("(root)")
         for g in self.state.gate_definitions:
             name = g.get('gate_name')
@@ -1020,18 +1177,18 @@ class GateEditDialog(QDialog):
         self.cb_parent_gate.currentTextChanged.connect(self._populate_parent_popul_combo)
         form.addRow("Parent gate", self.cb_parent_gate)
 
-        self.cb_parent_popul = QComboBox()
+        self.cb_parent_popul = block_wheel(QComboBox())
         self._populate_parent_popul_combo()
         form.addRow("Parent population", self.cb_parent_popul)
 
         # --- Algorithm ---
-        self.cb_algorithm = QComboBox()
+        self.cb_algorithm = block_wheel(QComboBox())
         self._populate_algorithm_combo()
         self.cb_type.currentTextChanged.connect(self._populate_algorithm_combo)
         form.addRow("Algorithm", self.cb_algorithm)
 
         # --- Origin gate (only meaningful for replicate type) ---
-        self.cb_origin_gate = QComboBox()
+        self.cb_origin_gate = block_wheel(QComboBox())
         self.cb_origin_gate.addItem("(none)")
         for g in self.state.gate_definitions:
             name = g.get('gate_name')
@@ -1367,7 +1524,7 @@ class GateEditDialog(QDialog):
         name_item.setData(_ORIGINAL_NAME_ROLE, str(name))
         self.tbl_populations.setItem(row, 0, name_item)
         self.tbl_populations.setItem(row, 1, QTableWidgetItem(str(label)))
-        sb = QSpinBox()
+        sb = block_wheel(QSpinBox())
         sb.setRange(1, 8)
         sb.setValue(int(pos))
         self.tbl_populations.setCellWidget(row, 2, sb)
@@ -1403,7 +1560,7 @@ class GateEditDialog(QDialog):
             if item is None:
                 continue
             original = item.data(_ORIGINAL_NAME_ROLE)
-            name = item.text().strip()
+            name = ag_core.safe_name(item.text()).strip()
             if original and name and original != name:
                 out[str(original)] = name
         return out
@@ -1415,8 +1572,8 @@ class GateEditDialog(QDialog):
             name_item  = self.tbl_populations.item(row, 0)
             label_item = self.tbl_populations.item(row, 1)
             pos_widget = self.tbl_populations.cellWidget(row, 2)
-            name  = (name_item.text() if name_item else "").strip()
-            label = (label_item.text() if label_item else "").strip() or name
+            name  = ag_core.safe_name(name_item.text() if name_item else "").strip()
+            label = ag_core.safe_name(label_item.text() if label_item else "").strip() or name
             pos   = int(pos_widget.value()) if isinstance(pos_widget, QSpinBox) else 1
             if not name:
                 continue
@@ -1441,7 +1598,7 @@ class GateEditDialog(QDialog):
 
     def accept(self):
         """Validate the form, write back into ``self.gate_def``, then close."""
-        name = self.le_name.text().strip()
+        name = ag_core.safe_name(self.le_name.text()).strip()
         if not name:
             QMessageBox.warning(self, "Validation", "Gate name is required.")
             return
@@ -1698,6 +1855,129 @@ class ReuseThresholdDialog(QDialog):
                 if item.checkState(0) == Qt.Checked}
 
 
+class RenameGatesDialog(QDialog):
+    """Find and replace text in the names of several gates at once.
+
+    Typical use: a drop-in channel carries a different marker in this panel,
+    so every 'CD40+ (population)' gate becomes 'CD159a+ (population)'. The
+    part in brackets is kept because only the text found is replaced. The
+    populations inside the gates (here 'CD40+') and the name the gates share
+    with their replicates are renamed the same way, with the gates below
+    them, their statistics parents and their trained boundaries following
+    (see ag_review.plan_text_rename). The table previews every change.
+    """
+
+    def __init__(self, state: GatingModelState, names, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self._names = list(names)
+        self._changes: list[dict] = []
+        n = len(self._names)
+        self.setWindowTitle(f"Rename {n} gate{'s' if n != 1 else ''}")
+        self.resize(760, 560)
+        outer = QVBoxLayout(self)
+
+        intro = QLabel(
+            "Replace text in the names of the selected gates. Only the text found changes, so "
+            "'CD40+' → 'CD159a+' turns 'CD40+ (Naive B cells)' into 'CD159a+ (Naive B cells)'. "
+            "Populations named with the same text are renamed too, and the gates below them "
+            "stay attached. Trained boundaries are kept.")
+        intro.setWordWrap(True)
+        outer.addWidget(intro)
+
+        form = QFormLayout()
+        self.le_find = QLineEdit(self._shared_group())
+        self.le_replace = QLineEdit()
+        form.addRow("Find:", self.le_find)
+        form.addRow("Replace with:", self.le_replace)
+        outer.addLayout(form)
+
+        opts = QHBoxLayout()
+        self.cb_case = QCheckBox("Match case")
+        self.cb_case.setChecked(True)
+        self.cb_pops = QCheckBox("Rename populations too")
+        self.cb_pops.setChecked(True)
+        self.cb_pops.setToolTip(
+            "Apply the same replacement to the population names and labels inside the gates, "
+            "so the statistics read 'CD159a+' rather than 'CD40+'.")
+        self.cb_regex = QCheckBox("Regular expression")
+        self.cb_regex.setToolTip(
+            "Treat Find as a pattern rather than plain text. For example "
+            "^(CD40|Perforin)\\+ finds 'CD40+' or 'Perforin+' at the start of a name, "
+            "so both can be replaced in one go.")
+        for cb in (self.cb_case, self.cb_pops, self.cb_regex):
+            opts.addWidget(cb)
+        opts.addStretch()
+        outer.addLayout(opts)
+
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels(["Gate", "New name", "Populations"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        outer.addWidget(self.tree, 1)
+
+        self.lbl_count = QLabel()
+        outer.addWidget(self.lbl_count)
+        self.lbl_problems = QLabel()
+        self.lbl_problems.setWordWrap(True)
+        self.lbl_problems.setStyleSheet("color: #a00000;")
+        self.lbl_problems.setVisible(False)
+        outer.addWidget(self.lbl_problems)
+
+        self._buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self._buttons.button(QDialogButtonBox.Ok).setText("Rename")
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        outer.addWidget(self._buttons)
+
+        for le in (self.le_find, self.le_replace):
+            le.textChanged.connect(self._update)
+        for cb in (self.cb_case, self.cb_pops, self.cb_regex):
+            cb.toggled.connect(self._update)
+        self._update()
+
+    def _shared_group(self) -> str:
+        """The name the selected gates share with their replicates, when
+        they all share one (a sensible starting point for Find)."""
+        groups = {ag_review.name_group(g) for g in self.state.gate_definitions
+                  if g.get('gate_name') in set(self._names) and g.get('name_group')}
+        return groups.pop() if len(groups) == 1 else ''
+
+    def _update(self, *_args):
+        try:
+            changes, problems = ag_review.plan_text_rename(
+                self.state.gate_definitions, self._names, self.le_find.text(),
+                self.le_replace.text(), regex=self.cb_regex.isChecked(),
+                match_case=self.cb_case.isChecked(), populations=self.cb_pops.isChecked())
+        except ValueError as exc:
+            changes, problems = [], [str(exc)]
+        self._changes = changes
+        self.tree.setUpdatesEnabled(False)
+        try:
+            self.tree.clear()
+            self.tree.addTopLevelItems([
+                QTreeWidgetItem([
+                    c['gate'],
+                    c['new_gate'] if c['new_gate'] != c['gate'] else '(unchanged)',
+                    ", ".join(f"{o} → {n}" for o, n in c['populations'].items()),
+                ]) for c in changes])
+        finally:
+            self.tree.setUpdatesEnabled(True)
+        for col in range(3):
+            self.tree.resizeColumnToContents(col)
+        n = len(self._names)
+        self.lbl_count.setText(f"{len(changes)} of {n} selected gate{'s' if n != 1 else ''} change.")
+        self.lbl_problems.setText("\n".join(problems[:10])
+                                  + (f"\nand {len(problems) - 10} more." if len(problems) > 10 else ''))
+        self.lbl_problems.setVisible(bool(problems))
+        self._buttons.button(QDialogButtonBox.Ok).setEnabled(bool(changes) and not problems)
+
+    def changes(self) -> list[dict]:
+        """The changes of ag_review.plan_text_rename for the accepted text."""
+        return self._changes
+
+
 class SplitGateDialog(QDialog):
     """Choose how a 2dsep gate is split into sequential 1dsep gates.
 
@@ -1786,11 +2066,11 @@ class SplitGateDialog(QDialog):
             self.tbl.setItem(r, 0, QTableWidgetItem(str(r + 1)))
             self.tbl.setItem(r, 1, QTableWidgetItem(f"{self._label(ch)} (sep)"))
             algo = algorithm_combo(self._algorithms, choice['algorithm'], ag_core.algorithm_colour)
-            view = QComboBox()
+            view = block_wheel(QComboBox())
             view.addItem(f"{self._label(other)} (view)", other)
             view.addItem("Histogram", None)
             view.setCurrentIndex(0 if choice['view'] else 1)
-            axis = QComboBox()
+            axis = block_wheel(QComboBox())
             axis.addItem("X axis", 'x')
             axis.addItem("Y axis", 'y')
             axis.setCurrentIndex(1 if choice['sep_axis'] == 'y' else 0)
@@ -1893,6 +2173,229 @@ def _flowjo_matchers():
         return None, None
     return (lambda n: match_fluorophore(n, fluor_db),
             lambda n: match_marker(n, marker_db))
+
+
+class UnmixedGatePickerDialog(QDialog):
+    """Choose gates of the Unmixed Data hierarchy to add to the model.
+
+    *build(merge_siblings)* converts the hierarchy as Import from Unmixed
+    Data does (``(gate_defs, report)``, names already unique against the
+    model). The converted gates are shown as a tree to tick; sibling gates
+    drawn on the same parameters become one gate while "Combine sibling
+    gates" is ticked (the default), else separate gates. Gates already in the model are marked: every
+    population of the gate matches a model population converted from the
+    same hierarchy population, or one with the same path of population
+    names.
+
+    A ticked gate whose parent gate is not ticked is attached to a model
+    population chosen in its "Attach to" column. The proposal is the model
+    population matching its parent population in the hierarchy, as above,
+    or else the only model population with that name. ``selected_gate_defs()``
+    gives the ticked gates in hierarchy order, attached accordingly.
+    """
+
+    _COLUMNS = ["Gate", "Populations", "Parameters", "In model", "Attach to"]
+    _ROOT = (None, 'root')
+
+    def __init__(self, build, model_gate_defs: list, parent=None):
+        super().__init__(parent)
+        self._build = build
+        self._model = list(model_gate_defs)
+        self._candidates: list = []
+        self._error = ''
+        self._items: dict = {}
+        self._combos: dict = {}
+        self._model_paths = self._population_paths(self._model)
+        self._choices = [self._ROOT] + sorted(self._model_paths,
+                                              key=lambda gp: self._model_paths[gp])
+        self.setWindowTitle("Import selected gates from Unmixed Data")
+        self.setModal(True)
+        self.resize(900, 560)
+
+        outer = QVBoxLayout(self)
+        intro = QLabel(
+            "Tick the gates to add. The model's gates are kept as they are. A ticked gate "
+            "whose parent gate is not ticked is attached to the model population chosen "
+            "under Attach to. The new gates keep their shapes as drawn until converted on "
+            "the Hierarchy tab, and need training.")
+        intro.setWordWrap(True)
+        outer.addWidget(intro)
+        self.chk_merge = QCheckBox("Combine sibling gates drawn on the same parameters")
+        self.chk_merge.setChecked(True)
+        self.chk_merge.setToolTip(
+            "Sibling gates drawn on the same pair of parameters (CD4 and CD8, quadrants) "
+            "become one gate with one population each. Off, each drawn gate is a gate of "
+            "its own.")
+        outer.addWidget(self.chk_merge)
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(len(self._COLUMNS))
+        self.tree.setHeaderLabels(self._COLUMNS)
+        for col, width in enumerate((220, 190, 170, 70)):
+            self.tree.setColumnWidth(col, width)
+        outer.addWidget(self.tree, stretch=1)
+        self.lbl_status = QLabel()
+        self.lbl_status.setWordWrap(True)
+        outer.addWidget(self.lbl_status)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Add gates")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        outer.addWidget(self.buttons)
+
+        self.chk_merge.toggled.connect(self._fill)
+        self.tree.itemChanged.connect(lambda _item, col: col == 0 and self._update())
+        self._fill()
+
+    # -- model populations ------------------------------------------------
+
+    @staticmethod
+    def _population_paths(gate_defs: list) -> dict:
+        """{(gate, pop): population names from the top of the hierarchy}."""
+        by_name = ag_core.gates_by_name(gate_defs)
+        out: dict = {}
+
+        def path(gate, pop, seen=()):
+            if (gate, pop) in out:
+                return out[(gate, pop)]
+            g = by_name.get(gate)
+            if g is None or gate in seen:
+                return (pop,)
+            parent = g.get('parent_gate')
+            above = path(parent, g.get('parent_popul'), seen + (gate,)) if parent else ()
+            out[(gate, pop)] = above + (pop,)
+            return out[(gate, pop)]
+
+        for g in gate_defs:
+            for pop in g.get('populations') or {}:
+                path(g['gate_name'], pop)
+        return out
+
+    def _exact_match(self, key: str):
+        """Model (gate, pop) converted from hierarchy population *key*
+        ('A/B/C'), or with the same path of names; None if there is none."""
+        for g in self._model:
+            src = g.get('source') or {}
+            if src.get('origin') != 'Experiment hierarchy':
+                continue
+            for pop, k in (src.get('populations') or {}).items():
+                if k == key and pop in (g.get('populations') or {}):
+                    return (g['gate_name'], pop)
+        names = tuple(key.split('/'))
+        hits = [gp for gp, path in self._model_paths.items() if path == names]
+        return hits[0] if len(hits) == 1 else None
+
+    def _proposal(self, key: str):
+        if not key:
+            return self._ROOT
+        hit = self._exact_match(key)
+        if hit is not None:
+            return hit
+        leaf = key.split('/')[-1]
+        hits = [gp for gp in self._model_paths if gp[1] == leaf]
+        return hits[0] if len(hits) == 1 else None
+
+    # -- tree -------------------------------------------------------------
+
+    def _fill(self):
+        self._error = ''
+        try:
+            gate_defs, _report = self._build(self.chk_merge.isChecked())
+            self._candidates = ag_core.ordered_gate_defs(gate_defs)
+        except Exception as exc:
+            self._candidates = []
+            self._error = f"Could not read the Unmixed Data gates: {exc}"
+        by_name = ag_core.gates_by_name(self._candidates)
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        self._items, self._combos = {}, {}
+        for g in self._candidates:
+            name = g['gate_name']
+            keys = list(((g.get('source') or {}).get('populations') or {}).values())
+            in_model = bool(keys) and all(self._exact_match(k) is not None for k in keys)
+            axes = [a for a in (g.get('gate_marker_x'), g.get('gate_marker_y')) if a]
+            item = QTreeWidgetItem([name, ', '.join(g.get('populations') or {}),
+                                    ' × '.join(axes), 'yes' if in_model else '', ''])
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.Unchecked)
+            item.setData(0, Qt.UserRole, name)
+            parent_item = self._items.get(g.get('parent_gate')) if g.get('parent_gate') in by_name else None
+            if parent_item is not None:
+                parent_item.addChild(item)
+            else:
+                self.tree.addTopLevelItem(item)
+            self._items[name] = item
+        self.tree.expandAll()
+        self.tree.blockSignals(False)
+        self._update()
+
+    def _parent_key(self, g: dict) -> str:
+        """Hierarchy key of the population *g* is drawn on ('' at the top)."""
+        parent = ag_core.gates_by_name(self._candidates).get(g.get('parent_gate'))
+        if parent is None:
+            return ''
+        return ((parent.get('source') or {}).get('populations') or {}).get(g.get('parent_popul'), '')
+
+    def _checked(self) -> set:
+        return {n for n, item in self._items.items() if item.checkState(0) == Qt.Checked}
+
+    def _attach_combo(self, g: dict) -> QComboBox:
+        combo = block_wheel(QComboBox())
+        proposal = self._proposal(self._parent_key(g))
+        if proposal is None:
+            combo.addItem("— choose a population —", -1)
+        for i, choice in enumerate(self._choices):
+            text = ("All events (top of the hierarchy)" if choice == self._ROOT
+                    else ' › '.join(self._model_paths[choice]) + f"  [{choice[0]}]")
+            combo.addItem(text, i)
+        if proposal is not None:
+            combo.setCurrentIndex(self._choices.index(proposal))
+        combo.currentIndexChanged.connect(lambda _i: self._update_status())
+        return combo
+
+    def _update(self):
+        """Show an Attach to choice for each ticked gate whose parent gate
+        is not ticked."""
+        checked = self._checked()
+        for g in self._candidates:
+            name, item = g['gate_name'], self._items[g['gate_name']]
+            needs = name in checked and g.get('parent_gate') not in checked
+            if needs and name not in self._combos:
+                self._combos[name] = self._attach_combo(g)
+                self.tree.setItemWidget(item, 4, self._combos[name])
+            elif not needs and name in self._combos:
+                self.tree.removeItemWidget(item, 4)
+                del self._combos[name]
+            item.setText(4, '' if needs or name not in checked else 'below its ticked parent')
+        self._update_status()
+
+    def _update_status(self):
+        checked = self._checked()
+        unset = [n for n, c in self._combos.items() if c.currentData() == -1]
+        if self._error:
+            text = self._error
+        elif unset:
+            text = "Choose where to attach: " + ', '.join(f"'{n}'" for n in unset[:5])
+        elif checked:
+            text = f"{len(checked)} gate(s) will be added."
+        else:
+            text = "Tick the gates to add."
+        self.lbl_status.setText(text)
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(bool(checked) and not unset)
+
+    def selected_gate_defs(self) -> list[dict]:
+        """The ticked gates in hierarchy order, each attached to its ticked
+        parent gate or to the model population chosen for it."""
+        checked = self._checked()
+        out = []
+        for g in self._candidates:
+            if g['gate_name'] not in checked:
+                continue
+            g = deepcopy(g)
+            combo = self._combos.get(g['gate_name'])
+            if combo is not None:
+                g['parent_gate'], g['parent_popul'] = self._choices[combo.currentData()]
+            out.append(g)
+        return out
 
 
 class FlowJoImportPanel(QWidget):
@@ -2506,8 +3009,10 @@ class HierarchyTab(QWidget):
     Layout
     ------
     Horizontal QSplitter:
-      • Left  — control bar (import / refresh / add / advanced / delete /
-                recommend) above a QTreeWidget of every gate definition.
+      • Left  — control bar (import / refresh / add / advanced / rename /
+                delete) above a QTreeWidget of every gate definition.
+                Several rows can be selected (Shift/Ctrl-click) to delete
+                or rename them together.
       • Right — preview of the selected gate: the displayed sample's
                 density with the source gate or trained boundary on top.
 
@@ -2621,6 +3126,10 @@ class HierarchyTab(QWidget):
         import_row = QHBoxLayout()
         ctrl_row = QHBoxLayout()
         self.btn_import   = QPushButton("Import from Unmixed Data")
+        self.btn_import_some = QPushButton("Import selected from Unmixed Data…")
+        self.btn_import_some.setToolTip(
+            "Choose gates drawn on the main plots to add to the model, each attached to a "
+            "population of the model. The model's existing gates are kept.")
         self.btn_flowjo   = QPushButton("Import FlowJo…")
         self.btn_load_model = QPushButton("Load saved model…")
         self.btn_load_model.setToolTip(
@@ -2635,7 +3144,14 @@ class HierarchyTab(QWidget):
         self.btn_refresh  = QPushButton("Refresh from Unmixed Data")
         self.btn_add      = QPushButton("Add gate manually")
         self.btn_advanced = QPushButton("Advanced…")
+        self.btn_rename   = QPushButton("Rename…")
         self.btn_delete   = QPushButton("Delete")
+        self.btn_rename.setToolTip(
+            "Find and replace text in the names of the selected gates and their populations, "
+            "e.g. 'CD40+' → 'CD159a+' keeps '(Naive B cells)'. Shift- or Ctrl-click to select "
+            "several gates; the search box and Ctrl+A select every gate shown.")
+        self.btn_delete.setToolTip(
+            "Delete the selected gates. Shift- or Ctrl-click to select several.")
 
         self.btn_import.setToolTip(
             "Copy the gates drawn on the main plots into the model, as drawn "
@@ -2653,19 +3169,23 @@ class HierarchyTab(QWidget):
             "channels. Gates keep their FlowJo boundaries (algorithm 'imported')."
         )
         self.btn_import.clicked.connect(self._on_import_clicked)
+        self.btn_import_some.clicked.connect(self._on_import_selected_clicked)
         self.btn_flowjo.clicked.connect(self._on_import_flowjo_clicked)
         self.btn_load_model.clicked.connect(self._on_load_model_clicked)
         self.btn_convert_all.clicked.connect(self._convert_all_gates)
         self.btn_refresh.clicked.connect(self._on_refresh_clicked)
         self.btn_add.clicked.connect(self._on_add_clicked)
         self.btn_advanced.clicked.connect(self._on_advanced_clicked)
+        self.btn_rename.clicked.connect(self._on_rename_clicked)
         self.btn_delete.clicked.connect(self._on_delete_clicked)
 
-        for b in (self.btn_import, self.btn_flowjo, self.btn_load_model, self.btn_refresh):
+        for b in (self.btn_import, self.btn_import_some, self.btn_flowjo, self.btn_load_model,
+                  self.btn_refresh):
             import_row.addWidget(b)
         import_row.addStretch()
         page_layout.addLayout(import_row)
-        for b in (self.btn_convert_all, self.btn_add, self.btn_advanced, self.btn_delete):
+        for b in (self.btn_convert_all, self.btn_add, self.btn_advanced, self.btn_rename,
+                  self.btn_delete):
             ctrl_row.addWidget(b)
         ctrl_row.addStretch()
         page_layout.addLayout(ctrl_row)
@@ -2694,7 +3214,7 @@ class HierarchyTab(QWidget):
         self.tree.setHeaderLabels(self._COLUMN_LABELS)
         self.tree.setRootIsDecorated(False)            # flat list, not nested
         self.tree.setUniformRowHeights(True)
-        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tree.setAlternatingRowColors(True)
         # Inline editing is opt-in: F2 starts an inline editor on the
@@ -2872,7 +3392,8 @@ class HierarchyTab(QWidget):
         and the gate that was selected is selected again; the preview is
         drawn once at the end.
         """
-        selected = self._selected_gate_name()
+        selected = [item.data(0, Qt.UserRole) for item in self.tree.selectedItems()]
+        current = self._selected_gate_name()
         self._suppress_item_changed = True
         self.tree.setUpdatesEnabled(False)
         self.tree.blockSignals(True)
@@ -2887,7 +3408,7 @@ class HierarchyTab(QWidget):
                 if actions is not None:
                     self.tree.setItemWidget(item, self.COL_CONVERT, actions)
             if selected:
-                self._select_gate_by_name(selected)
+                self._select_gates_by_name(selected, current)
         finally:
             self.tree.blockSignals(False)
             self.tree.setUpdatesEnabled(True)
@@ -3034,10 +3555,26 @@ class HierarchyTab(QWidget):
     # ------------------------------------------------------------------
 
     def _selected_gate_name(self) -> str | None:
+        """The gate in focus: the current row when it is selected, else the
+        first selected row."""
+        item = self.tree.currentItem()
+        if item is not None and item.isSelected():
+            return item.data(0, Qt.UserRole)
         items = self.tree.selectedItems()
         if not items:
             return None
         return items[0].data(0, Qt.UserRole)
+
+    def _selected_gate_names(self) -> list[str]:
+        """Names of the selected rows the filter shows, in list order. Rows
+        hidden by the search are left out, so Ctrl+A after a search acts
+        only on the gates found."""
+        out = []
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            if item.isSelected() and not item.isHidden():
+                out.append(item.data(0, Qt.UserRole))
+        return out
 
     def _selected_gate(self) -> dict | None:
         name = self._selected_gate_name()
@@ -3080,6 +3617,7 @@ class HierarchyTab(QWidget):
                 # Re-sort the tree by gate_number.
                 self._repopulate_tree()
         elif column == self.COL_NAME:
+            new_value = ag_core.safe_name(new_value)
             if not new_value:
                 self._suppress_item_changed = True
                 try:
@@ -3126,11 +3664,14 @@ class HierarchyTab(QWidget):
         return ""
 
     def _rename_gate_references(self, old: str, new: str):
-        """Update every reference to a renamed gate, its trained boundaries
-        and its recommendation."""
+        """Update every reference to a renamed gate, its trained boundaries,
+        their recorded fingerprint and its recommendation."""
         ag_review.rename_references(self.state.gate_definitions, old, new)
         if old in self.state.trained_boundaries:
             self.state.trained_boundaries[new] = self.state.trained_boundaries.pop(old)
+        fingerprints = self.state.training_summary.get('gate_fingerprints') or {}
+        if old in fingerprints:
+            fingerprints[new] = fingerprints.pop(old)
         if old in self.state.algorithm_recommendations:
             self.state.algorithm_recommendations[new] = (
                 self.state.algorithm_recommendations.pop(old)
@@ -3158,6 +3699,7 @@ class HierarchyTab(QWidget):
 
         act_edit  = QAction("Edit…", menu)
         act_dup   = QAction("Duplicate", menu)
+        act_rename = QAction("Rename…", menu)
         act_del   = QAction("Delete", menu)
         act_child = QAction("Add child gate…", menu)
         act_param = QAction("Advanced parameters…", menu)
@@ -3165,7 +3707,7 @@ class HierarchyTab(QWidget):
         act_convert = QAction("Convert to trainable", menu)
         act_keep = QAction("Keep imported boundary", menu)
 
-        for a in (act_edit, act_dup, act_del, act_child, act_param, act_split,
+        for a in (act_edit, act_dup, act_rename, act_del, act_child, act_param, act_split,
                   act_convert, act_keep):
             a.setEnabled(item is not None)
 
@@ -3183,12 +3725,20 @@ class HierarchyTab(QWidget):
 
             act_edit.triggered.connect(lambda: self._edit_gate(gate_name))
             act_dup.triggered.connect(lambda: self._duplicate_gate(gate_name))
-            act_del.triggered.connect(lambda: self._delete_gate(gate_name))
+            # Rename and Delete act on every selected gate when the row
+            # clicked is one of them.
+            targets = self._selected_gate_names() if item.isSelected() else [gate_name]
+            targets = targets or [gate_name]
+            if len(targets) > 1:
+                act_rename.setText(f"Rename {len(targets)} gates…")
+                act_del.setText(f"Delete {len(targets)} gates")
+            act_rename.triggered.connect(lambda: self._rename_gates_by_text(targets))
+            act_del.triggered.connect(lambda: self._delete_gates(targets))
             act_child.triggered.connect(lambda: self._add_child_gate(gate_name))
             act_param.triggered.connect(lambda: self._open_param_dialog(gate_name))
             act_split.triggered.connect(lambda: self._split_2dsep_gate(gate_name))
 
-        for a in (act_edit, act_dup, act_del, act_child, act_param):
+        for a in (act_edit, act_dup, act_rename, act_del, act_child, act_param):
             menu.addAction(a)
         menu.addSeparator()
         menu.addAction(act_split)
@@ -3230,6 +3780,34 @@ class HierarchyTab(QWidget):
                 f"[Automated Gating] Imported {n} gate{'s' if n != 1 else ''} "
                 "from Unmixed Data."
             )
+        self._recommend_algorithms()
+
+    def _on_import_selected_clicked(self):
+        """Add gates chosen from `controller.unmixed_gating` to the model,
+        keeping its gates (UnmixedGatePickerDialog)."""
+        if getattr(self.controller, 'unmixed_gating', None) is None:
+            QMessageBox.information(self, "Import selected gates",
+                                    "There is no Unmixed Data gating to import from.")
+            return
+        taken = {g.get('gate_name') for g in self.state.gate_definitions}
+        dlg = UnmixedGatePickerDialog(
+            lambda merge: self._unmixed_gate_defs(merge_siblings=merge, existing_names=taken),
+            self.state.gate_definitions, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        added = dlg.selected_gate_defs()
+        if not added:
+            return
+        offset = max((int(g.get('gate_number', 0)) for g in self.state.gate_definitions), default=0)
+        for i, gate_def in enumerate(added, start=1):
+            gate_def['gate_number'] = offset + i
+            self.state.gate_definitions.append(gate_def)
+        self._repopulate_tree()
+        self._select_gate_by_name(added[0]['gate_name'])
+        self.bus.statusMessage.emit(
+            f"[Automated Gating] Added {len(added)} gate(s) from Unmixed Data: "
+            + ", ".join(f"'{g['gate_name']}'" for g in added[:5])
+            + (" …" if len(added) > 5 else "") + ".")
         self._recommend_algorithms()
 
     def _on_import_flowjo_clicked(self):
@@ -3476,10 +4054,10 @@ class HierarchyTab(QWidget):
         self._open_param_dialog(name)
 
     def _on_delete_clicked(self):
-        name = self._selected_gate_name()
-        if not name:
-            return
-        self._delete_gate(name)
+        self._delete_gates(self._selected_gate_names())
+
+    def _on_rename_clicked(self):
+        self._rename_gates_by_text(self._selected_gate_names())
 
     def _on_edit_selected_clicked(self):
         name = self._selected_gate_name()
@@ -3544,42 +4122,81 @@ class HierarchyTab(QWidget):
         self._repopulate_tree()
         self._select_gate_by_name(candidate)
 
-    def _delete_gate(self, gate_name: str):
-        g = self.state.gate_by_name(gate_name)
-        if g is None:
+    def _delete_gates(self, names: list[str]):
+        """Delete the gates *names* after confirming. Refused while a gate
+        that is not being deleted has one of them as parent or origin."""
+        names = [n for n in names if self.state.gate_by_name(n) is not None]
+        if not names:
             return
-        # Refuse to delete if other gates list this one as parent / origin.
+        chosen = set(names)
         dependents = [
             o.get('gate_name')
             for o in self.state.gate_definitions
-            if o is not g and (
-                o.get('parent_gate') == gate_name
-                or o.get('origin_gate') == gate_name
+            if o.get('gate_name') not in chosen and (
+                o.get('parent_gate') in chosen
+                or o.get('origin_gate') in chosen
             )
         ]
+        label = f"'{names[0]}'" if len(names) == 1 else f"{len(names)} gates"
         if dependents:
+            shown = ', '.join(dependents[:20])
+            if len(dependents) > 20:
+                shown += f" and {len(dependents) - 20} more"
             QMessageBox.warning(
                 self, "Cannot delete",
-                f"Other gates depend on '{gate_name}':\n  "
-                + ', '.join(dependents)
-                + "\n\nRetarget or delete them first."
+                f"Other gates depend on {label}:\n  " + shown
+                + "\n\nRetarget or delete them first, or select them too."
             )
             return
         ans = QMessageBox.question(
-            self, "Delete gate",
-            f"Delete '{gate_name}'? This cannot be undone.",
+            self, "Delete gate" if len(names) == 1 else "Delete gates",
+            f"Delete {label}? This cannot be undone.",
         )
         if ans != QMessageBox.Yes:
             return
-        defs, _removed, orphaned = ag_review.delete_gates(self.state.gate_definitions, [gate_name])
+        defs, removed, orphaned = ag_review.delete_gates(self.state.gate_definitions, names)
         self.state.gate_definitions = defs
-        self.state.trained_boundaries.pop(gate_name, None)
-        self.state.algorithm_recommendations.pop(gate_name, None)
+        for name in removed:
+            self.state.trained_boundaries.pop(name, None)
+            self.state.algorithm_recommendations.pop(name, None)
         if orphaned:
             self.bus.statusMessage.emit(
                 "[Automated Gating] These gates replicated the deleted gate and need a new "
                 "source: " + ", ".join(f"'{n}'" for n in orphaned) + ".")
         self._repopulate_tree()
+
+    def _rename_gates_by_text(self, names: list[str]):
+        """Find and replace text in the names of the gates *names* and their
+        populations (RenameGatesDialog), carrying every reference along."""
+        if not names:
+            QMessageBox.information(self, "Rename gates", "Select one or more gates first.")
+            return
+        dlg = RenameGatesDialog(self.state, names, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        changes = dlg.changes()
+        for c in changes:
+            old, new = c['gate'], c['new_gate']
+            g = self.state.gate_by_name(old)
+            if g is None:
+                continue
+            pops, labels = c['populations'], c['labels']
+            if pops:
+                ag_review.rename_populations(self.state.gate_definitions, old, pops,
+                                             self.state.trained_boundaries)
+            if pops or labels:
+                g['populations'] = {
+                    pops.get(p, p): dict(info or {}, label=labels[p]) if p in labels else info
+                    for p, info in (g.get('populations') or {}).items()}
+            if c['name_group']:
+                g['name_group'] = c['name_group']
+            if new != old:
+                g['gate_name'] = new
+                self._rename_gate_references(old, new)
+        self._repopulate_tree()
+        self._select_gates_by_name([c['new_gate'] for c in changes])
+        self.bus.statusMessage.emit(
+            f"[Automated Gating] Renamed {len(changes)} gate{'s' if len(changes) != 1 else ''}.")
 
     def _add_child_gate(self, parent_gate_name: str):
         """Add a new gate whose parent is *parent_gate_name*."""
@@ -3631,6 +4248,22 @@ class HierarchyTab(QWidget):
             if it.data(0, Qt.UserRole) == name:
                 self.tree.setCurrentItem(it)
                 return
+
+    def _select_gates_by_name(self, names, current: str | None = None):
+        """Select the rows of *names*; *current* (else the first of them)
+        becomes the row in focus."""
+        wanted = set(names)
+        self.tree.clearSelection()
+        focus = None
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            name = it.data(0, Qt.UserRole)
+            if name in wanted:
+                it.setSelected(True)
+                if focus is None or name == current:
+                    focus = it
+        if focus is not None:
+            self.tree.setCurrentItem(focus, 0, QItemSelectionModel.NoUpdate)
 
     def _split_2dsep_gate(self, gate_name: str):
         """Replace a 2dsep gate with sequential 1dsep gates chosen in
@@ -3698,23 +4331,10 @@ class HierarchyTab(QWidget):
         int
             Number of gates imported.
         """
-        gating = getattr(self.controller, 'unmixed_gating', None)
-        if gating is None:
+        if getattr(self.controller, 'unmixed_gating', None) is None:
             return 0
         try:
-            source = ag_flowjo.source_from_gating(gating)
-            exp = _flowjo_experiment_channels(self.controller)
-            mapping = {p: (p if p in exp.channels else None)
-                       for p in ag_flowjo.gated_parameters(source)}
-            gate_defs, report = ag_flowjo.build_gate_definitions(
-                source, mapping, exp, native_display=True, origin='Experiment hierarchy')
-            # The hierarchy's gates are drawn in the experiment's transforms.
-            live = _live_transform_params(self.controller)
-            own = self.tf.params()
-            for ch, params in own.items():
-                if ch in live and not ag_core.same_transform(live[ch], params):
-                    ag_core.remap_channel_transform(gate_defs, {}, ch, live[ch], params,
-                                                    points_per_edge=16)
+            gate_defs, report = self._unmixed_gate_defs()
         except Exception as exc:
             self.bus.statusMessage.emit(
                 f"[Automated Gating] Could not read unmixed_gating: {exc}"
@@ -3750,6 +4370,27 @@ class HierarchyTab(QWidget):
                 f"imported. First: {dropped[0]}"
             )
         return imported
+
+    def _unmixed_gate_defs(self, merge_siblings: bool = True,
+                           existing_names: set | None = None) -> tuple[list[dict], dict]:
+        """``controller.unmixed_gating`` converted to gate definitions in the
+        builder's transforms (ag_flowjo.build_gate_definitions), named
+        apart from *existing_names*. Returns (gate_defs, report)."""
+        source = ag_flowjo.source_from_gating(self.controller.unmixed_gating)
+        exp = _flowjo_experiment_channels(self.controller)
+        mapping = {p: (p if p in exp.channels else None)
+                   for p in ag_flowjo.gated_parameters(source)}
+        gate_defs, report = ag_flowjo.build_gate_definitions(
+            source, mapping, exp, merge_siblings=merge_siblings, existing_names=existing_names,
+            native_display=True, origin='Experiment hierarchy')
+        # The hierarchy's gates are drawn in the experiment's transforms.
+        live = _live_transform_params(self.controller)
+        own = self.tf.params()
+        for ch, params in own.items():
+            if ch in live and not ag_core.same_transform(live[ch], params):
+                ag_core.remap_channel_transform(gate_defs, {}, ch, live[ch], params,
+                                                points_per_edge=16)
+        return gate_defs, report
 
     def _merge_from_unmixed_gating(self) -> tuple[int, int]:
         """Add new gates from the live hierarchy; mark removed ones Stale.
@@ -4150,8 +4791,12 @@ class GateDetailWidget(QDialog):
         self._parent_mask = parent_mask
 
         gate_name = gate_def.get('gate_name', '')
-        # Shapes as drawn are shown, not adjusted here.
-        self._shapes = ag_core.is_shape_boundary(state.trained_boundaries.get(gate_name))
+        # Shapes as drawn and sloped thresholds are shown, not adjusted here
+        # (a sloped threshold's knots are moved on the Hierarchy page).
+        stored = state.trained_boundaries.get(gate_name)
+        first = next(iter((stored or {}).values()), None)
+        self._sloped = any(ag_core.entry_curve(first, a) is not None for a in ('x', 'y'))
+        self._shapes = ag_core.is_shape_boundary(stored) or self._sloped
         self.setWindowTitle(f"Gate detail — {gate_name}")
         self.setModal(False)
         self.resize(640, 540)
@@ -4220,11 +4865,15 @@ class GateDetailWidget(QDialog):
 
     def _build_controls(self):
         gt = self.gate_def.get('gate_type', '')
+        if self._sloped:
+            self._ctrl_row.addWidget(QLabel(
+                "Sloped threshold: move its points on the Hierarchy page in edit mode."))
+            self._ctrl_row.addStretch()
         if gt == '1dsep' and not self._shapes:
             entry = self._current_boundary_entry()
             tx = (entry.get('threshold_x') if entry else None) or 0.0
             lbl = QLabel("Threshold:")
-            self._sb_threshold = QDoubleSpinBox()
+            self._sb_threshold = block_wheel(QDoubleSpinBox())
             self._sb_threshold.setRange(-1e6, 1e6)
             self._sb_threshold.setDecimals(4)
             self._sb_threshold.setSingleStep(0.01)
@@ -4338,7 +4987,7 @@ class GateDetailWidget(QDialog):
             self._vb.addItem(self._x_line)
             self._vb.addItem(self._y_line)
         else:
-            for pop_name, pop_data in tb.items():
+            for pop_name, pop_data in ag_core.display_entries(self.gate_def, tb).items():
                 boundary = pop_data.get('boundary')
                 if not boundary:
                     continue
@@ -4515,7 +5164,11 @@ class TrainTab(QWidget):
 
     Pause keeps every gate trained so far; Calculate Gates then offers to
     resume (train only the remaining gates on the same pooled events) or to
-    overwrite (train every gate again).
+    overwrite (train every gate again). Without a paused run, when some
+    gates are trained, Calculate Gates offers to train only the gates that
+    need it (GatingModelState.stale_gates), keeping the others with any
+    adjustments by hand, provided the training samples, events per sample
+    and transforms are those of the run that trained them.
     """
 
     _EXPAND_DEPTH = 3
@@ -4541,6 +5194,8 @@ class TrainTab(QWidget):
         self._last_event_data: np.ndarray | None = None      # untransformed display events
         self._last_gate_masks: dict[str, np.ndarray] = {}    # gate -> parent mask over display rows
         self._run_fingerprint = ''
+        self._run_inputs_fingerprint = ''
+        self._run_gate_fingerprints: dict = {}
         self._previous_boundaries: dict = {}
 
         self._build_ui()
@@ -4962,12 +5617,17 @@ class TrainTab(QWidget):
                 sep_y = ag_core.separation_axis(eff) == 'y'
                 entry = next(iter(tb.values()))
                 tx = entry.get('threshold_x') or 0.0
-                line = pg.InfiniteLine(
-                    pos=float(tx), angle=0 if sep_y else 90,
-                    pen=pg.mkPen(color=line_colour, width=1.5)
-                )
-                vb.addItem(line)
                 view_tr = tr_x if sep_y else tr_y
+                sloped = ag_core.sloped_line_points(
+                    eff, entry, view_tr.limits if view_tr is not None else None)
+                if sloped is not None:
+                    line = pg.PlotDataItem(*sloped, pen=pg.mkPen(color=line_colour, width=1.5))
+                else:
+                    line = pg.InfiniteLine(
+                        pos=float(tx), angle=0 if sep_y else 90,
+                        pen=pg.mkPen(color=line_colour, width=1.5)
+                    )
+                vb.addItem(line)
                 for pop_name, pop_data in tb.items():
                     frac = pop_data.get('fraction')
                     if frac is not None:
@@ -5062,14 +5722,16 @@ class TrainTab(QWidget):
     # Run / abort handlers
     # ------------------------------------------------------------------
 
-    def _fingerprint(self, selected: list[str]) -> str:
+    def _fingerprint(self, selected: list[str], with_gates: bool = True) -> str:
         """What a training run's result depends on: samples, events per
-        sample, seed, the gate definitions and the transforms."""
-        import hashlib
+        sample, seed, the transforms and, with *with_gates*, the gate
+        definitions."""
         payload = {'samples': list(selected), 'events': int(self.state.events_per_sample),
-                   'seed': TRAINING_SEED, 'gates': self.state.gate_definitions,
+                   'seed': TRAINING_SEED,
                    'transforms': {ch: {k: v for k, v in p.items() if k != 'limits'}
                                   for ch, p in self.tf.params().items()}}
+        if with_gates:
+            payload['gates'] = self.state.gate_definitions
         return hashlib.sha256(json.dumps(ag_core.to_jsonable(payload), sort_keys=True,
                                          default=str).encode('utf-8')).hexdigest()
 
@@ -5096,6 +5758,49 @@ class TrainTab(QWidget):
             return 'resume'
         if clicked is overwrite:
             return 'overwrite'
+        return None
+
+    def _ask_which_gates(self, selected: list[str]) -> dict | None:
+        """With gates trained already and no paused run: the trained gates
+        to keep ({gate: boundary}; empty trains every gate), or None when
+        cancelled. Gates are kept only when the training samples, events
+        per sample and transforms are those of the run that trained them."""
+        st = self.state
+        total = st.n_gates()
+        stale = st.stale_gates()
+        keep = [g['gate_name'] for g in st.gate_definitions if g['gate_name'] not in set(stale)]
+        if not keep:
+            return {}
+        same_run = (st.training_summary.get('run_fingerprint')
+                    == self._fingerprint(selected, with_gates=False))
+        box = QMessageBox(self)
+        box.setWindowTitle("Calculate Gates")
+        partial = None
+        if not same_run:
+            box.setText(f"{len(keep)} of {total} gate(s) are trained and unchanged, but the "
+                        "training samples, events per sample or transforms have changed since "
+                        "they were trained, so every gate will be trained again.")
+            retrain = box.addButton("Retrain all", QMessageBox.AcceptRole)
+        elif not stale:
+            box.setText(f"All {total} gate(s) are trained and unchanged since.\n\nRetrain all "
+                        "calculates every gate again, replacing any boundaries adjusted by hand.")
+            retrain = box.addButton("Retrain all", QMessageBox.DestructiveRole)
+        else:
+            n_new = sum(1 for n in stale if not st.is_trained(n))
+            box.setText(f"{len(stale)} of {total} gate(s) need training: {n_new} not trained, "
+                        f"{len(stale) - n_new} changed since training or depending on a gate "
+                        f"that needs training.\n\nTrain {len(stale)} gate(s) keeps the other "
+                        f"{len(keep)} as they are, including boundaries adjusted by hand. "
+                        "Retrain all calculates every gate again.")
+            partial = box.addButton(f"Train {len(stale)} gate(s)", QMessageBox.AcceptRole)
+            retrain = box.addButton("Retrain all", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if partial is not None and clicked is partial:
+            return {n: deepcopy(st.trained_boundaries[n]) for n in keep}
+        if clicked is retrain:
+            return {}
         return None
 
     def is_running(self) -> bool:
@@ -5136,8 +5841,15 @@ class TrainTab(QWidget):
                 return
             if choice == 'resume':
                 done = {n: deepcopy(self.state.trained_boundaries[n]) for n in names}
+        elif self.state.trained_boundaries:
+            done = self._ask_which_gates(selected)
+            if done is None:
+                token.release()
+                return
         self.state.training_samples = list(selected)
         self._run_fingerprint = fingerprint
+        self._run_inputs_fingerprint = self._fingerprint(selected, with_gates=False)
+        self._run_gate_fingerprints = self.state.gate_fingerprints()
         self._previous_boundaries = dict(self.state.trained_boundaries)
 
         import honeychrome.settings as hc_settings
@@ -5146,7 +5858,7 @@ class TrainTab(QWidget):
         self.btn_run.setEnabled(False)
         self.btn_pause.setEnabled(True)
         self.btn_abort.setEnabled(True)
-        self.lbl_status.setText("Resuming …" if done else "Running …")
+        self.lbl_status.setText("Resuming …" if progress and done else "Running …")
 
         self._worker = _TrainingWorker(
             self.controller.experiment_dir, selected, snap,
@@ -5203,6 +5915,9 @@ class TrainTab(QWidget):
             'per_sample': payload['per_sample'],
             'gate_status': payload['status'],
             'complete': not stopped,
+            'run_fingerprint': self._run_inputs_fingerprint,
+            'gate_fingerprints': {n: f for n, f in self._run_gate_fingerprints.items()
+                                  if n in payload['boundaries']},
         }
         self.state.training_progress = ({'fingerprint': self._run_fingerprint,
                                          'done': list(payload.get('done') or [])}
@@ -5539,37 +6254,67 @@ class _ReviewPlot(QWidget):
         return pg.mkPen(color=colour, width=width)
 
     def _draw_thresholds(self, gate, entries, colour, movable):
+        """Threshold lines in plot coordinates (*entries* as display_entries
+        gives them): straight thresholds as lines across the plot, sloped
+        ones along their knots. In edit mode straight lines can be dragged
+        and a sloped threshold's knots moved."""
         first = next(iter(entries.values()))
         tx, ty = first.get('threshold_x'), first.get('threshold_y')
+        curves = {a: ag_core.entry_curve(first, a) for a in ('x', 'y')}
         cx = colour.get('x') if isinstance(colour, dict) else colour
         cy = colour.get('y', cx) if isinstance(colour, dict) else colour
         lines = {}
-        if not movable and tx is not None and ty is not None and len(self.channels) > 1 \
+        two_d = len(self.channels) > 1
+        if not movable and tx is not None and ty is not None and two_d \
                 and gate.get('gate_type') == '2dsep':
             # A joined region: draw each threshold only where it separates.
             sides = {a: ag_core.threshold_sides(gate, a) for a in ('x', 'y')}
             if any(len(v) == 1 for v in sides.values()):
                 xr, yr = self._channel_limits(0), self._channel_limits(1)
+                fx = ag_core.threshold_function(curves['x'], float(tx))
+                fy = ag_core.threshold_function(curves['y'], float(ty))
+                cross_x, cross_y = ag_core.threshold_crossing(fx, fy, *xr, *yr)
                 for axis, colour_ in (('x', cx), ('y', cy)):
                     for side in sides[axis]:
                         if axis == 'x':
-                            ys = (yr[0], float(ty)) if side == '-' else (float(ty), yr[1])
-                            item = pg.PlotDataItem([float(tx)] * 2, list(ys), pen=self._pen(colour_))
+                            ys = ag_core.threshold_steps(
+                                fx, *((yr[0], cross_y) if side == '-' else (cross_y, yr[1])))
+                            item = pg.PlotDataItem(fx(ys), ys, pen=self._pen(colour_))
                         else:
-                            xs = (xr[0], float(tx)) if side == '-' else (float(tx), xr[1])
-                            item = pg.PlotDataItem(list(xs), [float(ty)] * 2, pen=self._pen(colour_))
+                            xs = ag_core.threshold_steps(
+                                fy, *((xr[0], cross_x) if side == '-' else (cross_x, xr[1])))
+                            item = pg.PlotDataItem(xs, fy(xs), pen=self._pen(colour_))
                         self._add(item)
                 self._lines[gate['gate_name']] = {}
                 return
-        if tx is not None:
-            lines['x'] = self._add(pg.InfiniteLine(pos=float(tx), angle=90, movable=movable,
-                                                   pen=self._pen(cx, 3 if movable else 2)))
-        if ty is not None and len(self.channels) > 1:
-            lines['y'] = self._add(pg.InfiniteLine(pos=float(ty), angle=0, movable=movable,
-                                                   pen=self._pen(cy, 3 if movable else 2)))
+        for axis, value, colour_ in (('x', tx, cx), ('y', ty, cy)):
+            if value is None or (axis == 'y' and not two_d):
+                continue
+            knots = curves[axis] if two_d else None
+            if knots is None:
+                lines[axis] = self._add(pg.InfiniteLine(
+                    pos=float(value), angle=90 if axis == 'x' else 0, movable=movable,
+                    pen=self._pen(colour_, 3 if movable else 2)))
+                continue
+            lim = self._channel_limits(1 if axis == 'x' else 0)
+            c, t = ag_core.curve_points(knots, *lim)
+            xs, ys = (t, c) if axis == 'x' else (c, t)
+            if not movable:
+                self._add(pg.PlotDataItem(xs, ys, pen=self._pen(colour_, 2)))
+                continue
+            inside = knots[(knots[:, 0] >= lim[0]) & (knots[:, 0] <= lim[1])]
+            if len(inside) < 2:
+                inside = np.column_stack([lim, ag_core.curve_values(knots, lim)])
+            pts = [[float(b), float(a)] if axis == 'x' else [float(a), float(b)] for a, b in inside]
+            roi = pg.PolyLineROI(pts, closed=False, pen=self._pen(colour_, 3), movable=True)
+            lines[f'curve_{axis}'] = self._add(roi)
         self._lines[gate['gate_name']] = lines
         if movable:
-            for line in lines.values():
+            for key, line in lines.items():
+                if key.startswith('curve_'):
+                    line.sigRegionChangeFinished.connect(
+                        lambda _r=None, g=gate: self._on_thresholds_moved(g))
+                    continue
                 line.setHoverPen(self._pen(_REVIEW_ALERT, 3))
                 line.sigPositionChangeFinished.connect(
                     lambda _l=None, g=gate: self._on_thresholds_moved(g))
@@ -5587,13 +6332,30 @@ class _ReviewPlot(QWidget):
     def _on_thresholds_moved(self, gate):
         try:
             lines = self._lines.get(gate['gate_name']) or {}
-            tx = lines['x'].value() if 'x' in lines else None
-            ty = lines['y'].value() if 'y' in lines else None
+            curves = {}
+            for axis in ('x', 'y'):
+                roi = lines.get(f'curve_{axis}')
+                if roi is None:
+                    continue
+                pts = []
+                for _name, local in roi.getLocalHandlePositions():
+                    mapped = roi.mapToParent(local)
+                    px, py = float(mapped.x()), float(mapped.y())
+                    pts.append([py, px] if axis == 'x' else [px, py])
+                knots = ag_core.clean_knots(pts)
+                if len(knots) >= 2:
+                    curves[axis] = knots
+            tx = lines['x'].value() if 'x' in lines else (
+                curves['x'][0][1] if 'x' in curves else None)
+            ty = lines['y'].value() if 'y' in lines else (
+                curves['y'][0][1] if 'y' in curves else None)
             if ag_core.separation_axis(gate) == 'y':
                 tx, ty = ty, None
+                curves = {'x': curves['y']} if 'y' in curves else {}
             limits = {c: tuple(self._transforms[c].limits) for c in self.channels
                       if c in self._transforms}
-            self.gateEdited.emit(gate['gate_name'], ag_review.with_thresholds(gate, tx, ty, limits))
+            self.gateEdited.emit(gate['gate_name'],
+                                 ag_review.with_thresholds(gate, tx, ty, limits, curves=curves))
         except Exception:
             log.exception("threshold edit failed")
 
@@ -5845,7 +6607,8 @@ class _FlagWorker(QThread):
             eff = ag_core.effective_gate_def(proposed_def, by_name)
             try:
                 resolved, _reason = ag_core.resolve_replicates(eff, self._data, index, result,
-                                                               by_name, transforms=self._transforms)
+                                                               by_name, transforms=self._transforms,
+                                                               axis_limits=self._limits)
                 if resolved is None:
                     continue
                 proposed = calc.calculate(events, resolved, index, trained=result.boundaries,
@@ -5965,6 +6728,7 @@ class ReviewTab(QWidget):
         self._mask = None
         self._data_signature = None
         self._tree_views: dict = {}
+        self._tree_parents: dict = {}
         self._tree_labels: dict = {}
         self._proposals: dict = {}
         self._evidence: dict = {}
@@ -5995,7 +6759,7 @@ class ReviewTab(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(HelpToggleWidget(text=ag_help_texts.BUILDER_REVIEW, scrolling=True))
         row = QHBoxLayout()
-        self.combo_pop = QComboBox()
+        self.combo_pop = block_wheel(QComboBox())
         self.combo_pop.setMinimumWidth(220)
         self.lbl_sample = QLabel("")
         self.lbl_sample.setToolTip("The sample the gates are reviewed on: the one selected in "
@@ -6117,11 +6881,18 @@ class ReviewTab(QWidget):
         tree_layout.addWidget(self.tree_filter)
         self.pop_tree = PopulationTree(multi_select=True)
         self.pop_tree.setToolTip(
-            "Select a population to inspect the gates drawn on it. Populations with no "
-            "gates below them show the plot they are gated on. Right-click to edit, copy, "
+            "Click a population to see the gate that makes it, on the plot it is gated "
+            "on. Double-click to see the gates drawn on it. Right-click to edit, copy, "
             "paste or delete gates, or to mark a reference population; Ctrl/Shift-click "
             "selects several. Red: unconverted; amber: untrained; green: trained; "
             "⚠: flagged.")
+        self.pop_tree.setExpandsOnDoubleClick(False)
+        # The column is as wide as its longest label rather than the panel, so
+        # deep or long population names scroll sideways instead of being cut short.
+        pop_header = self.pop_tree.header()
+        pop_header.setStretchLastSection(False)
+        pop_header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.pop_tree.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.pop_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.pop_tree.customContextMenuRequested.connect(self._on_tree_menu)
         tree_layout.addWidget(self.pop_tree, stretch=1)
@@ -6141,6 +6912,7 @@ class ReviewTab(QWidget):
         layout.addWidget(self.lbl_sync)
 
         self.pop_tree.populationSelected.connect(self._on_tree_selected)
+        self.pop_tree.populationActivated.connect(self._on_tree_activated)
         self.gatesChanged.connect(self._mark_flags)
         self.btn_expand.clicked.connect(self.pop_tree.expandAll)
         self.btn_collapse.clicked.connect(self.pop_tree.collapseAll)
@@ -6185,6 +6957,7 @@ class ReviewTab(QWidget):
         nodes = ag_review.population_tree(self.state.gate_definitions,
                                           _plot_channel_order(self.controller))
         self._tree_views = {(n['gate'], n['pop']): n['view'] for n in nodes}
+        self._tree_parents = {(n['gate'], n['pop']): n['parent'] for n in nodes}
         self._tree_labels = {(n['gate'], n['pop']): n['label'] for n in nodes}
         self.pop_tree.set_nodes(nodes)
         self._mark_flags()
@@ -6241,16 +7014,35 @@ class ReviewTab(QWidget):
         self.pop_tree.set_filter(shown)
 
     def _select_in_tree(self):
+        """Select the shown population in the tree, unless the node selected
+        there is one whose gate is on the shown plots."""
         gate, pop = self._selected()
+        shown = (gate or '', pop)
+        current = self.pop_tree.current_population()
+        if current is not None and (current == shown or self._tree_parents.get(current) == shown):
+            return
         self.pop_tree.select_population(gate, pop)
 
     def _on_tree_selected(self, gate: str, pop: str):
-        """A node was picked in the tree: show its plots through the combobox,
-        from the top for a population with gates on it, or at the row of the
-        gate that defines a population without gates."""
+        """A node was clicked in the tree: show the gate that makes the
+        population, at its row among the plots of the population it is
+        gated on (the root shows the gates drawn on all events)."""
+        key = (gate, pop)
+        if key not in self._tree_views:
+            return
+        self._show_tree_view(gate, self._tree_parents.get(key) or key)
+
+    def _on_tree_activated(self, gate: str, pop: str):
+        """A node was double-clicked: show the gates drawn on the population,
+        from the top, or, when it has none, the gate that makes it."""
         view = self._tree_views.get((gate, pop))
         if view is None:
             return
+        self._show_tree_view(gate if view != (gate, pop) else '', view)
+
+    def _show_tree_view(self, gate: str, view: tuple):
+        """Show the plots of the gates drawn on population *view*, scrolled
+        to the row of *gate* ('' for the top)."""
         i = self.combo_pop.findData(_pop_key_text(view[0], view[1]))
         if i < 0:
             return
@@ -6259,7 +7051,7 @@ class ReviewTab(QWidget):
             self.combo_pop.setCurrentIndex(i)
         finally:
             self._building = False
-        self._scroll_request = gate if view != (gate, pop) else ''
+        self._scroll_request = gate
         self._rebuild_plots()
 
     def _import_sample_key(self):
@@ -6435,9 +7227,9 @@ class ReviewTab(QWidget):
                 continue
             needed.add(name)
             g = by_name[name]
-            deps = ag_core.gate_dependencies(g)
+            deps = ag_core.gate_dependencies(g, by_name)
             if g.get('algorithm') == ag_core.ALGORITHM_IMPORTED:
-                deps |= ag_core.gate_dependencies(ag_review.trainable_definition(g))
+                deps |= ag_core.gate_dependencies(ag_review.trainable_definition(g), by_name)
             stack.extend(d for d in deps if d not in needed)
         return needed
 
@@ -6596,7 +7388,8 @@ class ReviewTab(QWidget):
                 f"{'s' if len(groups) != 1 else ''}. Left: gates as drawn; right: their "
                 "trainable form.")
         node = self.pop_tree.current_population()
-        if node is not None and self._tree_views.get(node) not in (None, node):
+        if node is not None and node != (gate or '', pop) \
+                and self._tree_parents.get(node) == (gate or '', pop):
             text = f"{self._tree_labels.get(node, node[1])} is gated on this plot. " + text
         if self.chk_edit.isChecked():
             text += " " + self._edit_hint(groups)
@@ -6747,11 +7540,12 @@ class ReviewTab(QWidget):
         plot.populationRequested.connect(self._open_population)
 
     def _open_population(self, gate: str, pop: str):
-        """Show a population's daughter gates, as picking it in the tree does."""
+        """Show a population's daughter gates, as double-clicking it in the
+        tree does."""
         if self._tree_views.get((gate, pop)) != (gate, pop):
             return
         self.pop_tree.select_population(gate, pop)
-        self._on_tree_selected(gate, pop)
+        self._on_tree_activated(gate, pop)
 
     def _edit_hint(self, groups) -> str:
         left = sum(1 for grp in groups for g in grp['gates']
@@ -6879,7 +7673,9 @@ class ReviewTab(QWidget):
         trainable = self._trainable_algorithm(g)
         axes = ag_core.threshold_axes(pd) if pd.get('gate_type') in ag_core.THRESHOLD_TYPES else ('x',)
         per_axis = self._trainable_axes(g)
-        reasons = ag_review.evidence_axes(evidence) if evidence and g.get('proposal_rule') else {}
+        reasons = (ag_review.evidence_axes(evidence)
+                   if evidence and (g.get('proposal_rule') or evidence.get('scatter_threshold'))
+                   else {})
         # One line of controls per separating axis (two for a 2dsep gate).
         row = None
         for axis in axes:
@@ -6901,12 +7697,16 @@ class ReviewTab(QWidget):
             combo.currentTextChanged.connect(
                 lambda algo, n=name, a=axis: self._on_axis_algorithm(n, a, algo))
             row.addWidget(combo)
-            if current == 'tail':
+            if current == 'tail' or (ag_core.boundary_shape(pd, axis) in ag_core.SLOPED_SHAPES
+                                     and current != ag_core.ALGORITHM_REPLICATE):
                 self._add_tail_fraction(row, pd, axis)
             if current == 'mixture':
                 self._add_mixture_controls(row, pd, axis)
             if current == ag_core.ALGORITHM_REPLICATE:
                 self._add_source_controls(row, pd, axis)
+            if current == 'not_debris':
+                self._add_threshold_factor(row, pd, axis)
+                self._add_debris_fsc_weight(row, pd)
             if current == 'cells':
                 self._add_debris_controls(row, pd)
                 row.addStretch()
@@ -6915,6 +7715,8 @@ class ReviewTab(QWidget):
                 self._add_edge_density(row, pd)
             if current in ag_core.THRESHOLD_ALGORITHMS:
                 self._add_threshold_factor(row, pd, axis)
+            if current in ag_core.THRESHOLD_ALGORITHMS or current == ag_core.ALGORITHM_REPLICATE:
+                self._add_boundary_shape(row, pd, axis)
         row.addStretch()
         # Gate-wide actions and notes follow the name, before its stretch.
         if g.get('gate_type') == '2dsep':
@@ -6941,8 +7743,9 @@ class ReviewTab(QWidget):
         if drop:
             ch = self._axis_label(ag_core.axis_channel(g, drop))
             keep = self._axis_label(pd.get('gate_marker_x'))
-            notes.append(f"Converts to 1dsep on {keep}: the shape's {ch} edges leave out at most "
-                         f"{100 * ag_review.SEPARATES_MIN:.0f}% of the events in its {keep} band.")
+            notes.append(f"Converts to 1dsep on {keep}: the drawn {ch} edges leave out at most "
+                         f"{100 * ag_review.SEPARATES_MIN:.0f}% of the events in each shape's "
+                         f"{keep} band.")
         if evidence.get('split'):
             first, second = evidence['split']
             notes.append(f"Convert splits this gate into sequential 1dsep gates: "
@@ -6951,6 +7754,13 @@ class ReviewTab(QWidget):
         side = (pd.get('gate_param') or {}).get('cell_side')
         if side == ag_core.CELL_SIDE_DEBRIS:
             notes.append("Keeps the events below the debris cut: the shape as drawn lies there.")
+        if evidence.get('scatter_threshold'):
+            notes.append("Converts to a threshold gate: the shape as drawn cuts no debris, so its "
+                         "edges that leave out events become thresholds.")
+        if evidence.get('repeats'):
+            notes.append(f"Repeats '{evidence['repeats']}': drawn on the same channels with the "
+                         "same edges, it only splits its parent again on the thresholds that "
+                         "defined it.")
         return notes
 
     def _reference_warning(self, g: dict, pd: dict, evidence: dict):
@@ -6961,7 +7771,8 @@ class ReviewTab(QWidget):
         if not axes:
             return None
         src = (pd.get('gate_param') or {}).get(f'replicate_{axes[0]}') or {}
-        ref_gate, ref_pop = ag_core.split_population_key(src.get('population') or '')
+        ref_gate, ref_pop = ag_core.split_population_key(
+            src.get('population') or '', ag_core.gates_by_name(self.state.gate_definitions))
         parent = g.get('parent_popul') or 'root'
         why = ''
         b0 = (evidence.get('below_zero') or {}).get('x')
@@ -7033,8 +7844,8 @@ class ReviewTab(QWidget):
             "debris and dead cells and the cells. mixture (default): one Gaussian for the debris "
             "and one for the cells, cut where they are equally dense. kde_min / bimodal: the "
             "density valley between the two highest peaks. otsu: the split that best separates "
-            "two classes. tail: the upper edge of the highest peak, so only when the debris peak "
-            "is the tallest.")
+            "two classes. tail: the upper edge of the tallest peak in the lower half of the "
+            "range, so only when that is the debris peak.")
         combo.currentTextChanged.connect(
             lambda a, n=g['gate_name']: self._on_debris_algorithm(n, a))
         row.addWidget(QLabel(f"Debris cut {self._axis_label(ch)}:"))
@@ -7051,6 +7862,40 @@ class ReviewTab(QWidget):
             return
         self._adopt_layout(g)
         g.setdefault('gate_param', {})['debris_algorithm'] = algorithm
+        self._after_config_change(g)
+
+    def _add_debris_fsc_weight(self, row, g: dict):
+        """Shape of a 'not_debris' gate's curve: the weight of forward
+        scatter against side scatter."""
+        gp = g.get('gate_param') or {}
+        spin = block_wheel(QDoubleSpinBox())
+        spin.setRange(*ag_core.DEBRIS_FSC_WEIGHT_RANGE)
+        spin.setDecimals(2)
+        spin.setSingleStep(0.05)
+        spin.setKeyboardTracking(False)
+        spin.setValue(float(gp.get('debris_fsc_weight', ag_core.DEFAULT_DEBRIS_FSC_WEIGHT)))
+        x_label = self._axis_label(g.get('gate_marker_x'))
+        y_label = self._axis_label(g.get('gate_marker_y'))
+        spin.setToolTip(
+            f"Shape of the debris curve, {x_label}^w x {y_label}^(2-w) = constant. 1 (default): "
+            f"both count equally. Above 1 the curve turns towards a cut on {x_label}, keeping "
+            f"fewer events low on {x_label}; below 1 towards a cut on {y_label}, keeping more "
+            f"events low on {x_label} but higher on {y_label}. The factor moves the curve out "
+            "from the corner (above 1) or in towards it (below 1).")
+        spin.valueChanged.connect(
+            lambda v, n=g['gate_name']: self._on_debris_fsc_weight(n, v))
+        row.addWidget(QLabel(f"{x_label} weight:"))
+        row.addWidget(spin)
+
+    def _on_debris_fsc_weight(self, gate_name: str, value: float):
+        g = self.state.gate_by_name(gate_name)
+        if g is None:
+            return
+        gp = g.setdefault('gate_param', {})
+        if float(value) == ag_core.DEFAULT_DEBRIS_FSC_WEIGHT:
+            gp.pop('debris_fsc_weight', None)
+        else:
+            gp['debris_fsc_weight'] = float(value)
         self._after_config_change(g)
 
     def _add_edge_density(self, row, g: dict):
@@ -7177,7 +8022,9 @@ class ReviewTab(QWidget):
         spin.setToolTip("Tail fraction: the negative population's events below the mode are "
                         "mirrored about it, and the threshold is placed where this fraction of "
                         "that symmetric population lies above it (0.0001 = 0.01%). Smaller is "
-                        "stricter. The arrows step by factors of ten; type any other value.")
+                        "stricter. A sloped boundary traces this quantile of the negatives in "
+                        "each slice, whatever the algorithm. The arrows step by factors of ten; "
+                        "type any other value.")
         spin.valueChanged.connect(lambda v, n=g['gate_name'], k=key: self._on_tail_fraction(n, k, v))
         row.addWidget(QLabel("Tail fraction:"))
         row.addWidget(spin)
@@ -7212,6 +8059,42 @@ class ReviewTab(QWidget):
             other = 'threshold_factor_y' if key.endswith('_x') else 'threshold_factor_x'
             gp.setdefault(other, gp.pop('threshold_factor'))
         _set_threshold_factor(gp, key, value)
+        self._after_config_change(g)
+
+    def _add_boundary_shape(self, row, g: dict, axis: str):
+        """Shape of an axis's threshold: straight, or a tail curve along the
+        other plot channel."""
+        if g.get('gate_type') not in ag_core.THRESHOLD_TYPES:
+            return
+        other = ag_core.condition_channel(g, axis)
+        if not other:
+            return
+        combo = block_wheel(QComboBox())
+        for value, text in ((ag_core.BOUNDARY_STRAIGHT, 'Straight'),
+                            (ag_core.BOUNDARY_SLOPED, 'Sloped')):
+            combo.addItem(text, value)
+        combo.setCurrentIndex(max(combo.findData(ag_core.boundary_shape(g, axis)), 0))
+        combo.setToolTip(
+            f"Straight: one threshold for every event. Sloped: a tail curve along "
+            f"{self._axis_label(other)}. The events below the algorithm's straight threshold are "
+            f"the negatives; their lower edge (the tail fraction quantile) is traced across their "
+            f"main body on {self._axis_label(other)}, smoothed, extended a little past each end "
+            "and held flat beyond, then mirrored about the negatives' peak onto the positive "
+            "side. The boundary follows the negatives where spillover spread widens them (the "
+            "trumpet) or they drift. Factor nudges the whole line. Negatives, main body, slices "
+            "and events per slice are under Advanced parameters.")
+        combo.currentIndexChanged.connect(
+            lambda _i, n=g['gate_name'], k=ag_core.boundary_shape_key(g, axis), c=combo:
+            self._on_boundary_shape(n, k, c.currentData()))
+        row.addWidget(QLabel("Boundary:"))
+        row.addWidget(combo)
+
+    def _on_boundary_shape(self, gate_name: str, key: str, value: str):
+        g = self.state.gate_by_name(gate_name)
+        if g is None or not value:
+            return
+        self._adopt_layout(g)
+        g.setdefault('gate_param', {})[key] = value
         self._after_config_change(g)
 
     def _feed_forward_button(self, g: dict) -> QWidget:
@@ -7397,7 +8280,8 @@ class ReviewTab(QWidget):
                 label = f"{origin.get('parent_popul') or 'root'} (threshold of '{src['gate']}')"
             else:
                 key = ('population', src['population'])
-                gate, pop = ag_core.split_population_key(src['population'])
+                gate, pop = ag_core.split_population_key(
+                    src['population'], ag_core.gates_by_name(self.state.gate_definitions))
                 meta = ((self.state.gate_by_name(gate) or {}).get('populations') or {}).get(pop)
                 label = (meta or {}).get('label') or pop
             if key not in [k for k, _l in out]:
@@ -7411,7 +8295,7 @@ class ReviewTab(QWidget):
         kind, name = key
         if kind == 'gate':
             return self._result.parent_masks.get(name)
-        return self._result.population_mask(*ag_core.split_population_key(name))
+        return self._result.population_mask(*ag_core.split_population_key(name, self._result.masks))
 
     def _reference_plots(self, g: dict, tile: int) -> QWidget | None:
         """Below a replicating gate's trainable form: each population its
@@ -7469,7 +8353,8 @@ class ReviewTab(QWidget):
             try:
                 resolved, reason = ag_core.resolve_replicates(eff, self._data_t, index,
                                                               self._result, by_name,
-                                                              transforms=self.tf.objects)
+                                                              transforms=self.tf.objects,
+                                                              axis_limits=limits)
                 if resolved is None:
                     log.info("review: %s not calculated: %s", name, reason)
                     boundary = {}
@@ -7549,6 +8434,12 @@ class ReviewTab(QWidget):
         gp = g.setdefault('gate_param', {})
         imported = g.get('algorithm') == ag_core.ALGORITHM_IMPORTED
         two_d = g.get('gate_type') == '2dsep'
+        if algorithm == 'mixture' and self._trainable_axes(g).get(axis) != 'mixture':
+            # Choosing mixture starts from the default two components and
+            # cut; settings left from an earlier mixture are dropped.
+            suffix = f'_{axis}' if two_d else ''
+            for key in ('mixture_components', 'mixture_cut'):
+                gp.pop(f'{key}{suffix}', None)
         if two_d:
             # Each axis keeps its own algorithm when the other one changes;
             # while imported, choosing y leaves x to the proposal (fitted
@@ -8319,7 +9210,8 @@ class ReviewTab(QWidget):
         if on:
             g['populations'][node[1]][ag_core.ANCHOR_FLAG] = True
         anchor = ag_core.anchor_population(self.state.gate_definitions)
-        shown = ag_core.split_population_key(anchor)[1] if anchor else 'none'
+        shown = (ag_core.split_population_key(
+            anchor, ag_core.gates_by_name(self.state.gate_definitions))[1] if anchor else 'none')
         self.bus.statusMessage.emit(
             f"[Automated Gating] Anchor population: '{shown}'"
             + ("" if on else " (automatic)") + ".")
@@ -8660,12 +9552,15 @@ class BuilderPages(QObject):
         # signature and view context the page last showed (see page_left).
         self._saved_signature = None
         self._shown_for: dict = {}
+        # True when reading the state removed redundant template vertices.
+        self._changed_on_load = False
 
         self.transforms_tab = tp.PopulationTransformsPanel(
             controller, self.tf, self._transform_samples,
             help_text=ag_help_texts.BUILDER_TRANSFORMS,
             reset_label="Reset to the experiment's transforms", reset=self._reset_transforms,
-            apply_label="Apply the model's transforms", apply=self._apply_model_transforms)
+            apply_label="Apply the model's transforms", apply=self._apply_model_transforms,
+            default_samples_label="training samples, else those ticked to gate")
         self.hierarchy_tab = HierarchyTab(self.state, bus, controller, tf=self.tf)
         self.review_tab    = ReviewTab(self.state, bus, controller, tf=self.tf)
         self.train_tab     = TrainTab(self.state, bus, controller, tf=self.tf,
@@ -8694,6 +9589,8 @@ class BuilderPages(QObject):
         self.transforms_tab.transformsChanged.connect(self._on_axis_transformed)
         self.transforms_tab.populationChanged.connect(
             lambda name: setattr(self.state, 'transform_population', name))
+        self.transforms_tab.samplesChanged.connect(
+            lambda keys: setattr(self.state, 'transform_samples', list(keys)))
         self.train_tab.trained.connect(self._write_session)
         self.train_tab.boundaries_changed.connect(self._write_session)
         self.train_tab.trained.connect(self.modelTrained)
@@ -8895,8 +9792,10 @@ class BuilderPages(QObject):
         self._shown_for.clear()
         self.load_state()
         # What was just read is what is saved: the first page switch after
-        # opening need not write the settings and session file again.
-        self._saved_signature = self.signature()
+        # opening need not write the settings and session file again, unless
+        # reading simplified the templates, which are then saved slimmer, or
+        # replaced '/' in names.
+        self._saved_signature = None if self._changed_on_load else self.signature()
 
     def _controller_shows_loaded_experiment(self) -> bool:
         if self.experiment_dir is None:
@@ -8959,6 +9858,7 @@ class BuilderPages(QObject):
             if view is not None:
                 self.state.transform_view = view
             s.setValue('transform_view_json', json.dumps(self.state.transform_view))
+            s.setValue('transform_samples_json', json.dumps(list(self.state.transform_samples)))
             s.setValue('model_transforms_json',
                        json.dumps(ag_core.to_jsonable(self.state.model_transforms)))
             s.setValue('transforms_custom', bool(self.state.transforms_custom))
@@ -9011,15 +9911,30 @@ class BuilderPages(QObject):
         self.state.transform_population = str(s.value('transform_population', '') or '')
         view = _settings_json(s.value('transform_view_json', ''), None)
         self.state.transform_view = view if isinstance(view, dict) else {}
+        samples = _settings_json(s.value('transform_samples_json', ''), None)
+        self.state.transform_samples = ([str(k) for k in samples]
+                                        if isinstance(samples, list) else [])
         model_tf = _settings_json(s.value('model_transforms_json', ''), None)
         self.state.model_transforms = model_tf if isinstance(model_tf, dict) else {}
         if s.value('transforms_custom', None) not in (None, ''):
             custom = _settings_bool(s.value('transforms_custom', None), False)
         self.transforms_tab.set_view(self.state.transform_view)
+        self.transforms_tab.set_sample_selection(self.state.transform_samples)
         self._load_session(have_gates=isinstance(gate_defs, list))
         ag_flowjo.upgrade_gate_definitions(self.state.gate_definitions)
         ag_core.migrate_retired_algorithms(self.state.gate_definitions,
                                            self.state.trained_boundaries)
+        renamed = ag_core.replace_name_slashes(
+            self.state.gate_definitions, self.state.trained_boundaries,
+            keyed=(self.state.training_summary.get('gate_fingerprints'),
+                   self.state.algorithm_recommendations, self.state.conversion_flags,
+                   self.state.overlap_flags))
+        if renamed:
+            self.bus.statusMessage.emit(
+                f"[Automated Gating] '/' in the names of {len(renamed)} gate(s) is now "
+                "'\u2215' (division slash); gated results need gating again.")
+        simplified = ag_core.simplify_templates(self.state.gate_definitions) > 0
+        self._changed_on_load = simplified or bool(renamed)
         if custom is None:
             # Saved before this was recorded: custom when they differ from the experiment's.
             live = _live_transform_params(self.controller)
@@ -9044,14 +9959,16 @@ class BuilderPages(QObject):
         if not path.exists():
             return
         try:
-            model, _ = ag_core.read_model(path)
+            model, _ = ag_core.read_model(path, simplify=False)
         except Exception:
             log.exception("could not read the session model %s", path)
             return
         self.tf.load(model.get('transforms'), live)
         if not have_gates:
             self.state.gate_definitions = list(model.get('gate_definitions', []))
-        names = {g['gate_name'] for g in self.state.gate_definitions}
+        # The session file's gate names are read with '/' replaced (see
+        # ag_core.replace_name_slashes); the gates are renamed after this.
+        names = {ag_core.safe_name(g['gate_name']) for g in self.state.gate_definitions}
         self.state.trained_boundaries = {
             k: v for k, v in (model.get('trained_boundaries') or {}).items() if k in names
         }

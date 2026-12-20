@@ -24,8 +24,14 @@ before rebuilding so the running session does not keep the old copy loaded.
 
 Threads
 -------
-Targets are split across ``std::thread`` workers, so no OpenMP runtime
-(libomp) is needed on any platform.
+Targets of the pair slopes are split across ``std::thread`` workers, so no
+OpenMP runtime (libomp) is needed on any platform.
+
+Rounding
+--------
+Built with ``-ffp-contract=off`` (MSVC does not fuse by default), so a
+multiply followed by an add is rounded twice, as in numpy, and the kernel's
+numbers are numpy's.
 """
 
 import os
@@ -44,6 +50,35 @@ void fmu_anchored_batch(const double *xb, const double *Yb, const double *Tb, co
                         const double *start, int m, double max_coefficient, int max_mask_passes,
                         double mask_tolerance, int min_count, int band, double k, int max_iter, double tol,
                         int n_threads, double *slope_out, int *n_out, double *se_out);
+void fmu_envelope_source(const double *u_t, const double *tm_t, const double *ntm_t, int64_t n_all, int64_t src,
+                         const int64_t *chans, int m, const int64_t *bright, int n_bright, const int64_t *bulk,
+                         int n_bulk, const double *start, double max_coefficient, int max_mask_passes,
+                         double mask_tolerance, int min_count, double k, int max_iter, double tol,
+                         const int64_t *top, int n_top, const int64_t *bin_events, const int64_t *bin_offsets,
+                         int n_bins, double compare_q, double envelope_q, double scale_q, int want_scale,
+                         int min_bin_negative, const int64_t *span_events, int n_span, int n_threads,
+                         double *slope_out, int *n_out, double *se_out, double *coverage_out, double *span_out,
+                         double *neg_n_out, double *med_out, double *env_out, double *scale_out);
+void fmu_pair_checks(const double *u_t, const double *t_clear_t, int64_t n_all, const int64_t *dominant,
+                     int n_pairs, const int64_t *src, const int64_t *ch, const double *marker,
+                     const double *floor_var, const double *line, const double *square, const double *base_in,
+                     int proportion, double line_min_slope, double line_band, int min_events, double k,
+                     double low, double high, double floor_share, double normal_tail, int n_threads,
+                     double *on_line_out, int64_t *n_out, double *base_out, double *weight_out,
+                     double *after_out, double *part_out, double *after_part_out);
+void fmu_glasso_targets(const double *u, const double *u_t, const double *tm_t, const double *lifted_t,
+                        const double *priority, int64_t n_all, int n_fluor, int min_negative, int max_events, int max_passes,
+                        double mask_tolerance, int n_lambda, double lambda_min_ratio, double margin_frac,
+                        int refit, double tolerance, double max_coefficient, double cd_tol, int cd_max_iter,
+                        double key_base, double order_turn, int n_threads, double *beta_out, double *share_out,
+                        double *span_out, int *status_out);
+void fmu_glasso_targets_graded(const double *u, const double *u_t, const double *tm_t, const double *lifted_t,
+                               const double *priority, int64_t n_all, int n_fluor, int min_negative, int max_events,
+                               int max_passes, double mask_tolerance, int n_lambda, double lambda_min_ratio,
+                               double margin_frac, int refit, double tolerance, double max_coefficient, double cd_tol,
+                               int cd_max_iter, double key_base, double order_turn, int n_threads, double *beta_out,
+                               double *share_out, double *span_out, int *status_out, double size_low,
+                               double size_high);
 """
 
 
@@ -51,7 +86,8 @@ def _flags():
     if sys.platform == 'win32':
         return ['/O2', '/std:c++17', '/EHsc'], []
     link_args = [] if sys.platform == 'darwin' else ['-pthread']
-    return ['-O3', '-std=c++17', '-pthread'], link_args
+    # no fused multiply-add: every product is rounded before it is added, as numpy rounds it
+    return ['-O3', '-std=c++17', '-pthread', '-ffp-contract=off'], link_args
 
 
 def _remove_previous():

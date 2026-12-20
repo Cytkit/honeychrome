@@ -49,7 +49,7 @@ from typing import Optional
 from honeychrome import __version__
 from honeychrome.controller_components.functions import generate_transformations, assign_default_transforms
 from honeychrome.controller_components.gml_functions_mod_from_flowkit import to_gml
-from honeychrome.controller_components.particle_type import update_bead_samples
+from honeychrome.controller_components.particle_type import update_bead_samples, control_tube_path
 from honeychrome.settings import settings_default, samples_default, process_default, cytometry_default, sample_name_source
 
 import logging
@@ -249,6 +249,15 @@ class ExperimentModel:
         self.process = file_data['process']
         self.samples.setdefault('unstained_samples', [])  # not present in older .kit files
         self.samples.setdefault('collapsed_folders', [])  # not present in older .kit files
+        # Assignments naming AF profiles that are no longer stored are dropped;
+        # a sample left with none is unassigned (an explicit empty one stays).
+        stored = self.process.get('af_profiles') or {}
+        assigned = {}
+        for key, names in (self.samples.get('sample_af_profiles') or {}).items():
+            kept = [n for n in names or [] if n in stored]
+            if kept or not names:
+                assigned[key] = kept
+        self.samples['sample_af_profiles'] = assigned
         self.cytometry = file_data['cytometry']
         self.statistics = file_data['statistics']
 
@@ -379,12 +388,11 @@ class ExperimentModel:
     def check_bead_samples(self) -> list:
         """Check samples not yet checked for beads (particle_type.update_bead_samples),
         taking the particle types already set in the Spectral Model as given."""
-        name_to_path = {name: path for path, name in self.samples['all_samples'].items()}
         known_types = {
-            name_to_path[c['sample_name']]: c.get('particle_type')
+            path: c.get('particle_type')
             for c in self.process.get('spectral_model', [])
             if c.get('control_type') == 'Single Stained Spectral Control'
-            and c.get('sample_name') in name_to_path
+            and (path := control_tube_path(self.samples, c)) is not None
         }
         experiment_dir = Path(self.experiment_path).parent / Path(self.experiment_path).stem
         return update_bead_samples(self.samples, experiment_dir, self.settings['raw'],

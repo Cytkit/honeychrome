@@ -48,7 +48,7 @@ from honeychrome.controller_components.autospectral_functions import (
     precompute_joint_cov_extras,
 )
 from honeychrome.controller_components.functions import sample_from_fcs
-from honeychrome.controller_components.particle_type import is_bead_sample
+from honeychrome.controller_components.particle_type import is_bead_sample, control_tube_path
 from honeychrome.controller_components.spectral_functions import get_raw_events
 from honeychrome.controller_components.per_sample_gating_functions import SampleGating
 from honeychrome.controller_components.autospectral_functions import (
@@ -697,8 +697,7 @@ def discover_all_variants(
     raw_gating = SampleGating.from_controller(controller, scope='raw', copy=False)
     experiment_dir = controller.experiment_dir
 
-    def _load_gated(sample_name, gate_label):
-        rel_path = all_samples_rev.get(sample_name)
+    def _load_gated(rel_path, gate_label):
         if rel_path is None:
             return None, None
         full_path = str(experiment_dir / rel_path)
@@ -723,7 +722,7 @@ def discover_all_variants(
 
     threshold_cache = {}   # sample name -> {'raw': (D,), 'unmixed': (F,), 'af_pcs': (n_pcs, D)}
     for name in unstained_names:
-        unstained_raw, _unstained_scatter = _load_gated(name, 'root')
+        unstained_raw, _unstained_scatter = _load_gated(all_samples_rev.get(name), 'root')
         if unstained_raw is None or len(unstained_raw) == 0:
             logger.warning(f'discover_all_variants: could not load events for unstained sample "{name}" — skipping.')
             continue
@@ -769,7 +768,7 @@ def discover_all_variants(
         cache_key = sample_name if is_cell_control else f'{sample_name}::beads'
         if cache_key in threshold_cache:
             return threshold_cache[cache_key]
-        paired_raw, _paired_scatter = _load_gated(sample_name, 'root')
+        paired_raw, _paired_scatter = _load_gated(all_samples_rev.get(sample_name), 'root')
         if paired_raw is None or len(paired_raw) == 0:
             return None
         entry = _unstained_threshold_entry(
@@ -798,7 +797,7 @@ def discover_all_variants(
             logger.info(f'discover_all_variants: "{label}" has no sample assigned — skipping.')
             continue
 
-        pos_raw, pos_scatter = _load_gated(sample_name, 'Singlets')
+        pos_raw, pos_scatter = _load_gated(control_tube_path(controller.experiment.samples, control), 'Singlets')
         if pos_raw is None or len(pos_raw) == 0:
             logger.warning(f'discover_all_variants: no events for "{label}" ({sample_name}) — skipping.')
             continue
@@ -806,9 +805,9 @@ def discover_all_variants(
         universal_neg_name = control.get('universal_negative_name') or ''
         neg_raw, neg_scatter = (None, None)
         if universal_neg_name:
-            neg_raw, neg_scatter = _load_gated(universal_neg_name, 'Neg Unstained')
+            neg_raw, neg_scatter = _load_gated(all_samples_rev.get(universal_neg_name), 'Neg Unstained')
             if neg_raw is None or len(neg_raw) == 0:
-                neg_raw, neg_scatter = _load_gated(universal_neg_name, 'root')
+                neg_raw, neg_scatter = _load_gated(all_samples_rev.get(universal_neg_name), 'root')
 
         is_cell_control = str(control.get('particle_type', 'cells')).lower() == 'cells'
 

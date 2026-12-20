@@ -1,216 +1,117 @@
 """
 autospectral_variants_page.py
 -----------------------------
-AutoSpectral tab page: Spectral Variants (per-cell fluorophore + AF
-optimisation with the compiled AutoSpectral kernel).
+AutoSpectral tab page: Spectral Variants, the noise model's spectral variant
+terms.
+
+In plain terms. In cells that are bright for a dye, small cell-to-cell
+differences in that dye's spectrum are reported as signal in other
+fluorophores. Each dye's term describes how its spectrum varies from cell to
+cell, learnt from the single-stained control assigned to it; the noise model
+(M2pg) then gives less weight to what such a difference could explain in a
+bright cell. See variant_terms.py for the method.
 
 Sections
 --------
-1  Compute Spectral Variants: discover per-fluorophore variants from the
-   single-stained controls (``discover_all_variants``); the necessity
-   recommendation sets which fluorophores are optimised.
-2  Plot Spectral Variants: a fluorophore's variants against its reference.
-3  Comparison: the current sample with per-cell AF | per-cell AF + spectral
-   variants.
-
-Use spectral variants makes them the experiment's unmixing (R2, everywhere
-through unmix_method) while the noise model is not in use; the Unmixing
-settings are stored with the experiment (``process['unmixing']
-['variant_kernel']``).
-
-The numerics live in ``bundled_plugins/autospectral_optimization_functions.py``
-and the kernel wrapper beside it, imported from the bundled-plugins folder.
+1  Learn Variant Terms: learn every fluorophore's term
+   (``variant_terms.learn_terms``; stored in ``process['noise_variant_terms']``)
+   and whether the experiment's unmixing uses them (Use spectral variants;
+   only with the noise model in use, ``process['unmixing']['variants']``).
+2  Plot, two panels as AutoSpectral's spectral.mismatch.plot(): the
+   fluorophore's reference spectrum (upper, laid out as the Profiles
+   Viewer), and per detector (lower) the SD of the detector noise the noise
+   model predicts (yellow, wide bar) with the SD of the learnt term (red,
+   narrow bar in front), both at the brightness the term is judged at (the
+   99th percentile of the dye's positives in its control) and in the
+   spectrum's units (fraction of its peak). Per detector d: noise
+   sqrt(V_d(a s)) / a and term sqrt(diag(E' T E))_d, with a that abundance,
+   s the reference spectrum, V the noise model's variance and E, T the
+   term's shapes and variances per unit abundance squared.
+3  Comparison of the current sample, the noise model without (left) and with
+   (right) the terms, on two pairs of channels picked from the result (the
+   fluorophore on x, the dye on y): the dye and the fluorophore whose spread
+   the terms reduce most (top), and the
+   pair they widen most, when one is more than TRADEOFF_RATIO wider
+   (bottom). Spread: robust SD of the fluorophore among the events where the
+   dye's term acts (above its threshold and ramp start), at least
+   MIN_PAIR_EVENTS of them. A pair counts only when two random halves of
+   those events agree: it is ranked by the half less favourable to it (the
+   larger ratio for an improvement, the smaller for a trade-off), so a ratio
+   driven by a few events is not picked.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import sys
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QObject, QSettings, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
-    QLabel, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
-    QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+    QSizePolicy, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
+from honeychrome.controller_components import af_posterior
 from honeychrome.controller_components import gls_unmix as gu
 from honeychrome.controller_components import unmix_method
-from honeychrome.controller_components.functions import apply_transfer_matrix
+from honeychrome.controller_components import variant_terms as vt
 from honeychrome.controller_components.job_gate import acquire_job, guard_while_busy, wait_if_busy
-from honeychrome.controller_components.autospectral_functions import (
-    build_af_precomputed, apply_af_unmixing,
-)
 from honeychrome.controller_components.cytometer_whitelist import (
     get_detector_laser_map, LASER_LABEL_COLORS,
 )
 from honeychrome.controller_components.plugin_loaders import bundled_plugins_path
-from honeychrome.view_components.autospectral_tab import (
-    TAB_NAME,
-    AfComparisonPlotWidget,
-    pick_most_affected_channels,
-)
+from honeychrome.controller_components.spread_model import raw_layout
+from honeychrome.view_components.autospectral_tab import TAB_NAME, AfComparisonPlotWidget
+from honeychrome.view_components.autospectral_noise_page import NoiseComparisonWorker, noise_comparison_job
 from honeychrome.view_components.help_toggle_widget import HelpToggleWidget, WheelBlocker
 from honeychrome.view_components.help_texts import autospectral_variants_help_text
-from honeychrome.view_components.profiles_viewer import BottomAxisVerticalTickLabels
-import honeychrome.settings as settings
+from honeychrome.view_components.profiles_viewer import BottomAxisVerticalTickLabels, FlowLayout, LegendEntry
 
 logger = logging.getLogger(__name__)
 
 if str(bundled_plugins_path) not in sys.path:
     sys.path.insert(0, str(bundled_plugins_path))
 
-from autospectral_optimization_functions import (   # noqa: E402
-    _resolve_unstained_cell_sample_names,
-    discover_all_variants,
-    calculate_optimize_necessity,
-    unmix_autospectral_optimization,
-    fluorescence_channel_names,
-    af_envelope_for_profiles,
-)
-from autospectral_opt_kernel_wrapper import AUTOSPECTRAL_OPT_KERNEL_AVAILABLE  # noqa: E402
+from autospectral_optimization_functions import fluorescence_channel_names  # noqa: E402
 
 SHOW_ADVANCED_SETTING = 'autospectral_variants_show_advanced'
-# wait after the last Unmixing setting change before unmixing the displayed sample again
-KERNEL_REFRESH_MS = 600
+NOISE_AWARE_NOTE = ('The variant terms need the noise-aware AF abundance (tick Noise-aware on the '
+                    'Autofluorescence page); without it they are not applied to samples with an AF profile.')
+TITLES = ('Noise Model (+Per-cell AF)', 'Noise Model (+Per-cell AF + spectral variants)')
+TITLES_NO_AF = ('Noise Model (no AF)', 'Noise Model + spectral variants (no AF)')
+TRADEOFF_RATIO = 1.05
+MIN_PAIR_EVENTS = 200
+PAIR_SPLIT_SEED = 0
+REFERENCE_COLOR = '#1e90ff'
+NOISE_COLOR = '#ffc800'
+TERM_COLOR = '#dc2828'
+NOISE_BAR_WIDTH = 0.7
+TERM_BAR_WIDTH = 0.35
+LABEL_DENSITY_TARGET = 80
 
 
 # ---------------------------------------------------------------------------
-# Workers
+# Workers and helpers
 # ---------------------------------------------------------------------------
 
-class VariantSetupWorker(QObject):
-    """Runs discover_all_variants() in a QThread."""
-    finished = Signal(dict, object, object)   # (variants, raw_pos_thresholds, unmixed_pos_thresholds)
+class LearnTermsWorker(QObject):
+    """Runs variant_terms.learn_terms in a QThread."""
+    finished = Signal(object)
     error = Signal(str)
-    progress = Signal(int, int, str)
+    progress = Signal(str)
 
-    def __init__(self, controller, n_cells, som_dim, k_neighbors, sim_threshold,
-                 dedup_threshold=0.01, max_variants=10):
+    def __init__(self, snap: dict):
         super().__init__()
-        self.controller = controller
-        self.n_cells = n_cells
-        self.som_dim = som_dim
-        self.k_neighbors = k_neighbors
-        self.sim_threshold = sim_threshold
-        self.dedup_threshold = dedup_threshold
-        self.max_variants = max_variants
+        self.snap = snap
 
     def run(self):
         try:
-            def _progress(n, total, label):
-                self.progress.emit(n, total, label)
-
-            output = discover_all_variants(
-                self.controller,
-                n_cells=self.n_cells,
-                som_dim=self.som_dim,
-                k_neighbors=self.k_neighbors,
-                sim_threshold=self.sim_threshold,
-                dedup_threshold=self.dedup_threshold,
-                max_variants=self.max_variants,
-                progress_callback=_progress,
-            )
-            self.finished.emit(
-                output['variants'], output['raw_pos_thresholds'], output['unmixed_pos_thresholds'],
-            )
+            self.finished.emit(vt.learn_terms(self.snap, self.progress.emit))
         except Exception as e:
-            logger.exception('AutoSpectral Spectral Variants: computing variants failed')
-            self.error.emit(str(e))
-
-
-class JointComparisonWorker(QObject):
-    """Computes OLS, AF-corrected, and AutoSpectral-Optimization arrays in a QThread."""
-    finished = Signal(object, object, object)   # (ols_data, af_data, opt_data) full unmixed-shape arrays
-    error = Signal(str)
-
-    def __init__(self, raw_event_data, transfer_matrix, filtered_fl_ids_raw,
-                 fl_ids_unmixed, reference_spectra, fluor_names, af_spectra,
-                 variants_meta, active_labels, unmixed_pos_thresholds,
-                 spillover, max_events, kernel_kwargs,
-                 unmixed_pnn=None, af_index_map=None, envelope=None):
-        super().__init__()
-        self.envelope = envelope
-        self.raw_event_data = raw_event_data
-        self.transfer_matrix = transfer_matrix
-        self.filtered_fl_ids_raw = filtered_fl_ids_raw
-        self.fl_ids_unmixed = fl_ids_unmixed
-        self.reference_spectra = reference_spectra
-        self.fluor_names = fluor_names
-        self.af_spectra = af_spectra
-        self.variants_meta = variants_meta
-        self.active_labels = active_labels
-        self.unmixed_pos_thresholds = unmixed_pos_thresholds
-        self.spillover = spillover
-        self.max_events = max_events
-        self.kernel_kwargs = kernel_kwargs
-        self.unmixed_pnn = list(unmixed_pnn or [])
-        self.af_index_map = af_index_map
-
-    def _fill_af_channels(self, data, af_scale, af_idx):
-        """Write per-cell AF abundance and AF Index into data's AF channels."""
-        af_index = af_idx
-        if self.af_index_map is not None:
-            af_index = np.asarray(self.af_index_map)[np.asarray(af_idx, dtype=np.int64) - 1]
-        for label, values in ((settings.af_abundance_channel, af_scale),
-                              (settings.af_index_channel, af_index)):
-            if label in self.unmixed_pnn:
-                data[:, self.unmixed_pnn.index(label)] = values
-
-    def run(self):
-        try:
-            n = self.raw_event_data.shape[0]
-            if n > self.max_events:
-                rng = np.random.default_rng(0)
-                idx = np.sort(rng.choice(n, self.max_events, replace=False))
-            else:
-                idx = np.arange(n)
-            raw_sub = self.raw_event_data[idx]
-            raw_fl = raw_sub[:, self.filtered_fl_ids_raw]
-
-            # Panel 1: plain OLS, no AF correction — baseline.
-            plain_ols_data = apply_transfer_matrix(self.transfer_matrix, raw_sub)
-
-            # Panel 2: AutoSpectral AF-corrected OLS (no variant optimization).
-            af_precomputed = build_af_precomputed(self.reference_spectra, self.af_spectra, self.envelope)
-            af_result = apply_af_unmixing(raw_fl, af_precomputed, self.af_spectra)
-            af_unmixed_fl = af_result['unmixed']
-            if self.spillover is not None:
-                compensation = np.linalg.inv(np.array(self.spillover)).T
-                af_unmixed_fl = (compensation @ af_unmixed_fl.T).T
-
-            af_data = plain_ols_data.copy()
-            af_data[:, self.fl_ids_unmixed] = af_unmixed_fl
-            self._fill_af_channels(af_data, af_result['af_scale'], af_result['af_idx'])
-
-            # Panel 3: AutoSpectral Optimization (per-fluorophore variant optimization).
-            opt_result = unmix_autospectral_optimization(
-                raw_fl_events=raw_fl,
-                reference_spectra=self.reference_spectra,
-                fluor_names=self.fluor_names,
-                af_spectra=self.af_spectra,
-                variants_meta=self.variants_meta,
-                active_labels=self.active_labels,
-                unmixed_pos_thresholds=self.unmixed_pos_thresholds,
-                envelope=self.envelope,
-                **self.kernel_kwargs,
-            )
-            opt_unmixed_fl = opt_result['unmixed']
-            if self.spillover is not None:
-                compensation = np.linalg.inv(np.array(self.spillover)).T
-                opt_unmixed_fl = (compensation @ opt_unmixed_fl.T).T
-
-            opt_data = plain_ols_data.copy()
-            opt_data[:, self.fl_ids_unmixed] = opt_unmixed_fl
-            self._fill_af_channels(opt_data, opt_result['af_scale'], opt_result['af_idx'])
-
-            self.finished.emit(plain_ols_data, af_data, opt_data)
-        except Exception as e:
-            logger.exception('AutoSpectral Optimization: comparison failed')
-            self.error.emit(str(e))
+            logger.exception('AutoSpectral Spectral Variants: learning the variant terms failed')
+            self.error.emit(str(e) or type(e).__name__)
 
 
 def _spin(widget):
@@ -220,12 +121,40 @@ def _spin(widget):
     return widget
 
 
+def term_pairs(left: np.ndarray, right: np.ndarray, fl_cols: list, terms: vt.VariantTerms) -> list:
+    """
+    (ratio, first half's ratio, second half's ratio, dye index, fluorophore
+    index, events) for every dye with a term and every other fluorophore:
+    the fluorophore's robust SD with the terms over without, among the
+    events where the dye's term acts (above its threshold and ramp start,
+    without the terms), with at least MIN_PAIR_EVENTS events; the same in
+    two random halves of those events.
+    """
+    rng = np.random.default_rng(PAIR_SPLIT_SEED)
+    out = []
+    for f, thr, (lo, _hi) in zip(terms.fluor_idx, terms.threshold, terms.ramp):
+        a = left[:, fl_cols[f]]
+        on = np.flatnonzero((a > thr) & (a > lo))
+        if len(on) < MIN_PAIR_EVENTS:
+            continue
+        on = on[rng.permutation(len(on))]
+        ratios = []
+        for idx in (on, on[0::2], on[1::2]):
+            before = gu.robust_sd(left[idx][:, fl_cols])
+            after = gu.robust_sd(right[idx][:, fl_cols])
+            ratios.append(np.where(before > 0, after / np.maximum(before, 1e-300), np.nan))
+        for t in range(len(fl_cols)):
+            if t != f and np.all(np.isfinite([r[t] for r in ratios])):
+                out.append((float(ratios[0][t]), float(ratios[1][t]), float(ratios[2][t]), f, t, len(on)))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Page
 # ---------------------------------------------------------------------------
 
 class SpectralVariantsPage(QWidget):
-    """AutoSpectral tab page: compute, plot and compare per-cell spectral variants."""
+    """AutoSpectral tab page: learn, plot and compare the noise model's spectral variant terms."""
 
     def __init__(self, bus=None, controller=None, active_fn=None, parent=None):
         super().__init__(parent)
@@ -235,34 +164,33 @@ class SpectralVariantsPage(QWidget):
         self._active_fn = active_fn
         self._qsettings = QSettings('honeychrome', 'app_configuration')
 
-        self._setup_thread = None
-        self._setup_token = None
-        self._setup_worker = None
+        self._terms_thread = None
+        self._terms_token = None
+        self._terms_worker = None
 
         self._cmp_thread = None
         self._cmp_worker = None
         self._cmp_running = False
         self._last_cmp_state = None
         self._pending_cmp_state = None
-        self._af_data = None
-        self._opt_data = None
-
-        self._kernel_timer = QTimer(self)
-        self._kernel_timer.setSingleShot(True)
-        self._kernel_timer.setInterval(KERNEL_REFRESH_MS)
-        self._kernel_timer.timeout.connect(self._on_kernel_settings_settled)
+        self._left = None
+        self._right = None
+        self._cmp_note = ''
+        # (experiment dir, fingerprint, fit time) of the cached NoiseState
+        self._noise_key = None
+        self._noise = None
+        # (experiment dir, terms fingerprint, learning time) of the cached VariantTerms
+        self._terms_key = None
+        self._terms = None
 
         self._build_ui()
-        self._load_kernel_settings()
 
         if self.bus:
             self.bus.modeChangeRequested.connect(self._on_mode_change)
             self.bus.loadSampleRequested.connect(self._on_sample_loaded)
             self.bus.spectralProcessRefreshed.connect(self._on_process_refreshed)
-            self.bus.unmixingMethodChanged.connect(self._refresh_use_check)
+            self.bus.unmixingMethodChanged.connect(self._refresh_all_guards)
 
-        if self._setup_done():
-            self._refresh_plot_combo()
         self._refresh_all_guards()
 
     # ------------------------------------------------------------------
@@ -294,26 +222,11 @@ class SpectralVariantsPage(QWidget):
         outer.addWidget(self._scroll)
 
         content_layout.addWidget(HelpToggleWidget(text=autospectral_variants_help_text))
-
-        if not AUTOSPECTRAL_OPT_KERNEL_AVAILABLE:
-            kernel_warning = QLabel(
-                '<b>Compiled kernel not found.</b> Run '
-                '<tt>build_autospectral_opt_kernel.py</tt> (in bundled_plugins/) '
-                'before computing or comparing spectral variants.'
-            )
-            kernel_warning.setTextFormat(Qt.RichText)
-            kernel_warning.setStyleSheet('color: #cc6600;')
-            content_layout.addWidget(kernel_warning)
-
         self._build_advanced_settings(content_layout)
-        self._build_setup_section(content_layout)
+        self._build_learn_section(content_layout)
         self._build_plot_section(content_layout)
         self._build_compare_section(content_layout)
         content_layout.addStretch()
-
-    # ------------------------------------------------------------------
-    # Advanced settings
-    # ------------------------------------------------------------------
 
     def _build_advanced_settings(self, parent_layout):
         self._adv_toggle = QCheckBox('Show Advanced Settings')
@@ -328,85 +241,6 @@ class SpectralVariantsPage(QWidget):
         self._adv_toggle.toggled.connect(
             lambda c: self._qsettings.setValue(SHOW_ADVANCED_SETTING, 'true' if c else 'false')
         )
-
-        # --- Setup group ---
-        setup_grp = QGroupBox('Setup')
-        setup_form = QFormLayout(setup_grp)
-        self._n_cells_spin = QSpinBox(); self._n_cells_spin.setRange(100, 1_000_000); self._n_cells_spin.setValue(10_000)
-        self._som_dim_spin = QSpinBox(); self._som_dim_spin.setRange(2, 20); self._som_dim_spin.setValue(5)
-        self._k_neighbors_spin = QSpinBox(); self._k_neighbors_spin.setRange(1, 50); self._k_neighbors_spin.setValue(3)
-        self._sim_threshold_spin = QDoubleSpinBox(); self._sim_threshold_spin.setRange(0.0, 1.0)
-        self._sim_threshold_spin.setDecimals(3); self._sim_threshold_spin.setSingleStep(0.005); self._sim_threshold_spin.setValue(0.985)
-        self._dedup_threshold_spin = QDoubleSpinBox(); self._dedup_threshold_spin.setRange(0.0, 1.0)
-        self._dedup_threshold_spin.setDecimals(3); self._dedup_threshold_spin.setSingleStep(0.005); self._dedup_threshold_spin.setValue(0.01)
-        self._dedup_threshold_spin.setToolTip(
-            'Variants whose largest single-detector difference from the reference, or from a '
-            'better-populated variant, is below this fraction of the peak are dropped. '
-            'The two variants furthest from the reference are always kept.'
-        )
-        self._max_variants_spin = QSpinBox(); self._max_variants_spin.setRange(1, 100); self._max_variants_spin.setValue(10)
-        self._max_variants_spin.setToolTip(
-            'Most variants kept per fluorophore (excluding the reference). The dedup threshold '
-            'is raised for a fluorophore until it fits.'
-        )
-        for w in (self._n_cells_spin, self._som_dim_spin, self._k_neighbors_spin, self._sim_threshold_spin,
-                  self._dedup_threshold_spin, self._max_variants_spin):
-            _spin(w)
-        setup_form.addRow('n.cells:', self._n_cells_spin)
-        setup_form.addRow('som.dim:', self._som_dim_spin)
-        setup_form.addRow('k.neighbors:', self._k_neighbors_spin)
-        setup_form.addRow('sim.threshold:', self._sim_threshold_spin)
-        setup_form.addRow('dedup.threshold:', self._dedup_threshold_spin)
-        setup_form.addRow('max.variants:', self._max_variants_spin)
-        adv_layout.addWidget(setup_grp)
-
-        # --- Necessity group ---
-        necessity_grp = QGroupBox('Necessity')
-        necessity_form = QFormLayout(necessity_grp)
-        self._necessity_threshold_spin = _spin(QDoubleSpinBox())
-        self._necessity_threshold_spin.setRange(0.0, 1.0); self._necessity_threshold_spin.setDecimals(3)
-        self._necessity_threshold_spin.setSingleStep(0.005); self._necessity_threshold_spin.setValue(0.01)
-        self._necessity_threshold_spin.setToolTip(
-            'Fluorophores whose normalised necessity score reaches this value are optimised '
-            'per cell; the others keep their reference spectrum. Applied when variants are computed.'
-        )
-        necessity_form.addRow('optimize.necessity.threshold:', self._necessity_threshold_spin)
-        adv_layout.addWidget(necessity_grp)
-
-        # --- Unmixing group ---
-        unmixing_grp = QGroupBox('Unmixing')
-        unmixing_form = QFormLayout(unmixing_grp)
-        self._n_passes_spin = QSpinBox(); self._n_passes_spin.setRange(1, 20); self._n_passes_spin.setValue(1)
-        self._n_af_passes_spin = QSpinBox(); self._n_af_passes_spin.setRange(1, 20); self._n_af_passes_spin.setValue(1)
-        self._refine_af_quantile_spin = QDoubleSpinBox(); self._refine_af_quantile_spin.setRange(0.0, 1.0)
-        self._refine_af_quantile_spin.setDecimals(2); self._refine_af_quantile_spin.setSingleStep(0.05); self._refine_af_quantile_spin.setValue(0.5)
-        self._cell_weight_check = QCheckBox('cell.weight')
-        self._noise_floor_spin = QDoubleSpinBox(); self._noise_floor_spin.setRange(0.0, 1_000_000.0); self._noise_floor_spin.setValue(125.0)
-        self._alpha_spin = QDoubleSpinBox(); self._alpha_spin.setRange(0.0, 1.0); self._alpha_spin.setDecimals(2); self._alpha_spin.setSingleStep(0.05); self._alpha_spin.setValue(0.5)
-        self._collinear_threshold_spin = QDoubleSpinBox(); self._collinear_threshold_spin.setRange(0.0, 1.0); self._collinear_threshold_spin.setDecimals(2); self._collinear_threshold_spin.setValue(0.5)
-        self._joint_pair_resolution_check = QCheckBox('joint.pair.resolution'); self._joint_pair_resolution_check.setChecked(True)
-        _cpu_count = os.cpu_count() or 1
-        self._threads_spin = QSpinBox(); self._threads_spin.setRange(1, _cpu_count); self._threads_spin.setValue(max(1, _cpu_count - 1))
-        for w in (self._n_passes_spin, self._n_af_passes_spin, self._refine_af_quantile_spin,
-                  self._noise_floor_spin, self._alpha_spin, self._collinear_threshold_spin, self._threads_spin):
-            _spin(w)
-        for w in (self._n_passes_spin, self._n_af_passes_spin, self._refine_af_quantile_spin,
-                  self._noise_floor_spin, self._alpha_spin, self._collinear_threshold_spin):
-            w.valueChanged.connect(self._on_kernel_setting_changed)
-        for w in (self._cell_weight_check, self._joint_pair_resolution_check):
-            w.toggled.connect(self._on_kernel_setting_changed)
-        unmixing_form.addRow('n.passes:', self._n_passes_spin)
-        unmixing_form.addRow('n.af.passes:', self._n_af_passes_spin)
-        unmixing_form.addRow('refine.af.quantile:', self._refine_af_quantile_spin)
-        unmixing_form.addRow(self._cell_weight_check)
-        unmixing_form.addRow('noise.floor:', self._noise_floor_spin)
-        unmixing_form.addRow('alpha:', self._alpha_spin)
-        unmixing_form.addRow('collinear.threshold:', self._collinear_threshold_spin)
-        unmixing_form.addRow(self._joint_pair_resolution_check)
-        unmixing_form.addRow('threads:', self._threads_spin)
-        adv_layout.addWidget(unmixing_grp)
-
-        # --- Comparison group ---
         comparison_grp = QGroupBox('Comparison')
         comparison_form = QFormLayout(comparison_grp)
         self._comparison_max_events_spin = _spin(QSpinBox())
@@ -415,60 +249,137 @@ class SpectralVariantsPage(QWidget):
         self._comparison_max_events_spin.setValue(30_000)
         comparison_form.addRow('comparison.max_events:', self._comparison_max_events_spin)
         adv_layout.addWidget(comparison_grp)
-
+        adv_layout.addStretch()
         parent_layout.addWidget(adv_content)
 
-    def _kernel_widgets(self) -> dict:
-        return {'n_passes': self._n_passes_spin, 'n_af_passes': self._n_af_passes_spin,
-                'refine_af_quantile': self._refine_af_quantile_spin, 'cell_weight': self._cell_weight_check,
-                'noise_floor': self._noise_floor_spin, 'alpha': self._alpha_spin,
-                'collinear_thresh': self._collinear_threshold_spin,
-                'joint_pair_resolution': self._joint_pair_resolution_check}
+    def _build_learn_section(self, parent_layout):
+        grp = QGroupBox('Learn Variant Terms')
+        layout = QFormLayout(grp)
 
-    def _load_kernel_settings(self):
-        """Unmixing settings stored with the experiment (defaults otherwise) into the widgets."""
-        if not (self.controller and self.controller.experiment):
-            return
-        db_col = self.controller.experiment.settings.get('raw', {}).get('cytometer_db_col')
-        stored = unmix_method.variant_kernel_settings(self.controller.experiment.process, db_col)
-        for key, w in self._kernel_widgets().items():
-            w.blockSignals(True)
-            if isinstance(w, QCheckBox):
-                w.setChecked(bool(stored[key]))
-            else:
-                w.setValue(stored[key])
-            w.blockSignals(False)
+        self._terms_btn = QPushButton('Learn Variant Terms')
+        self._terms_btn.setToolTip(
+            'Learns how each fluorophore\'s spectrum varies from cell to cell in its assigned single-stained '
+            'control, for the noise model. Needs a noise model (Noise page); learn again after modelling the '
+            'noise again or changing the controls.')
+        self._terms_btn.clicked.connect(self._run_learn_terms)
+        layout.addRow(self._terms_btn)
+        self._terms_status = QLabel('')
+        self._terms_status.setWordWrap(True)
+        layout.addRow(self._terms_status)
 
-    def _on_kernel_setting_changed(self, *_args):
-        """Store the Unmixing settings with the experiment; unmix again if the variants are in use."""
-        process = self.controller.experiment.process
-        values = {k: v for k, v in self._kernel_kwargs().items() if k != 'n_threads'}
-        process.setdefault(unmix_method.UNMIXING_KEY, {})[unmix_method.VARIANT_KERNEL_KEY] = values
-        if self.bus:
-            self.bus.autoSaveRequested.emit()
-        if unmix_method.requested_method(process) == unmix_method.R2:
-            self._kernel_timer.start()
+        self._use_check = QCheckBox('Use spectral variants for the experiment\'s unmixing')
+        self._use_check.setToolTip(
+            'The noise model uses the learnt variant terms in the main window, exports, Honeycluster, the '
+            'gating plugins and Statistics. Needs the noise model in use (Noise page).')
+        self._use_check.toggled.connect(self._on_use_toggled)
+        layout.addRow(self._use_check)
+        self._use_note = QLabel('')
+        self._use_note.setWordWrap(True)
+        self._use_note.setStyleSheet('color: #cc6600;')
+        layout.addRow(self._use_note)
+        # the terms and their use decide the unmixing: not changed under a running job
+        guard_while_busy(self.controller, self._terms_btn, self._use_check)
+        if getattr(self.controller, 'job_gate', None) is not None:
+            self.controller.job_gate.changed.connect(self._on_job_gate_changed)
 
-    def _on_kernel_settings_settled(self):
-        if unmix_method.requested_method(self.controller.experiment.process) == unmix_method.R2:
-            self._method_changed()
+        parent_layout.addWidget(grp)
 
-    def _kernel_kwargs(self) -> dict:
-        """Advanced Settings values, packaged for unmix_autospectral_optimization()."""
-        return dict(
-            n_passes=self._n_passes_spin.value(),
-            n_threads=self._threads_spin.value(),
-            cell_weight=self._cell_weight_check.isChecked(),
-            noise_floor=self._noise_floor_spin.value(),
-            alpha=self._alpha_spin.value(),
-            collinear_thresh=self._collinear_threshold_spin.value(),
-            joint_pair_resolution=self._joint_pair_resolution_check.isChecked(),
-            n_af_passes=self._n_af_passes_spin.value(),
-            refine_af_quantile=self._refine_af_quantile_spin.value(),
-        )
+    def _build_plot_section(self, parent_layout):
+        grp = QGroupBox('Plot Variant Terms')
+        layout = QVBoxLayout(grp)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel('Fluorophore:'))
+        self._plot_combo = _spin(QComboBox())
+        self._plot_combo.setMinimumWidth(220)
+        self._plot_combo.currentTextChanged.connect(self._draw_selected_term)
+        row.addWidget(self._plot_combo)
+        row.addStretch()
+        layout.addLayout(row)
+        self._plot_status = QLabel('')
+        self._plot_status.setWordWrap(True)
+        layout.addWidget(self._plot_status)
+
+        # legend above the plots, as in the Profiles Viewer
+        self._legend_container = QWidget()
+        self._legend_layout = FlowLayout(self._legend_container)
+        layout.addWidget(self._legend_container)
+
+        # two panels as AutoSpectral's spectral.mismatch.plot(): spectrum above, per-detector SDs below
+        self._term_plot = pg.GraphicsLayoutWidget()
+        self._term_plot.setMinimumHeight(560)
+        self._term_plot.setMaximumHeight(640)
+        self._term_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._spectrum_axis = BottomAxisVerticalTickLabels(angle=45)
+        self._spectrum_panel = self._term_plot.addPlot(row=0, col=0, axisItems={'bottom': self._spectrum_axis})
+        self._term_plot_axis = BottomAxisVerticalTickLabels(angle=45)
+        self._sd_panel = self._term_plot.addPlot(row=1, col=0, axisItems={'bottom': self._term_plot_axis})
+        self._term_plot.ci.layout.setRowStretchFactor(0, 2)
+        self._term_plot.ci.layout.setRowStretchFactor(1, 1)
+        self._sd_panel.setXLink(self._spectrum_panel)
+        self._spectrum_panel.setLabel('left', 'Intensity')
+        self._sd_panel.setLabel('left', 'SD (fraction of peak)')
+        self._sd_panel.setLabel('bottom', 'All Fluorescence')
+        for panel in (self._spectrum_panel, self._sd_panel):
+            panel.showGrid(x=True, y=True, alpha=0.3)
+            panel.setMouseEnabled(x=False, y=False)
+            panel.getViewBox().setMenuEnabled(False)
+            panel.getAxis('left').setWidth(60)
+        self._wheel_blocker = WheelBlocker(self)
+        self._term_plot.viewport().installEventFilter(self._wheel_blocker)
+        layout.addWidget(self._term_plot)
+
+        parent_layout.addWidget(grp)
+
+    def _build_compare_section(self, parent_layout):
+        grp = QGroupBox('Comparison (Current Sample)')
+        layout = QVBoxLayout(grp)
+
+        row = QHBoxLayout()
+        self._cmp_run_btn = QPushButton('Update Plots')
+        self._cmp_run_btn.clicked.connect(self._run_comparison)
+        row.addWidget(self._cmp_run_btn)
+        self._cmp_status = QLabel('')
+        self._cmp_status.setWordWrap(True)
+        row.addWidget(self._cmp_status, stretch=1)
+        layout.addLayout(row)
+
+        self._rows = []
+        for _ in range(2):
+            label = QLabel('')
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            splitter = QSplitter(Qt.Horizontal)
+            left = AfComparisonPlotWidget(TITLES[0], self.controller, parent=self)
+            right = AfComparisonPlotWidget(TITLES[1], self.controller, parent=self)
+            splitter.addWidget(left)
+            splitter.addWidget(right)
+            splitter.setSizes([500, 500])
+            layout.addWidget(splitter)
+            self._rows.append({'label': label, 'splitter': splitter, 'plots': (left, right), 'pair': None})
+
+        # the gate is shared by the four plots; channels and scaling within a row
+        plots = [p for r in self._rows for p in r['plots']]
+        for plot in plots:
+            others = [o for o in plots if o is not plot]
+            plot.sourceGateChanged.connect(lambda g, os_=others: [self._mirror(o, 'set_source_gate', g) for o in os_])
+        for r in self._rows:
+            a, b = r['plots']
+            for plot, other in ((a, b), (b, a)):
+                plot.channelChanged.connect(lambda x, y, o=other: self._mirror(o, 'set_channels', x, y))
+                plot.scalingChanged.connect(lambda ax, tr, o=other: self._mirror(o, 'set_scaling', ax, tr))
+
+        parent_layout.addWidget(grp)
+
+    @staticmethod
+    def _mirror(plot, method: str, *args):
+        """Apply a sibling's change without echoing it back."""
+        plot.blockSignals(True)
+        getattr(plot, method)(*args)
+        plot.blockSignals(False)
 
     # ------------------------------------------------------------------
-    # Guards
+    # State
     # ------------------------------------------------------------------
 
     def is_active(self) -> bool:
@@ -477,71 +388,55 @@ class SpectralVariantsPage(QWidget):
             return self.controller is not None and self.controller.current_mode == TAB_NAME
         return self._active_fn(self)
 
-    def _gating_available(self) -> bool:
+    def _available(self) -> bool:
         return bool(self.controller and self.controller.experiment
                     and self.controller.experiment.process.get('unmixing_matrix') is not None)
 
-    def _setup_done(self) -> bool:
-        return bool(getattr(self.controller, 'autospectral_variants', None))
+    def _noise_state(self) -> gu.NoiseState | None:
+        """The stored noise model for the current detectors, read once per fit."""
+        c = self.controller
+        entry = c.experiment.process.get(gu.PROCESS_KEY)
+        if not entry:
+            self._noise_key, self._noise = None, None
+            return None
+        key = (str(c.experiment_dir), entry.get('fingerprint'), entry.get('fitted'))
+        if key != self._noise_key:
+            self._noise_key = key
+            self._noise = gu.load_noise_state(c.experiment.process, c.experiment_dir, raw_layout(c)['detectors'])
+        return self._noise
 
-    def _sample_has_af_profile(self, sample_path) -> bool:
-        if not sample_path:
-            return False
-        assigned = self.controller.experiment.samples.get('sample_af_profiles', {}).get(sample_path, [])
-        af_profiles = self.controller.experiment.process.get('af_profiles', {})
-        n_af = sum(len(af_profiles[name]['spectra']) for name in assigned if name in af_profiles)
-        return n_af >= 2
+    def _current_terms(self) -> vt.VariantTerms | None:
+        """The learnt variant terms when they match the current noise fit, spectra and controls."""
+        c = self.controller
+        names, spectra = gu.fluor_names_and_spectra(c)
+        if spectra is None:
+            return None
+        fp = vt.terms_fingerprint(c)
+        key = (str(c.experiment_dir), fp, (c.experiment.process.get(vt.PROCESS_KEY) or {}).get('learnt'))
+        if key != self._terms_key:
+            self._terms_key = key
+            self._terms = vt.load_terms(c.experiment.process, c.experiment_dir, list(names), spectra.shape[1], fp)
+        return self._terms
+
+    def _noise_aware(self) -> bool:
+        """The experiment's AF abundance is noise-aware: the variant terms act on samples with an AF profile."""
+        return af_posterior.af_abundance_mode(self.controller.experiment.process) == af_posterior.NOISE_AWARE
+
+    def _sample_has_af(self) -> bool:
+        path = getattr(self.controller, 'current_sample_path', None)
+        return bool(self.controller.experiment.samples.get('sample_af_profiles', {}).get(path))
 
     def _refresh_all_guards(self):
-        available = self._gating_available()
+        available = self._available()
         self._label_disabled.setVisible(not available)
         self._content.setVisible(available)
         self._scroll.setVisible(available)
         if not available:
             return
-        setup_done = self._setup_done()
-        self._plot_combo.setEnabled(setup_done)
-        self._plot_status.setText('' if setup_done else 'Compute spectral variants first.')
         self._refresh_use_check()
+        self._refresh_terms_status()
+        self._refresh_plot_combo()
         self._refresh_comparison_controls()
-
-    # ------------------------------------------------------------------
-    # Compute Spectral Variants
-    # ------------------------------------------------------------------
-
-    def _build_setup_section(self, parent_layout):
-        grp = QGroupBox('Compute Spectral Variants')
-        layout = QFormLayout(grp)
-
-        self._setup_btn = QPushButton('Compute Spectral Variants')
-        self._setup_btn.clicked.connect(self._run_setup)
-        layout.addRow(self._setup_btn)
-
-        self._setup_status = QLabel('')
-        self._setup_status.setWordWrap(True)
-        layout.addRow(self._setup_status)
-
-        self._use_check = QCheckBox('Use spectral variants for the experiment\'s unmixing')
-        self._use_check.setToolTip(
-            'Samples with an AF profile are unmixed with per-cell spectral variants (the AutoSpectral kernel) '
-            'in the main window, exports, Honeycluster, the gating plugins and Statistics; samples without '
-            'one keep per-cell AF (OLS). The main window shows per-cell AF first and swaps the result in when '
-            'it is ready.')
-        self._use_check.toggled.connect(self._on_use_toggled)
-        layout.addRow(self._use_check)
-        self._use_note = QLabel('')
-        self._use_note.setWordWrap(True)
-        self._use_note.setStyleSheet('color: #cc6600;')
-        layout.addRow(self._use_note)
-        # the variants' use and kernel settings decide the unmixing: not changed under a running job
-        guard_while_busy(self.controller, self._setup_btn, self._use_check, self._n_passes_spin,
-                         self._n_af_passes_spin, self._refine_af_quantile_spin, self._cell_weight_check,
-                         self._noise_floor_spin, self._alpha_spin, self._collinear_threshold_spin,
-                         self._joint_pair_resolution_check)
-        if getattr(self.controller, 'job_gate', None) is not None:
-            self.controller.job_gate.changed.connect(self._on_job_gate_changed)
-
-        parent_layout.addWidget(grp)
 
     def _on_job_gate_changed(self):
         """Availability of the Use tick again once the job gate is free."""
@@ -549,22 +444,21 @@ class SpectralVariantsPage(QWidget):
             self._refresh_use_check()
 
     def _refresh_use_check(self):
-        """The Use tick: greyed while the noise model is in use (it takes precedence) or without variants."""
-        if not self._gating_available():
+        """The Use tick: enabled while the noise model is the experiment's unmixing."""
+        if not self._available():
             return
         process = self.controller.experiment.process
-        noise_on = gu.noise_in_use(process)
-        usable = self._setup_done() and AUTOSPECTRAL_OPT_KERNEL_AVAILABLE
+        noise_on = unmix_method.requested_method(process) == unmix_method.M2PG
         self._use_check.blockSignals(True)
-        self._use_check.setEnabled(usable and not noise_on)
+        self._use_check.setEnabled(noise_on)
         self._use_check.setChecked(bool(unmix_method.unmixing_settings(process)['variants']))
         self._use_check.blockSignals(False)
-        if noise_on:
-            self._use_note.setText('The noise model is in use (Noise page), so spectral variants are not used. '
-                                   'Untick it there to unmix with spectral variants.')
-        elif not usable and self._use_check.isChecked():
-            self._use_note.setText('Spectral variants are ticked but not available (compute them, or build the '
-                                   'kernel); samples are unmixed with per-cell AF.')
+        if not noise_on:
+            self._use_note.setText('Spectral variants act through the noise model: tick it on the Noise page.')
+        elif self._use_check.isChecked() and self._current_terms() is None:
+            self._use_note.setText('Learn the variant terms (above) for the noise model to use them.')
+        elif self._use_check.isChecked() and not self._noise_aware():
+            self._use_note.setText(NOISE_AWARE_NOTE)
         else:
             self._use_note.setText('')
 
@@ -581,148 +475,114 @@ class SpectralVariantsPage(QWidget):
         unmix_method.set_unmixing(self.controller.experiment.process, variants=bool(checked))
         self._method_changed()
 
-    def _run_setup(self):
-        if not AUTOSPECTRAL_OPT_KERNEL_AVAILABLE:
-            self._setup_status.setText('Compiled kernel not found — see warning above.')
+    # ------------------------------------------------------------------
+    # Learn Variant Terms
+    # ------------------------------------------------------------------
+
+    def _refresh_terms_status(self):
+        """The Learn button and a line on the stored terms, with each fluorophore's outcome in the tooltip."""
+        if not self._available():
             return
-        if self._setup_thread is not None:
-            self._setup_status.setText('Already computing — please wait.')
+        process = self.controller.experiment.process
+        has_noise = self._noise_state() is not None
+        if self._terms_thread is None:
+            self._terms_btn.setEnabled(has_noise)
+        entry = process.get(vt.PROCESS_KEY)
+        if not has_noise:
+            self._terms_status.setText('Model the noise first (Noise page) to learn variant terms for it.')
+            self._terms_status.setToolTip('')
             return
-        if not _resolve_unstained_cell_sample_names(self.controller.experiment.samples):
-            self._setup_status.setText('No unstained cell sample found. Mark a cell control as Unstained '
-                                       '(right-click in the sample panel) before running Setup.')
+        if not entry:
+            self._terms_status.setText('No variant terms learnt yet.')
+            self._terms_status.setToolTip('')
             return
-        token = acquire_job(self.controller, 'AutoSpectral: Compute Spectral Variants')
+        dyes = entry.get('dyes') or {}
+        kept = [label for label, d in dyes.items() if d.get('term')]
+        text = (f'{len(kept)} of {len(dyes)} fluorophores have a variant term (rho_q99 at or above '
+                f'{entry.get("rho_min", vt.RHO_MIN):g}), learnt {entry.get("learnt", "")}.')
+        if not vt.terms_are_current(self.controller):
+            text += (' Out of date: the noise model, the spectra or the controls have changed since; '
+                     'learn them again.')
+        if not self._noise_aware():
+            text += ' ' + NOISE_AWARE_NOTE
+        self._terms_status.setText(text)
+        lines = []
+        for label, d in dyes.items():
+            outcome = f'term, {d.get("shapes", 0)} shape(s)' if d.get('term') else (d.get('reason') or 'no term')
+            lines.append(f'{label}: {d.get("control", "")} ({d.get("particle", "")}), rho_q99 '
+                         f'{float(d.get("rho_q99", 0.0)):.1f}, {outcome}')
+        self._terms_status.setToolTip('\n'.join(lines))
+
+    def _run_learn_terms(self):
+        if self._terms_thread is not None:
+            self._terms_status.setText('Already learning — please wait.')
+            return
+        snap = vt.terms_snapshot(self.controller)
+        if snap is None:
+            self._terms_status.setText('No noise model readable for the current detectors: model the noise first.')
+            return
+        token = acquire_job(self.controller, 'AutoSpectral: Learn Variant Terms')
         if token is None:
-            self._setup_status.setText(self.controller.job_gate.busy_text())
+            self._terms_status.setText(self.controller.job_gate.busy_text())
             return
-        self._setup_token = token
+        self._terms_token = token
+        self._terms_btn.setEnabled(False)
+        self._terms_status.setText('Learning variant terms...')
+        self._terms_thread = QThread()
+        self._terms_worker = LearnTermsWorker(snap)
+        self._terms_worker.moveToThread(self._terms_thread)
+        self._terms_thread.started.connect(self._terms_worker.run)
+        self._terms_worker.finished.connect(self._on_terms_finished)
+        self._terms_worker.error.connect(self._on_terms_error)
+        self._terms_worker.progress.connect(self._terms_status.setText)
+        self._terms_worker.finished.connect(self._terms_thread.quit)
+        self._terms_worker.error.connect(self._terms_thread.quit)
+        self._terms_thread.finished.connect(self._terms_thread.deleteLater)
+        self._terms_thread.finished.connect(self._on_terms_thread_finished)
+        self._terms_thread.start()
 
-        self._setup_btn.setEnabled(False)
-        self._setup_status.setText('Computing spectral variants...')
-
-        self._setup_thread = QThread()
-        self._setup_worker = VariantSetupWorker(
-            self.controller,
-            n_cells=self._n_cells_spin.value(),
-            som_dim=self._som_dim_spin.value(),
-            k_neighbors=self._k_neighbors_spin.value(),
-            sim_threshold=self._sim_threshold_spin.value(),
-            dedup_threshold=self._dedup_threshold_spin.value(),
-            max_variants=self._max_variants_spin.value(),
-        )
-        self._setup_worker.moveToThread(self._setup_thread)
-        self._setup_thread.started.connect(self._setup_worker.run)
-        self._setup_worker.finished.connect(self._on_setup_finished)
-        self._setup_worker.error.connect(self._on_setup_error)
-        self._setup_worker.progress.connect(self._on_setup_progress)
-        self._setup_worker.finished.connect(self._setup_thread.quit)
-        self._setup_worker.error.connect(self._setup_thread.quit)
-        self._setup_thread.finished.connect(self._setup_thread.deleteLater)
-        self._setup_thread.finished.connect(self._on_setup_thread_finished)
-        self._setup_thread.start()
-
-    def _on_setup_progress(self, n, total, label):
-        self._setup_status.setText(f'Computing spectral variants... ({n}/{total}: {label})')
-        if self.bus:
-            self.bus.progress.emit(n, total)
-
-    def _on_setup_finished(self, results: dict, raw_pos_thresholds, unmixed_pos_thresholds):
-        self._setup_token.release()
-        self.controller.autospectral_variants = results
-        # Cached so the comparison and exports reuse these unstained-derived
-        # thresholds instead of recomputing them from whichever stained sample
-        # is loaded; set before the save so they are persisted with this run.
-        self.controller.autospectral_raw_pos_thresholds = raw_pos_thresholds
-        self.controller.autospectral_unmixed_pos_thresholds = unmixed_pos_thresholds
-        self.controller._save_autospectral_variants()
-
-        reference_spectra = self.controller._build_fluor_spectra()
-        fluor_names = [c['label'] for c in self.controller.experiment.process.get('spectral_model', [])
-                       if c['label'] in self.controller.experiment.process.get('profiles', {})]
-        delta_dict = {label: v['delta'] for label, v in results.items()}
-        necessity = calculate_optimize_necessity(
-            reference_spectra, fluor_names, delta_dict,
-            threshold=self._necessity_threshold_spin.value(),
-        )
-
-        meta = {}
-        for label in fluor_names:
-            if label not in results:
-                continue
-            meta[label] = {
-                'optimize_score': necessity['scores_norm'].get(label, 0.0),
-                'optimize_recommended': necessity['optimize_recommended'].get(label, False),
-                'active': necessity['optimize_recommended'].get(label, False),
-            }
-        self.controller.experiment.process['autospectral_variants_meta'] = meta
-        if self.bus:
-            self.bus.autoSaveRequested.emit()
-
-        n_active = sum(1 for m in meta.values() if m['active'])
-        self._setup_status.setText(
-            f'Done. {len(results)}/{len(fluor_names)} fluorophore(s) have computed variants '
-            f'(others fall back to the reference spectrum); {n_active} optimised per cell.'
-        )
-        self._refresh_plot_combo()
-        self._refresh_all_guards()
-        if unmix_method.requested_method(self.controller.experiment.process) == unmix_method.R2:
+    def _on_terms_finished(self, learnt: dict):
+        self._terms_token.release()
+        vt.store_terms(self.controller.experiment.process, self.controller.experiment_dir, learnt)
+        self._last_cmp_state = None
+        self._terms_key = None
+        process = self.controller.experiment.process
+        if (unmix_method.requested_method(process) == unmix_method.M2PG
+                and unmix_method.unmixing_settings(process)['variants']):
             self._method_changed()
+        elif self.bus:
+            self.bus.autoSaveRequested.emit()
+        self._refresh_all_guards()
+        if self.is_active() and self._cmp_run_btn.isEnabled():
+            self._run_comparison()
 
-    def _on_setup_error(self, msg: str):
-        self._setup_token.release()
-        self._setup_status.setText(f'Error: {msg}')
+    def _on_terms_error(self, msg: str):
+        self._terms_token.release()
+        self._terms_status.setText(f'Error: {msg}')
 
-    def _on_setup_thread_finished(self):
-        self._setup_token.release()
-        self._setup_thread = None
-        self._setup_worker = None
-        self._setup_btn.setEnabled(True)
+    def _on_terms_thread_finished(self):
+        self._terms_token.release()
+        self._terms_thread = None
+        self._terms_worker = None
+        self._terms_btn.setEnabled(self._noise_state() is not None)
 
     # ------------------------------------------------------------------
-    # Plot Spectral Variants
+    # Plot Variant Terms
     # ------------------------------------------------------------------
-
-    def _build_plot_section(self, parent_layout):
-        grp = QGroupBox('Plot Spectral Variants')
-        layout = QVBoxLayout(grp)
-
-        row = QHBoxLayout()
-        row.addWidget(QLabel('Fluorophore:'))
-        self._plot_combo = _spin(QComboBox())
-        self._plot_combo.setMinimumWidth(220)
-        self._plot_combo.currentTextChanged.connect(self._draw_selected_variant)
-        row.addWidget(self._plot_combo)
-        row.addStretch()
-        self._plot_status = QLabel('')
-        row.addWidget(self._plot_status)
-        layout.addLayout(row)
-
-        self._variant_plot_axis = BottomAxisVerticalTickLabels()
-        self._variant_plot = pg.PlotWidget(axisItems={'bottom': self._variant_plot_axis})
-        self._variant_plot.setLabel('left', 'Intensity')
-        self._variant_plot.showGrid(x=True, y=True, alpha=0.3)
-        self._variant_plot.setMaximumHeight(440)
-        self._variant_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._variant_plot.setMouseEnabled(x=False, y=False)
-        self._wheel_blocker = WheelBlocker(self)
-        self._variant_plot.viewport().installEventFilter(self._wheel_blocker)
-        layout.addWidget(self._variant_plot)
-
-        parent_layout.addWidget(grp)
 
     def _refresh_plot_combo(self):
         self._plot_combo.blockSignals(True)
         current = self._plot_combo.currentText()
         self._plot_combo.clear()
-        variants = getattr(self.controller, 'autospectral_variants', {}) or {}
-        for label in self._labels_in_major_channel_order(variants.keys()):
+        dyes = (self.controller.experiment.process.get(vt.PROCESS_KEY) or {}).get('dyes') or {}
+        for label in self._labels_in_major_channel_order(dyes.keys()):
             self._plot_combo.addItem(label)
         idx = self._plot_combo.findText(current)
         if idx >= 0:
             self._plot_combo.setCurrentIndex(idx)
+        self._plot_combo.setEnabled(bool(dyes))
         self._plot_combo.blockSignals(False)
-        self._draw_selected_variant()
+        self._draw_selected_term()
 
     def _labels_in_major_channel_order(self, labels) -> list:
         """
@@ -740,115 +600,119 @@ class SpectralVariantsPage(QWidget):
             key=lambda lbl: channel_order.get(gate_channel_by_label.get(lbl) or '', len(channel_order))
         )
 
-    def _draw_selected_variant(self):
-        self._variant_plot.clear()
-        label = self._plot_combo.currentText()
-        variants = getattr(self.controller, 'autospectral_variants', {}) or {}
-        entry = variants.get(label)
-        if entry is None:
-            return
-
-        v_mats = entry['v_mats']
-        profiles = self.controller.experiment.process.get('profiles', {})
-        if profiles.get(label) is None:
-            return
-        reference_vec = np.array(profiles[label])
-
-        n_variants, n_ch = v_mats.shape
-        x = np.arange(n_ch)
-
+    def _set_detector_ticks(self, n_ch: int):
+        """Detector labels under both panels, as the Profiles Viewer: at m + 0.5, thinned to about 80, laser colours."""
         channel_names = fluorescence_channel_names(self.controller)
+        ticks, tick_colors = None, {}
         if channel_names and len(channel_names) == n_ch:
-            display_names = [n.removesuffix('-A') for n in channel_names]
-            ticks = [[(i, dn) for i, dn in enumerate(display_names)], []]
-            self._variant_plot_axis.setTicks(ticks)
+            stride = max(1, round(n_ch / LABEL_DENSITY_TARGET))
+            all_pairs = [(m + 0.5, name.removesuffix('-A')) for m, name in enumerate(channel_names)]
+            ticks = [[(m, label) for m, label in all_pairs if round(m - 0.5) % stride == 0], []]
             db_col = self.controller.experiment.settings['raw'].get('cytometer_db_col')
             if db_col:
                 detector_laser_map = get_detector_laser_map(db_col)
                 tick_colors = {
-                    dn: LASER_LABEL_COLORS[laser]
-                    for dn, name in zip(display_names, channel_names)
-                    if (laser := detector_laser_map.get(name)) in LASER_LABEL_COLORS
+                    label: LASER_LABEL_COLORS[laser]
+                    for _, label in all_pairs
+                    if (laser := detector_laser_map.get(label + '-A')) in LASER_LABEL_COLORS
                 }
-            else:
-                tick_colors = {}
-            self._variant_plot_axis.tick_colors = tick_colors
+        for axis in (self._spectrum_axis, self._term_plot_axis):
+            axis.tick_colors = tick_colors
+            axis.setTicks(ticks)
+
+    def _draw_selected_term(self):
+        """
+        The selected dye's reference spectrum (upper panel) and, per detector,
+        the noise model's SD (yellow) with the learnt term's SD (red) at the
+        99th percentile of the positives in the dye's control (lower panel).
+        Detector m is drawn at m + 0.5, as in the Profiles Viewer.
+        """
+        for panel in (self._spectrum_panel, self._sd_panel):
+            panel.clear()
+        self._legend_layout.clear()
+        self._plot_status.setText('')
+        label = self._plot_combo.currentText()
+        c = self.controller
+        entry = c.experiment.process.get(vt.PROCESS_KEY) or {}
+        desc = (entry.get('dyes') or {}).get(label)
+        names, spectra = gu.fluor_names_and_spectra(c)
+        if desc is None or spectra is None or label not in list(names):
+            return
+        s = np.asarray(spectra, dtype=np.float64)[list(names).index(label)]
+        n = len(s)
+        x = np.arange(n) + 0.5
+        self._set_detector_ticks(n)
+        self._spectrum_panel.plot(x, s, pen=pg.mkPen(color=REFERENCE_COLOR, width=2))
+        self._legend_layout.addWidget(LegendEntry(REFERENCE_COLOR, f'{label} reference spectrum'))
+
+        notes = []
+        a = float(desc.get('dye_q99') or 0.0)
+        state = self._noise_state()
+        if state is not None and a > 0:
+            model = state.model_for(desc.get('particle') == 'beads')
+            sd = np.sqrt(model.variance((a * s)[np.newaxis, :])[0]) / a
+            self._sd_panel.addItem(pg.BarGraphItem(x=x, height=sd, width=NOISE_BAR_WIDTH,
+                                                   brush=pg.mkBrush(NOISE_COLOR), pen=pg.mkPen('k', width=0.5)))
+            self._legend_layout.addWidget(LegendEntry(NOISE_COLOR, 'Detector noise SD'))
+            notes.append(f'SDs at the 99th percentile of the positives in {desc.get("control", "")} '
+                         f'({a:,.0f}).')
+        elif state is None:
+            notes.append('No noise model: the detector noise is not drawn.')
         else:
-            self._variant_plot_axis.setTicks(None)
-            self._variant_plot_axis.tick_colors = {}
+            notes.append('Learn the variant terms again to draw the detector noise.')
 
-        low_alpha_pen = pg.mkPen(color=(200, 80, 80, 110), width=4)
-        for row in v_mats:
-            self._variant_plot.plot(x, np.maximum(row, 0), pen=low_alpha_pen)
-        # Reference drawn last, on top, in blue (reads on light and dark backgrounds).
-        self._variant_plot.plot(x, np.maximum(reference_vec, 0), pen=pg.mkPen(color=(30, 144, 255), width=3))
-
-        self._plot_status.setText(f'{n_variants} variant(s), {entry.get("n_events_used", "?")} event(s) used.')
+        terms = vt.load_terms(c.experiment.process, c.experiment_dir, list(names), n, entry.get('fingerprint'))
+        f = list(names).index(label)
+        if terms is not None and f in terms.fluor_idx:
+            i = terms.fluor_idx.index(f)
+            shapes, var = terms.shapes[i], terms.var[i]
+            term_sd = np.sqrt(np.einsum('ld,l,ld->d', shapes, var, shapes))
+            self._sd_panel.addItem(pg.BarGraphItem(x=x, height=term_sd, width=TERM_BAR_WIDTH,
+                                                   brush=pg.mkBrush(TERM_COLOR), pen=pg.mkPen('k', width=0.5)))
+            self._legend_layout.addWidget(LegendEntry(TERM_COLOR, 'Learnt term SD'))
+            notes.append(f'Term: {len(var)} shape(s), rho_q99 {float(desc.get("rho_q99", 0.0)):.1f}.')
+        else:
+            notes.append(f'No term: {desc.get("reason") or "none learnt"}.')
+        self._spectrum_panel.setXRange(-0.5, n - 0.5, padding=0.02)
+        self._spectrum_panel.setYRange(0, 1)
+        self._plot_status.setText(' '.join(notes))
 
     # ------------------------------------------------------------------
     # Comparison
     # ------------------------------------------------------------------
 
-    def _build_compare_section(self, parent_layout):
-        grp = QGroupBox('Comparison (Current Sample)')
-        layout = QVBoxLayout(grp)
-
-        row = QHBoxLayout()
-        self._cmp_run_btn = QPushButton('Update Plots')
-        self._cmp_run_btn.clicked.connect(self._run_comparison)
-        row.addWidget(self._cmp_run_btn)
-        self._cmp_status = QLabel('')
-        row.addWidget(self._cmp_status)
-        row.addStretch()
-        layout.addLayout(row)
-
-        splitter = QSplitter(Qt.Horizontal)
-        self._plot_af = AfComparisonPlotWidget('Per-cell AF', self.controller, parent=self)
-        self._plot_opt = AfComparisonPlotWidget('Per-cell AF + spectral variants', self.controller,
-                                                parent=self)
-        splitter.addWidget(self._plot_af)
-        splitter.addWidget(self._plot_opt)
-        splitter.setSizes([500, 500])
-        layout.addWidget(splitter)
-
-        for plot, other in ((self._plot_af, self._plot_opt), (self._plot_opt, self._plot_af)):
-            plot.sourceGateChanged.connect(other.set_source_gate)
-            plot.channelChanged.connect(lambda x, y, o=other: self._mirror(o, 'set_channels', x, y))
-            plot.scalingChanged.connect(lambda a, tr, o=other: self._mirror(o, 'set_scaling', a, tr))
-
-        parent_layout.addWidget(grp)
-
-    @staticmethod
-    def _mirror(plot, method: str, *args):
-        """Apply a sibling's channel or scaling change without echoing it back."""
-        plot.blockSignals(True)
-        getattr(plot, method)(*args)
-        plot.blockSignals(False)
+    def _comparison_ready(self) -> bool:
+        return (self._noise_state() is not None and self._current_terms() is not None
+                and (self._noise_aware() or not self._sample_has_af()))
 
     def _refresh_comparison_controls(self):
-        sample_path = getattr(self.controller, 'current_sample_path', None)
-        has_af = self._sample_has_af_profile(sample_path)
-        setup_done = self._setup_done()
-        self._cmp_run_btn.setEnabled(has_af and setup_done and AUTOSPECTRAL_OPT_KERNEL_AVAILABLE)
-        if not setup_done:
-            self._cmp_status.setText('Compute spectral variants first.')
-        elif not has_af:
-            self._cmp_status.setText(
-                'Current sample has no AF profile assigned — see the Autofluorescence page.')
-        else:
+        self._cmp_run_btn.setEnabled(self._comparison_ready())
+        if self._noise_state() is None:
+            self._cmp_status.setText('Model the noise first (Noise page).')
+        elif self._current_terms() is None:
+            self._cmp_status.setText('Learn the variant terms first.')
+        elif not self._comparison_ready():
+            self._cmp_status.setText(NOISE_AWARE_NOTE)
+        elif self._left is None:
             self._cmp_status.setText('')
+        titles = TITLES if self._sample_has_af() else TITLES_NO_AF
+        for r in self._rows:
+            for plot, title in zip(r['plots'], titles):
+                plot._has_af_channels = self._sample_has_af()
+                if plot._title_text != title:
+                    plot._title_text = title
+                    plot._configure_title()
 
     def _clear_comparison_plots(self):
-        self._plot_af.clear()
-        self._plot_opt.clear()
-        self._af_data = None
-        self._opt_data = None
+        for r in self._rows:
+            for plot in r['plots']:
+                plot.clear()
+            r['label'].setText('')
+            r['pair'] = None
+        self._left = None
+        self._right = None
         self._last_cmp_state = None
         self._pending_cmp_state = None
-
-    def _active_labels(self) -> set:
-        meta = self.controller.experiment.process.get('autospectral_variants_meta', {})
-        return {label for label, m in meta.items() if m.get('active')}
 
     def _run_comparison(self):
         if self._cmp_running:
@@ -864,77 +728,35 @@ class SpectralVariantsPage(QWidget):
         if c.transfer_matrix is None:
             self._cmp_status.setText('No unmixing matrix — run spectral process first.')
             return
-
-        af_spectra = c.get_combined_af_spectra_for_sample(c.current_sample_path)
-        if af_spectra is None or af_spectra.shape[0] < 2:
-            self._cmp_status.setText(
-                'No AF profile (or fewer than 2 spectra) assigned to this sample — '
-                'see the Autofluorescence page.'
-            )
+        state = self._noise_state()
+        terms = self._current_terms()
+        if state is None or terms is None or not self._comparison_ready():
+            self._refresh_comparison_controls()
             return
-
-        reference_spectra = c._build_fluor_spectra()
-        if reference_spectra is None:
-            self._cmp_status.setText('Fluorophore profiles unavailable.')
+        profiles = list(c.experiment.samples.get('sample_af_profiles', {}).get(c.current_sample_path, []) or [])
+        try:
+            job, note, key = noise_comparison_job(c, state, profiles, self._comparison_max_events_spin.value())
+        except ValueError as exc:
+            self._cmp_status.setText(str(exc))
             return
-        fluor_names = [ctl['label'] for ctl in c.experiment.process.get('spectral_model', [])
-                       if ctl['label'] in c.experiment.process.get('profiles', {})]
-
-        active_labels = self._active_labels()
-        variants_meta = getattr(c, 'autospectral_variants', {}) or {}
-        envelope = af_envelope_for_profiles(
-            c, c.experiment.samples.get('sample_af_profiles', {}).get(c.current_sample_path, []))
-
-        raw_settings = c.experiment.settings['raw']
-        pnn_raw_full = raw_settings['event_channels_pnn']
-        pnn_raw = raw_settings.get('whitelisted_pnn') or pnn_raw_full
-        fl_ids_raw = [pnn_raw.index(pnn_raw_full[i]) for i in c.filtered_raw_fluorescence_channel_ids]
-        fl_ids_unmixed = np.array(c.experiment.settings['unmixed']['fluorescence_channel_ids'])
-
-        cached_thresholds = getattr(c, 'autospectral_unmixed_pos_thresholds', None)
-        if cached_thresholds is not None and len(cached_thresholds) == reference_spectra.shape[0]:
-            unmixed_pos_thresholds = cached_thresholds
-        else:
-            logger.warning(
-                'Spectral Variants comparison: no cached unstained-derived thresholds '
-                '(compute spectral variants first) — using all-zero thresholds rather than '
-                'recomputing from the loaded (stained) sample.'
-            )
-            unmixed_pos_thresholds = np.zeros(reference_spectra.shape[0])
-
-        state_key = (
-            c.current_sample_path,
-            frozenset(active_labels),
-            bytes(af_spectra.data),
-            None if envelope is None else (np.asarray(envelope['null_var']).tobytes(),
-                                           np.asarray(envelope['mean_rows']).tobytes(),
-                                           None if envelope['spread'] is None else envelope['spread'].tobytes()),
-            self._comparison_max_events_spin.value(),
-            tuple(self._kernel_kwargs().items()),
-        )
-        if state_key == self._last_cmp_state and self._af_data is not None:
-            self._cmp_status.setText(
-                f'No change — redrawing from cached result ({self._af_data.shape[0]:,} events).'
-            )
-            self._initialise_comparison_plots()
+        af = job['af']
+        job['variant_terms'] = terms
+        job['af_bend'] = None if af is None or af.posterior is None else getattr(af.posterior, 'bend', None)
+        state_key = (self._noise_key, key, terms.fingerprint)
+        if state_key == self._last_cmp_state and self._left is not None:
+            self._cmp_status.setText(f'No change — redrawing from cached result ({self._left.shape[0]:,} '
+                                     f'events).{note}')
+            self._initialise_comparison_plots(pick=False)
             return
-
-        self._plot_af.set_status('Computing...')
-        self._plot_opt.set_status('Computing...')
-        self._cmp_status.setText('Running unmixing on current sample...')
-
+        for r in self._rows:
+            for plot in r['plots']:
+                plot.set_status('Computing...')
+        self._cmp_status.setText('Running the noise model on the current sample...')
+        self._cmp_note = note
         self._pending_cmp_state = state_key
         self._cmp_running = True
         self._cmp_thread = QThread()
-        self._cmp_worker = JointComparisonWorker(
-            c.raw_event_data, c.transfer_matrix, fl_ids_raw, fl_ids_unmixed,
-            reference_spectra, fluor_names, af_spectra, variants_meta, active_labels,
-            unmixed_pos_thresholds, c.experiment.process.get('spillover'),
-            self._comparison_max_events_spin.value(), self._kernel_kwargs(),
-            unmixed_pnn=c.experiment.settings['unmixed']['event_channels_pnn'],
-            af_index_map=c.get_af_index_map_for_sample(c.current_sample_path),
-            envelope=envelope,
-        )
+        self._cmp_worker = NoiseComparisonWorker(job)
         self._cmp_worker.moveToThread(self._cmp_thread)
         self._cmp_thread.started.connect(self._cmp_worker.run)
         self._cmp_worker.finished.connect(self._on_comparison_finished)
@@ -945,18 +767,20 @@ class SpectralVariantsPage(QWidget):
         self._cmp_thread.finished.connect(self._on_cmp_thread_finished)
         self._cmp_thread.start()
 
-    def _on_comparison_finished(self, _ols_data, af_data, opt_data):
-        self._af_data = af_data
-        self._opt_data = opt_data
+    def _on_comparison_finished(self, left, right):
+        self._left = left
+        self._right = right
         self._last_cmp_state = self._pending_cmp_state
-        self._cmp_status.setText(f'Done. {af_data.shape[0]:,} events.')
-        self._plot_af.set_status('')
-        self._plot_opt.set_status('')
-        self._initialise_comparison_plots()
+        self._cmp_status.setText(f'Done. {left.shape[0]:,} events.{self._cmp_note}')
+        for r in self._rows:
+            for plot in r['plots']:
+                plot.set_status('')
+        self._initialise_comparison_plots(pick=True)
 
     def _on_comparison_error(self, msg: str):
-        self._plot_af.set_status('Error')
-        self._plot_opt.set_status('Error')
+        for r in self._rows:
+            for plot in r['plots']:
+                plot.set_status('Error')
         self._cmp_status.setText(f'Error: {msg}')
         logger.error(f'Spectral Variants comparison error: {msg}')
 
@@ -965,43 +789,72 @@ class SpectralVariantsPage(QWidget):
         self._cmp_thread = None
         self._cmp_worker = None
 
-    def _initialise_comparison_plots(self):
-        """Feed both plots; default channels are the pair that changes most.
-        Existing channel, scaling and gate choices are kept."""
-        if self._af_data is None or self._opt_data is None:
-            return
+    def _pick_pairs(self) -> None:
+        """The improvement and trade-off pairs of the current result, with their row captions."""
         c = self.controller
-        pnn = c.experiment.settings['unmixed'].get('event_channels_pnn', [])
-        fl_ids = c.experiment.settings['unmixed'].get('fluorescence_channel_ids', [])
-        if not pnn or not fl_ids or len(fl_ids) < 2:
-            return
-        fl_names = [pnn[i] for i in fl_ids]
-        ch_x, ch_y = fl_names[0], fl_names[1]
-        try:
-            picked = pick_most_affected_channels(self._af_data, self._opt_data, pnn, fl_names)
-            if picked is not None:
-                ch_x, ch_y = picked
-        except Exception as e:
-            logger.debug(f'Spectral Variants comparison: channel auto-pick failed: {e}')
-        if self._plot_af._channel_x in fl_names and self._plot_af._channel_y in fl_names:
-            ch_x, ch_y = self._plot_af._channel_x, self._plot_af._channel_y
+        names, _spectra = gu.fluor_names_and_spectra(c)
+        names = list(names)
+        fl_cols = list(c.experiment.settings['unmixed']['fluorescence_channel_ids'])
+        terms = self._current_terms()
+        pairs = [] if terms is None else term_pairs(self._left, self._right, fl_cols, terms)
+        improved = [p for p in pairs if max(p[1], p[2]) < 1.0]
+        widened = [p for p in pairs if min(p[1], p[2]) > TRADEOFF_RATIO]
+        best = min(improved, key=lambda p: max(p[1], p[2]), default=None)
+        worst = max(widened, key=lambda p: min(p[1], p[2]), default=None)
+        captions = (
+            ('Largest improvement: {d} → {t}, spread ×{r:.2f} (halves ×{h1:.2f}, ×{h2:.2f}) in {n:,} events '
+             'where {d}\'s term acts.',
+             f'No improvement that both halves of the events agree on (at least {MIN_PAIR_EVENTS} events where '
+             'a term acts).'),
+            ('Largest trade-off: {d} → {t}, spread ×{r:.2f} (halves ×{h1:.2f}, ×{h2:.2f}) in {n:,} events '
+             'where {d}\'s term acts.',
+             f'No trade-off: no fluorophore is more than {TRADEOFF_RATIO - 1:.0%} wider in both halves of the '
+             'events where a term acts.'),
+        )
+        for r, pick, (found, none) in zip(self._rows, (best, worst), captions):
+            if pick is None:
+                r['pair'] = None
+                r['label'].setText(none)
+            else:
+                ratio, h1, h2, f, t, n = pick
+                r['pair'] = (fl_cols[f], fl_cols[t])
+                r['label'].setText(found.format(d=names[f], t=names[t], r=ratio, h1=h1, h2=h2, n=n))
+            r['splitter'].setVisible(r['pair'] is not None)
 
-        for plot, data in ((self._plot_af, self._af_data), (self._plot_opt, self._opt_data)):
-            kept = {}
-            for ch in (plot._channel_x, plot._channel_y):
-                if ch and ch in plot._transformations:
-                    tr = plot._transformations[ch]
-                    kept[ch] = (tr.id, tr.limits, tr.logicle_w, tr.logicle_a)
-            plot.set_event_data(data)
-            plot.initialise_from_controller(ch_x, ch_y)
-            for ch, (tid, limits, lw, la) in kept.items():
-                if ch in plot._transformations:
-                    tr = plot._transformations[ch]
-                    tr.logicle_w = lw
-                    tr.logicle_a = la
-                    tr.set_transform(tid, limits)
-            plot._configure_axes()
-            plot.redraw()
+    def _initialise_comparison_plots(self, pick: bool):
+        """
+        Feed each row's plots: the fluorophore on x and the dye on y of the
+        row's pair. A new result picks the pairs again; a redraw keeps the
+        channel, scaling and gate choices.
+        """
+        if self._left is None or self._right is None:
+            return
+        if pick:
+            self._pick_pairs()
+        pnn = self.controller.experiment.settings['unmixed'].get('event_channels_pnn', [])
+        for r in self._rows:
+            if r['pair'] is None:
+                continue
+            ch_x, ch_y = pnn[r['pair'][1]], pnn[r['pair'][0]]
+            left_plot = r['plots'][0]
+            if not pick and left_plot._channel_x in pnn and left_plot._channel_y in pnn:
+                ch_x, ch_y = left_plot._channel_x, left_plot._channel_y
+            for plot, data in zip(r['plots'], (self._left, self._right)):
+                kept = {}
+                for ch in (plot._channel_x, plot._channel_y):
+                    if ch and ch in plot._transformations:
+                        tr = plot._transformations[ch]
+                        kept[ch] = (tr.id, tr.limits, tr.logicle_w, tr.logicle_a)
+                plot.set_event_data(data)
+                plot.initialise_from_controller(ch_x, ch_y)
+                for ch, (tid, limits, lw, la) in kept.items():
+                    if ch in plot._transformations:
+                        tr = plot._transformations[ch]
+                        tr.logicle_w = lw
+                        tr.logicle_a = la
+                        tr.set_transform(tid, limits)
+                plot._configure_axes()
+                plot.redraw()
 
     # ------------------------------------------------------------------
     # Bus slots
@@ -1010,7 +863,6 @@ class SpectralVariantsPage(QWidget):
     def on_activated(self):
         """The page came on screen: refresh it and bring the comparison up to date."""
         self._refresh_all_guards()
-        self._refresh_plot_combo()
         if self._cmp_run_btn.isEnabled():
             QTimer.singleShot(0, self._run_comparison)
 
@@ -1022,6 +874,8 @@ class SpectralVariantsPage(QWidget):
         QTimer.singleShot(0, self._on_sample_loaded_deferred)
 
     def _on_sample_loaded_deferred(self):
+        if not self._available():
+            return
         self._refresh_comparison_controls()
         if not self.is_active():
             self._clear_comparison_plots()
@@ -1030,5 +884,4 @@ class SpectralVariantsPage(QWidget):
             self._run_comparison()
 
     def _on_process_refreshed(self):
-        self._load_kernel_settings()
         self._refresh_all_guards()

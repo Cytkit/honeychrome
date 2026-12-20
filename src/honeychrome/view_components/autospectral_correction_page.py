@@ -15,7 +15,7 @@ Sections
    unmixed with the corrected spectra, and which raw subfolders' samples.
 3  Results: per group, the spectral change heatmap, before/after traces and
    the table of changed fluorophores with their Active ticks.
-4  Comparison: the current sample, whichever it is, with the base spectra
+4  Comparison: the current sample, whichever it is, with the controls spectra
    and with the corrected spectra it takes, both by the experiment's method.
 
 The numerics live in controller_components/fix_my_unmix.py and the
@@ -43,7 +43,7 @@ from honeychrome.controller_components.functions import resolve_base_gate
 from honeychrome.controller_components.job_gate import acquire_job, guard_while_busy, wait_if_busy
 from honeychrome.controller_components.gls_unmix import fluor_names_and_spectra, noise_in_use, spectra_fingerprint
 from honeychrome.controller_components.particle_type import scatter_ceilings, scatter_channel_pair
-from honeychrome.controller_components.sample_loader import af_profile_names, resolve_af_for_profiles
+from honeychrome.controller_components.sample_loader import resolve_af_for_profiles
 from honeychrome.controller_components.spread_model import raw_layout, spread_is_current
 from honeychrome.view_components.autospectral_tab import (
     TAB_NAME, AfComparisonPlotWidget, pick_most_affected_channels,
@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 COMPARISON_EVENTS = 30_000
 SHOW_ADVANCED_SETTING = 'autospectral_correction_show_advanced'
 TABLE_HEADERS = ['Active', 'Fluorophore', 'Change (deg)', 'Phase one (deg)', 'Phase two', 'Events']
-COL_BASE = (80, 200, 80)          # green: base spectrum
+COL_BASE = (80, 200, 80)          # green: controls (base) spectrum
 COL_CORRECTED = (160, 50, 220)    # purple: corrected spectrum
 LABEL_DENSITY_TARGET = 80
 GROUP_TABLE_MAX_HEIGHT = 200
@@ -106,7 +106,7 @@ class FixUnmixWorker(QObject):
 
 
 class CorrectionComparisonWorker(QObject):
-    """The comparison pair: the experiment's method with the base and with the corrected spectra."""
+    """The comparison pair: the experiment's method with the controls' and with the corrected spectra."""
     finished = Signal(object, object)
     error = Signal(str)
 
@@ -187,6 +187,8 @@ class SpectralCorrectionPage(QWidget):
         self._loading = False
         self._param_widgets = {}
         self._group_combos = {}
+        # {sample path: reason} of the chosen samples that block Fix Unmix (sc.af_problems)
+        self._af_problems = {}
 
         self._build_ui()
 
@@ -266,6 +268,25 @@ class SpectralCorrectionPage(QWidget):
         layout.addLayout(include_row)
 
         layout.addWidget(QLabel('Fully stained samples:'))
+        row = QHBoxLayout()
+        select_all_btn = QPushButton('Select all')
+        select_all_btn.setToolTip('Tick every listed sample.')
+        select_all_btn.clicked.connect(lambda: self._tick_samples(None, True))
+        row.addWidget(select_all_btn)
+        deselect_all_btn = QPushButton('Deselect all')
+        deselect_all_btn.setToolTip('Untick every listed sample.')
+        deselect_all_btn.clicked.connect(lambda: self._tick_samples(None, False))
+        row.addWidget(deselect_all_btn)
+        row.addWidget(QLabel('Folder:'))
+        self._folder_combo = _spin(QComboBox())
+        self._folder_combo.setToolTip('The raw subfolders (groups) of the listed samples.')
+        row.addWidget(self._folder_combo, stretch=1)
+        self._select_folder_btn = QPushButton('Select folder')
+        self._select_folder_btn.setToolTip('Tick every listed sample of the chosen folder, keeping the other ticks.')
+        self._select_folder_btn.clicked.connect(
+            lambda: self._tick_samples(self._folder_combo.currentData(), True))
+        row.addWidget(self._select_folder_btn)
+        layout.addLayout(row)
         self._sample_list = QListWidget()
         self._sample_list.setSelectionMode(QAbstractItemView.NoSelection)
         self._sample_list.setMinimumHeight(120)
@@ -358,7 +379,7 @@ class SpectralCorrectionPage(QWidget):
         self._apply_list.setSelectionMode(QAbstractItemView.NoSelection)
         self._apply_list.setMaximumHeight(100)
         self._apply_list.setToolTip('Raw subfolders whose fully stained samples are unmixed with the corrected '
-                                    'spectra; the samples of an unticked subfolder keep the base spectra.')
+                                    'spectra; the samples of an unticked subfolder keep the controls spectra.')
         self._apply_list.itemChanged.connect(self._on_apply_to_changed)
         layout.addWidget(self._apply_list)
         # corrections decide the unmixing: not changed under a running job
@@ -461,7 +482,7 @@ class SpectralCorrectionPage(QWidget):
         self._trace_combo.setMinimumWidth(200)
         self._trace_combo.currentIndexChanged.connect(self._draw_traces)
         row.addWidget(self._trace_combo)
-        for color, text in ((COL_BASE, 'Base spectrum'), (COL_CORRECTED, 'Corrected spectrum')):
+        for color, text in ((COL_BASE, 'Control-derived spectrum'), (COL_CORRECTED, 'Corrected spectrum')):
             r, g, b = color
             swatch = QLabel()
             swatch.setFixedSize(14, 14)
@@ -583,12 +604,12 @@ class SpectralCorrectionPage(QWidget):
         self._refresh_results()
 
     def _clear_if_stale(self, unmix_again: bool = True):
-        """Drop spectral corrections made on earlier base spectra. unmix_again is False
+        """Drop spectral corrections made on earlier controls spectra. unmix_again is False
         after a spectral process refresh, which has just unmixed the displayed sample
         without them (corrections on earlier spectra are never applied)."""
         names, spectra = fluor_names_and_spectra(self.controller)
         if sc.clear_if_stale(self._process(), names, spectra):
-            self._fix_status.setText('The base spectra have changed since Fix Unmix was run, so the spectral '
+            self._fix_status.setText('The controls spectra have changed since Fix Unmix was run, so the spectral '
                                      'corrections were cleared. Run Fix Unmix again.')
             self._method_changed(unmix_again)
 
@@ -629,7 +650,40 @@ class SpectralCorrectionPage(QWidget):
             self._sample_list.addItem(item)
         self._sample_list.blockSignals(False)
         self._loading = was_loading
+        self._refresh_folder_combo()
         self._refresh_group_table()
+
+    def _refresh_folder_combo(self):
+        """Offer the raw subfolders of the listed samples, keeping the current choice."""
+        current = self._folder_combo.currentData()
+        folders = []
+        for i in range(self._sample_list.count()):
+            folders.append(sc.group_of(self._sample_list.item(i).data(Qt.UserRole)))
+        folders = list(dict.fromkeys(folders))
+        self._folder_combo.blockSignals(True)
+        self._folder_combo.clear()
+        for folder in folders:
+            self._folder_combo.addItem(folder, folder)
+        self._folder_combo.setCurrentIndex(max(self._folder_combo.findData(current), 0))
+        self._folder_combo.blockSignals(False)
+        self._select_folder_btn.setEnabled(bool(folders))
+
+    def _tick_samples(self, folder: str | None, checked: bool):
+        """Tick (or untick) the listed samples of one raw subfolder, or every listed
+        sample when folder is None; the others keep their ticks."""
+        state = Qt.Checked if checked else Qt.Unchecked
+        changed = False
+        self._sample_list.blockSignals(True)
+        for i in range(self._sample_list.count()):
+            item = self._sample_list.item(i)
+            if folder is not None and sc.group_of(item.data(Qt.UserRole)) != folder:
+                continue
+            if item.checkState() != state:
+                item.setCheckState(state)
+                changed = True
+        self._sample_list.blockSignals(False)
+        if changed:
+            self._on_sample_ticked(None)
 
     def _refresh_group_table(self):
         groups = self._groups()
@@ -657,7 +711,7 @@ class SpectralCorrectionPage(QWidget):
         rows_height = sum(self._group_table.rowHeight(r) for r in range(self._group_table.rowCount()))
         self._group_table.setFixedHeight(min(GROUP_TABLE_MAX_HEIGHT, self._group_table.horizontalHeader().height()
                                              + rows_height + 2 * self._group_table.frameWidth() + 2))
-        self._fix_btn.setEnabled(bool(groups) and self._fix_thread is None and self._match_thread is None)
+        self._refresh_summary()
 
     def _refresh_fixed(self, fixed):
         names, _spectra = fluor_names_and_spectra(self.controller)
@@ -734,6 +788,7 @@ class SpectralCorrectionPage(QWidget):
         if self._loading or not self._available():
             return
         self._save_setup()
+        self._refresh_summary()
 
     def _on_per_group_toggled(self, _checked: bool):
         if self._loading or not self._available():
@@ -776,10 +831,17 @@ class SpectralCorrectionPage(QWidget):
         process = self._process()
         names, spectra = fluor_names_and_spectra(c)
         selected = self._selected_samples()
-        with_af = sum(bool(af_profile_names(c, p)) for p in selected)
+        unstained = list((self._resolved_unstained() or {}).values())
+        self._af_problems = sc.af_problems(c, selected, unstained)
+        self._set_running(self._busy())
         n_profiles = len(process.get('af_profiles') or {})
-        lines = [f'<b>AF profiles:</b> {n_profiles} stored; {with_af} of {len(selected)} chosen samples have '
-                 f'AF profiles assigned (the others are unmixed without AF).']
+        if self._af_problems:
+            lines = [f'<span style="color:#cc6600"><b>AF profiles:</b> {n_profiles} stored. Fix Unmix needs AF '
+                     'profiles for every cell sample: '
+                     f'{sc.af_problem_text(c.experiment.samples, self._af_problems)}. '
+                     'Assign them on the Autofluorescence page.</span>']
+        else:
+            lines = [f'<b>AF profiles:</b> {n_profiles} stored; every chosen cell sample has its AF profiles.']
         if spectra is not None and spread_is_current(process.get('af_spread'), names, spectra):
             lines.append('<b>Spillover spread:</b> current; it widens the positivity boundaries.')
         else:
@@ -888,7 +950,7 @@ class SpectralCorrectionPage(QWidget):
             token.release()
 
     def _set_running(self, running: bool):
-        self._fix_btn.setEnabled(not running and bool(self._groups()))
+        self._fix_btn.setEnabled(not running and bool(self._groups()) and not self._af_problems)
         self._match_btn.setEnabled(not running)
 
     def _run_match(self, then_fix: bool):
@@ -1129,7 +1191,7 @@ class SpectralCorrectionPage(QWidget):
         return list(raw_layout(self.controller)['detectors'])
 
     def _group_change(self, group: str) -> tuple:
-        """(labels, change rows) of a group's corrected fluorophores: corrected minus base spectrum."""
+        """(labels, change rows) of a group's corrected fluorophores: corrected minus controls spectrum."""
         names, spectra = fluor_names_and_spectra(self.controller)
         entry = self._entry()
         corrected = sc.group_spectra(entry, group, names, spectra)
@@ -1171,7 +1233,7 @@ class SpectralCorrectionPage(QWidget):
         stride = max(1, round(len(detectors) / LABEL_DENSITY_TARGET))
         ticks = list(range(0, len(detectors), stride))
         ax.set_xticks(ticks, [detectors[i] for i in ticks], rotation=90, fontsize=6)
-        fig.colorbar(im, ax=ax, label='Corrected − base (normalised)')
+        fig.colorbar(im, ax=ax, label='Corrected − controls (normalised)')
         canvas = scrollable_canvas_class()(fig)
         canvas.setMinimumHeight(int(120 + 22 * len(labels)))
         self._heatmap_layout.addWidget(canvas)

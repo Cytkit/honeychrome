@@ -198,6 +198,30 @@ def is_bead_sample(samples: dict, path: str, name: str | None = None) -> bool:
     return is_bead_name(path, name)
 
 
+def control_tube_path(samples: dict, control: dict) -> str | None:
+    """Path of a single-stain control's own tube, as keyed in
+    samples['all_samples'] (relative to the experiment folder).
+
+    The control's stored sample_path decides when it names a sample with the
+    control's sample name. It may be absolute and from another location of
+    the experiment folder, so it is matched on its trailing path parts.
+    Otherwise the sample name decides, when exactly one sample has it. None
+    when neither identifies one sample, so tubes sharing a name are never
+    confused with each other."""
+    all_samples = samples.get('all_samples', {})
+    name = control.get('sample_name')
+    if not name:
+        return None
+    named = [path for path, sample_name in all_samples.items() if sample_name == name]
+    stored = str(control.get('sample_path') or '').replace('\\', '/')
+    if stored:
+        hits = [path for path in named
+                if stored == path.replace('\\', '/') or stored.endswith('/' + path.replace('\\', '/'))]
+        if hits:
+            return max(hits, key=len)
+    return named[0] if len(named) == 1 else None
+
+
 def sample_scatter_core(abs_path, pair, ceilings) -> tuple[float, list] | None:
     from honeychrome.controller_components.fcs_preview import load_fcs_preview
     try:

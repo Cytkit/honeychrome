@@ -689,8 +689,9 @@ def test_plausibility_box_keeps_a_real_correction():
 
 def test_plausibility_box_limits_coexpression_booked_into_empty_detectors():
     truth, names, unstained, stained = coexpressed_experiment()
-    # the default leakage rule alone already blocks these changes; a looser one isolates the box
-    loose = dict(max_iter=6, leakage_margin=0.05)
+    # the default leakage rule, proportion check and co-expression gate each block these changes already;
+    # without them the box is on its own
+    loose = dict(max_iter=6, leakage_margin=0.05, proportion_check=False, coexpression_gate=False)
     base = run(truth, names, unstained, stained, fmc.FixSettings(plausibility_ratio=0.0, **loose), truth=truth)
     boxed = run(truth, names, unstained, stained, fmc.FixSettings(**loose), truth=truth)
     for dye in ('Dye 0', 'Dye 6'):
@@ -704,8 +705,10 @@ def test_plausibility_box_limits_coexpression_booked_into_empty_detectors():
 
 def test_shared_direction_shrinks_coexpression():
     truth, names, unstained, stained = coexpressed_experiment()
-    # the default leakage rule alone already blocks these changes; a looser one isolates the shrinkage
-    off = dict(max_iter=6, plausibility_ratio=0.0, leakage_margin=0.05)
+    # the default leakage rule, proportion check and co-expression gate each block these changes already;
+    # without them the shrinkage is on its own
+    off = dict(max_iter=6, plausibility_ratio=0.0, leakage_margin=0.05, proportion_check=False,
+               coexpression_gate=False)
     base = run(truth, names, unstained, stained, fmc.FixSettings(**off), truth=truth)
     shared = run(truth, names, unstained, stained, fmc.FixSettings(shared_direction=True, **off), truth=truth)
     b = {r['fluorophore']: r['deg_after'] for r in base.recovery}
@@ -787,12 +790,14 @@ def test_settled_and_disagreement_settings_are_validated(bad):
 
 def test_lower_boundary_keeps_its_own_quantile():
     # with the lower boundary at the unstained 5th percentile, about 5% of a correctly unmixed population lies
-    # below it, the hypernegative check takes the trust of the true coefficient, and the error stays
+    # below it, the hypernegative check by fixed shares takes the trust of the true coefficient, and the error
+    # stays (the weight does not read the lower boundary)
     truth, wrong, names, unstained, stained, _ab = experiment()
     rec = {}
     for lower in (0.99, 0.95):
         res = run(wrong, names, unstained, stained, fmc.FixSettings(unstained_threshold=0.95,
-                                                                    lower_unstained_threshold=lower), truth=truth)
+                                                                    lower_unstained_threshold=lower,
+                                                                    hypernegative_rule='after'), truth=truth)
         rec[lower] = {r['fluorophore']: r for r in res.recovery}['Dye 4']
     assert rec[0.99]['deg_after'] < 0.2 * rec[0.99]['deg_start']
     assert rec[0.95]['deg_after'] > 0.5 * rec[0.95]['deg_start']
@@ -916,3 +921,388 @@ def test_leakage_and_tandem_settings_are_validated(bad):
     truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
     with pytest.raises(ValueError):
         run(wrong, names, unstained, stained, fmc.FixSettings(**bad))
+
+
+# ---------------------------------------------------------------------------
+# Line start, restricted residual gate and the free tandem coefficient
+# ---------------------------------------------------------------------------
+
+def test_line_through_events_tells_an_error_from_a_marker_on_some_cells():
+    rng = np.random.default_rng(5)
+    n = 4000
+    x = rng.lognormal(np.log(20_000), 0.8, n)
+    sd = np.full(n, 300.0)
+    slope, on_line, at_zero = fmc.line_through_events(x, 0.2 * x + rng.normal(0.0, 300.0, n), sd, 2.0)
+    assert abs(slope - 0.2) < 0.01 and on_line > 0.9 and at_zero < 0.05
+    marker = np.where(rng.random(n) < 0.4, rng.lognormal(np.log(8000), 0.8, n), 0.0)
+    slope, on_line, at_zero = fmc.line_through_events(x, marker + rng.normal(0.0, 300.0, n), sd, 2.0)
+    assert abs(slope) < 0.01 and at_zero > 0.5
+
+
+def test_majority_line_reads_its_width_from_the_cells_and_refuses_a_marker():
+    rng = np.random.default_rng(11)
+    n = 3000
+    x = rng.lognormal(np.log(150_000), 0.5, n)
+    sd = np.full(n, 1500.0)
+    intact = rng.random(n) < 0.06                           # cells whose tandem has not broken down
+    y = np.where(intact, 0.0, rng.normal(0.29, 0.024, n)) * x + rng.normal(0.0, 1500.0, n)
+    slope, width, share = fmc.majority_line(x, y, sd, 2.0)
+    assert abs(slope - 0.29) < 0.02 and 0.015 < width < 0.04 and 0.85 < share < 0.96
+    # the expected noise alone puts far fewer of the same cells on the line
+    assert fmc.line_through_events(x, y, sd, 2.0)[1] < 0.6
+    marker = rng.lognormal(np.log(40_000), 0.8, n) + rng.normal(0.0, 1500.0, n)
+    assert fmc.majority_line(x, marker, sd, 2.0)[1] > 0.05
+
+
+def test_a_free_coefficient_is_outside_the_plausibility_projection():
+    spectra, _names = panel()
+    allow = fmc.plausible_change(spectra, 1.0, 0.01)
+    spill = np.eye(len(spectra))
+    spill[0, 3] = 0.2                                       # the same excess the projection takes back out
+    out, share = fmc._plausible_project(spill, spectra, spectra, allow, free={0: 3})
+    assert share[0] == 0 and np.allclose(out, spill)
+
+
+def test_restricted_residual_gate_passes_a_real_correction_and_logs_its_change():
+    truth, wrong, names, unstained, stained, _ab = experiment()
+    res = run(wrong, names, unstained, stained, fmc.FixSettings(residual_gate='restricted'), truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    entry = next(r for r in res.signature_log if r['fluorophore'] == 'Dye 4')
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    assert entry['restricted_change'] < 0 and entry['restricted_z'] < -3.0
+
+
+@pytest.mark.parametrize('bad', [dict(line_start='always'), dict(line_band=0.0), dict(line_min_share=0.0),
+                                 dict(restricted_folds=1), dict(restricted_min_z=-1.0), dict(line_backoff=(0.5, 1.5)),
+                                 dict(af_exclude=-1), dict(tandem_majority=1.5), dict(tandem_majority_width=0.0),
+                                 dict(coexpression_min_amount=0.0), dict(tandem_majority_clear=-1.0)])
+def test_line_and_restricted_settings_are_validated(bad):
+    truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
+    with pytest.raises(ValueError):
+        run(wrong, names, unstained, stained, fmc.FixSettings(**bad))
+
+
+def test_tail_weight_allows_the_share_spread_gives_and_falls_with_an_overcorrection():
+    z = np.random.default_rng(3).standard_normal(4000)
+    start = float(np.mean(z < -2.0))
+    assert fmc.tail_weight(z, start, 2.0, 2.0, 5.0, 0.005)[0] == 1.0
+    assert fmc.tail_weight(z - 0.05, start, 2.0, 2.0, 5.0, 0.005)[0] == 1.0
+    weight, share = fmc.tail_weight(z - 1.0, start, 2.0, 2.0, 5.0, 0.005)
+    assert weight == 0.0 and share > 0.1
+    # every cell reading positive before (an error) leaves the right coefficient its normal share
+    assert fmc.tail_weight(z, 0.0, 2.0, 2.0, 5.0, 0.005)[0] == 1.0
+    assert fmc.tail_weight(z - 1.0, 0.0, 2.0, 2.0, 5.0, 0.005)[0] == 0.0
+    # cells positive for the channel do not hide the negative ones' tail
+    mixed = np.concatenate([z, 8.0 + z])
+    assert fmc.tail_weight(mixed - 1.0, float(np.mean(mixed < -2.0)), 2.0, 2.0, 5.0, 0.005)[0] == 0.0
+    # few events allow a larger excess
+    assert fmc.tail_weight(z[:100] - 0.3, start, 2.0, 2.0, 5.0, 0.005)[0] > \
+        fmc.tail_weight(z - 0.3, start, 2.0, 2.0, 5.0, 0.005)[0]
+
+
+def test_weight_rule_and_coexpression_gate_keep_a_real_correction():
+    truth, wrong, names, unstained, stained, _ab = experiment()
+    res = run(wrong, names, unstained, stained,
+              fmc.FixSettings(hypernegative_rule='weight', coexpression_gate=True), truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    entry = next(r for r in res.signature_log if r['fluorophore'] == 'Dye 4')
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    assert entry['coexpressed'] == ''
+
+
+@pytest.mark.parametrize('bad', [dict(hypernegative_rule='soft'), dict(hypernegative_k=0.0),
+                                 dict(hypernegative_low=5.0), dict(hypernegative_floor=0.0)])
+def test_hypernegative_weight_settings_are_validated(bad):
+    truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
+    with pytest.raises(ValueError):
+        run(wrong, names, unstained, stained, fmc.FixSettings(**bad))
+
+
+def test_pair_sd_adds_the_line_and_the_square_of_brightness():
+    sd = fmc.pair_sd(np.array([-5.0, 0.0, 10.0, 100.0]), 4.0, 0.5, 0.01)
+    assert np.allclose(sd, np.sqrt([4.0, 4.0, 4.0 + 5.0 + 1.0, 4.0 + 50.0 + 100.0]))
+
+
+def test_proportion_check_keeps_a_lean_every_cell_shares():
+    truth, wrong, names, unstained, stained, _ab = experiment()
+    res = run(wrong, names, unstained, stained,
+              fmc.FixSettings(hypernegative_rule='weight', coexpression_gate=True, proportion_check=True), truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+
+
+# ---------------------------------------------------------------------------
+# Stable draws, the lasso's selection share and the eligibility ramp
+# ---------------------------------------------------------------------------
+
+def test_stable_subsample_changes_by_one_member_when_the_set_does():
+    priority = np.random.default_rng(5).random(1000)
+    members = np.arange(0, 1000, 2)
+    full = fmc.stable_subsample(members, 100, priority, key=3)
+    assert full.size == 100 and np.all(np.diff(full) > 0) and np.all(np.isin(full, members))
+    less = fmc.stable_subsample(members[members != full[40]], 100, priority, key=3)
+    assert np.setdiff1d(full, less).tolist() == [full[40]] and np.setdiff1d(less, full).size == 1
+    assert np.intersect1d(full, fmc.stable_subsample(members, 100, priority, key=4)).size < 60
+    assert np.array_equal(fmc.stable_subsample(members, 600, priority), members)
+    parts = fmc.stable_parts(priority, 5, key=2)
+    assert set(parts.tolist()) == {0, 1, 2, 3, 4}
+    assert np.array_equal(parts[members], fmc.stable_parts(priority[members], 5, key=2))
+
+
+def test_cut_ramp_is_half_at_the_cut_and_flat_beyond_its_ends():
+    assert fmc.cut_ramp(1.0, 2.0, 0.5, 2.0) == 0.0 and fmc.cut_ramp(4.0, 2.0, 0.5, 2.0) == 1.0
+    assert fmc.cut_ramp(2.0, 2.0, 0.5, 2.0) == pytest.approx(0.5)
+    assert 0.0 < fmc.cut_ramp(1.5, 2.0, 0.5, 2.0) < 0.5 < fmc.cut_ramp(3.0, 2.0, 0.5, 2.0) < 1.0
+    assert fmc.cut_ramp(np.nan, 2.0, 0.5, 2.0) == 0.0 and fmc.cut_ramp(-1.0, 2.0, 0.5, 2.0) == 0.0
+    assert fmc.cut_ramp(1.0, 0.0, 0.5, 2.0) == 1.0 and fmc.cut_ramp(0.0, 0.0, 0.5, 2.0) == 0.0
+
+
+def test_glasso_share_is_full_for_the_true_source_and_keeps_the_chosen_fit():
+    rng = np.random.default_rng(14)
+    n = 6000
+    X = rng.normal(0, 1000, (n, 6))
+    X[:, 2] = 0.7 * X[:, 1] + rng.normal(0, 300, n)
+    y = 0.08 * X[:, 1] + rng.normal(0, 50, n)
+    beta, lam = fmc.glasso_row(X, y, fmc.FixSettings())
+    shared, lam_shared, share = fmc.glasso_row(X, y, fmc.FixSettings(), with_share=True)
+    assert lam_shared == lam and share[1] == 1.0
+    assert np.all((share >= 0) & (share <= 1))
+    chosen = beta != 0
+    assert np.array_equal(shared[chosen], beta[chosen])
+    assert np.all((shared != 0) == (share > 0))
+
+
+@pytest.mark.parametrize('options', [dict(stable_draws=True), dict(glasso_share=True), dict(eligibility_ramp=True),
+                                     dict(hypernegative_graded=True),
+                                     dict(stable_draws=True, glasso_share=True, eligibility_ramp=True,
+                                          hypernegative_graded=True)])
+def test_graded_options_recover_the_injected_error_and_repeat(options):
+    truth, wrong, names, unstained, stained, _ab = experiment(n=30_000)
+    s = fmc.FixSettings(**options)
+    res = run(wrong, names, unstained, stained, s, truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    assert all(r['deg_after'] < 0.5 for r in res.recovery if r['fluorophore'] != 'Dye 4')
+    assert np.array_equal(run(wrong, names, unstained, stained, s).spectra, res.spectra)
+    logged = [r for r in res.coefficient_log if not r['not_eligible']]
+    if options.get('glasso_share'):
+        assert all(0.0 <= r['glasso_share'] <= 1.0 for r in logged if np.isfinite(r['glasso_share']))
+    if options.get('eligibility_ramp'):
+        assert all(0.0 < r['eligibility'] <= 1.0 for r in logged if np.isfinite(r['eligibility']))
+    if options.get('hypernegative_graded'):
+        assert all(r['trust'] <= r['hypernegative_part'] + 1e-12 for r in logged)
+
+
+def test_eligibility_ramp_ends_are_validated():
+    truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
+    with pytest.raises(ValueError):
+        run(wrong, names, unstained, stained, fmc.FixSettings(eligibility_low=2.0, eligibility_high=1.0))
+
+
+def test_residual_ramp_scales_the_step_where_the_gate_is_lifted():
+    truth, wrong, names, unstained, stained, _ab = experiment(n=30_000)
+    lifted = dict(fmc.GATES_LIFTED)
+    ramped = fmc.FixSettings(**{**lifted, 'residual_ramp': True})
+    res = run(wrong, names, unstained, stained, ramped, truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    assert rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    steps = [e['residual_step'] for e in res.signature_log if np.isfinite(e['residual_step'])]
+    assert steps and all(0.0 <= step <= 1.0 for step in steps)
+    held = run(truth, names, unstained, stained, ramped)
+    free = run(truth, names, unstained, stained, fmc.FixSettings(**lifted))
+    assert fmc.row_angle(truth, held.spectra).sum() <= fmc.row_angle(truth, free.spectra).sum()
+    gated = run(wrong, names, unstained, stained, fmc.FixSettings(residual_ramp=True))
+    assert all(np.isnan(e['residual_step']) for e in gated.signature_log)
+    assert np.array_equal(gated.spectra, run(wrong, names, unstained, stained).spectra)
+
+
+# ---------------------------------------------------------------------------
+# The plausibility ramp, and the candidates' checks and the joint lasso in the kernel
+# ---------------------------------------------------------------------------
+
+def test_clip_to_plausible_ramp_grades_the_edge_of_the_box():
+    reference = np.array([1.0, 0.5, 0.0, 0.0, 0.0, 0.0])
+    allow = fmc.plausible_change(reference, 1.0, 0.01)
+    row = reference + np.array([0.0, 0.2, 0.01, 0.015, 0.02, 0.05])
+    for reset in (False, True):
+        ramped, share = fmc.clip_to_plausible(row, reference, allow, reset=reset, ramp=2.0)
+        # inside the box nothing changes; from twice the bound the detector sits at its bound
+        assert np.allclose(ramped[:3], row[:3]) and np.allclose(ramped[4:], allow[4:])
+        assert allow[3] < ramped[3] < row[3]
+        assert share == fmc.clip_to_plausible(row, reference, allow, reset=reset)[1]
+
+
+def _rounds(start, names, unstained, stained, truth, **settings):
+    def project(spectra, keep):
+        return projections(spectra, names, unstained, stained[keep])
+
+    return fmc.smooth_fix(start, names, project, len(stained), rounds=4,
+                          settings=fmc.FixSettings(relax_from=3, **settings), true_spectra=truth)
+
+
+def test_plausibility_ramp_keeps_a_coexpressed_marker_out_of_the_rounds_with_the_gates_lifted():
+    truth, names, unstained, stained = coexpressed_experiment(n=40_000)
+    free = _rounds(truth, names, unstained, stained, truth, plausibility_ramp=0.0)
+    ramped = _rounds(truth, names, unstained, stained, truth, plausibility_ramp=2.0)
+
+    def marker_taken(res):
+        amounts = np.linalg.lstsq(truth.T, (res.spectra - truth).T, rcond=None)[0].T
+        return np.abs(amounts[[0, 6], 3]).max()
+
+    assert marker_taken(free) > 0.01 and marker_taken(ramped) < 0.3 * marker_taken(free)
+    assert fmc.row_angle(truth, ramped.spectra).sum() < 0.5 * fmc.row_angle(truth, free.spectra).sum()
+
+
+def test_plausibility_ramp_keeps_a_real_correction_and_is_validated():
+    truth, wrong, names, unstained, stained, _ab = experiment()
+    rec = {r['fluorophore']: r for r in _rounds(wrong, names, unstained, stained, truth,
+                                                plausibility_ramp=2.0).recovery}
+    assert rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    for bad in (dict(plausibility_ramp=0.5), dict(glasso_tol=0.0)):
+        with pytest.raises(ValueError):
+            run(wrong, names, unstained, stained, fmc.FixSettings(**bad))
+
+
+@pytest.mark.parametrize('options', [dict(), dict(hypernegative_graded=False), dict(hypernegative_dominant=False),
+                                     dict(proportion_check=False)])
+def test_check_kernel_gives_the_numpy_run(options):
+    if not fmc.CHECK_KERNEL_AVAILABLE:
+        pytest.skip('compiled kernel not built')
+    truth, names, unstained, stained = coexpressed_experiment()
+    numpy_run = run(truth, names, unstained, stained, fmc.FixSettings(check_kernel=False, **options))
+    kernel_run = run(truth, names, unstained, stained, fmc.FixSettings(check_kernel=True, **options))
+    for key in ('spectra', 'spillover', 'trust'):
+        assert np.array_equal(getattr(numpy_run, key), getattr(kernel_run, key))
+    for a, b in zip(numpy_run.coefficient_log, kernel_run.coefficient_log):
+        for key in ('trust', 'proportion_share', 'hypernegative_base', 'hypernegative_after', 'hypernegative_part'):
+            assert a[key] == b[key] or (np.isnan(a[key]) and np.isnan(b[key]))
+
+
+def test_lasso_kernel_agrees_with_the_numpy_lasso():
+    if not fmc.LASSO_KERNEL_AVAILABLE:
+        pytest.skip('compiled kernel not built')
+    rng = np.random.default_rng(31)
+    n, f = 40_000, 10
+    u = np.where(rng.random((n, f)) < 0.2, rng.lognormal(np.log(20_000), 0.8, (n, f)), 0.0)
+    spill = np.zeros((f, f))
+    spill[1, 4], spill[7, 2], spill[3, 8] = 0.04, -0.03, 0.02
+    u = u + u @ spill + rng.normal(0.0, 300.0, (n, f))
+    thresholds = np.full(f, 1200.0)
+    tm = np.tile(thresholds, (n, 1))
+    neg_var, order = np.full(f, 300.0 ** 2), rng.random(n)
+    fits = {}
+    for tol in (1e-4, 1e-12):
+        for kernel in (False, True):
+            share = np.zeros((f, f))
+            s = fmc.FixSettings(lasso_kernel=kernel, glasso_tol=tol, max_truncated_events=8000)
+            fits[tol, kernel] = (fmc.glasso_matrix(u, tm, thresholds, neg_var, None, s, None, order, share), share)
+    for tol in (1e-4, 1e-12):
+        kernel_fit, kernel_share = fits[tol, True]
+        for src, ch in ((1, 4), (7, 2), (3, 8)):
+            assert kernel_fit[src, ch] == pytest.approx(spill[src, ch], rel=0.15) and kernel_share[src, ch] == 1.0
+    # solved tightly the path has one solution: the same sources, sizes and shares in numpy and in the kernel
+    (numpy_fit, numpy_share), (kernel_fit, kernel_share) = fits[1e-12, False], fits[1e-12, True]
+    assert np.array_equal(kernel_fit != 0, numpy_fit != 0)
+    assert np.allclose(kernel_fit, numpy_fit, atol=1e-9) and np.allclose(kernel_share, numpy_share, atol=1e-9)
+
+
+def test_event_trust_holds_a_row_part_of_the_way_and_weights_a_source_by_its_events():
+    truth, names, unstained, stained = coexpressed_experiment(n=40_000)
+    wrong = truth.copy()
+    wrong[4] = fmc._normalise_rows((truth[4] + 0.08 * truth[5])[None, :])[0]
+    moved = {}
+    for k in (0.0, 285.0, 20_000.0):
+        res = _rounds(wrong, names, unstained, stained, truth, row_event_trust=k)
+        moved[k] = fmc.row_angle(wrong, res.spectra)[4]
+        trust = next(e for e in res.signature_log if e['index'] == 4).get('event_trust')
+        assert (trust is None) if k == 0 else 0.0 < trust < 1.0
+    assert moved[0.0] > moved[285.0] > moved[20_000.0] > 0.0
+    assert moved[285.0] > 0.8 * moved[0.0] and moved[20_000.0] < 0.6 * moved[0.0]
+    with pytest.raises(ValueError, match='event trust'):
+        fmc.FixSettings(row_event_trust=-1.0) and _rounds(wrong, names, unstained, stained, truth, row_event_trust=-1.0)
+
+    res = run(wrong, names, unstained, stained, fmc.FixSettings(source_event_trust=125.0), truth)
+    for row in res.source_log:
+        expected = row['excess_events'] / (row['excess_events'] + 125.0) if row['excess_events'] >= 200 else 0.0
+        assert row['source_weight'] == pytest.approx(0.0 if row['fixed'] else expected)
+
+    # the count: a fluorophore's clearly positive events in the place of the events phase two kept for its row
+    counted = {}
+    for count in ('own', 'clear'):
+        res = _rounds(wrong, names, unstained, stained, truth, row_event_trust=285.0, row_event_count=count)
+        counted[count] = next(e for e in res.signature_log if e['index'] == 4)['event_trust']
+    assert 0.0 < counted['own'] < 1.0 and 0.0 < counted['clear'] < 1.0 and counted['own'] != counted['clear']
+
+    # the floor: no trust at it, a rise from it, and less trust than without it at every number of events
+    assert fmc.event_trust([200.0, 485.0, 5200.0], 285.0, 200.0) == pytest.approx([0.0, 0.5, 5000.0 / 5285.0])
+    assert np.all(fmc.event_trust([300.0, 5200.0], 285.0, 200.0) < fmc.event_trust([300.0, 5200.0], 285.0))
+    held = _rounds(wrong, names, unstained, stained, truth, row_event_trust=285.0, event_trust_floor=1e9)
+    assert fmc.row_angle(wrong, held.spectra)[4] == pytest.approx(0.0, abs=1e-6)
+    res = run(wrong, names, unstained, stained,
+              fmc.FixSettings(source_event_trust=125.0, event_trust_floor=200.0), truth)
+    for row in res.source_log:
+        above = row['excess_events'] - 200.0
+        assert row['source_weight'] == pytest.approx(0.0 if row['fixed'] or above < 0 else above / (above + 125.0))
+    with pytest.raises(ValueError, match='row_event_count'):
+        _rounds(wrong, names, unstained, stained, truth, row_event_trust=285.0, row_event_count='all')
+
+
+def test_mode_polish_does_not_jump_when_a_few_events_leave_the_sample():
+    rng = np.random.default_rng(5)
+    jumps, moves = [], []
+    for _ in range(60):
+        values = np.concatenate([rng.normal(0.0, 300.0, 20_000), rng.lognormal(8.0, 1.0, 2_000)])
+        values = values[values <= 900.0]
+        fewer = np.delete(values, rng.choice(values.size, 5, replace=False))
+        jumps.append(abs(fmc.half_sample_mode(fewer) - fmc.half_sample_mode(values)))
+        moves.append(abs(fmc.half_sample_mode(fewer, True) - fmc.half_sample_mode(values, True)))
+        assert abs(fmc.half_sample_mode(values, True)) < 40.0           # the negative population's centre
+    assert max(jumps) > 10.0 and max(moves) < 3.0                       # of a population with an SD of 300
+    assert fmc.half_sample_mode(np.full(10, 2.0), True) == 2.0
+    truth, wrong, names, unstained, stained, _ = experiment()
+    res = run(wrong, names, unstained, stained, fmc.FixSettings(mode_polish=True), truth)
+    row = next(r for r in res.recovery if r['fluorophore'] == 'Dye 4')
+    assert row['accepted'] and row['deg_after'] < 0.2 * row['deg_start']
+
+
+def test_glasso_size_ramp_grades_the_size_cut_in_numpy_and_in_the_kernel():
+    rng = np.random.default_rng(31)
+    n, f = 40_000, 10
+    u = np.where(rng.random((n, f)) < 0.2, rng.lognormal(np.log(20_000), 0.8, (n, f)), 0.0)
+    spill = np.zeros((f, f))
+    spill[1, 4] = 0.04
+    u = u + u @ spill + rng.normal(0.0, 300.0, (n, f))
+    thresholds = np.full(f, 1200.0)
+    tm = np.tile(thresholds, (n, 1))
+    neg_var, order = np.full(f, 300.0 ** 2), rng.random(n)
+
+    def fit(cut, ramp, kernel):
+        share = np.zeros((f, f))
+        s = fmc.FixSettings(glasso_tolerance=cut, glasso_size_ramp=ramp, lasso_kernel=kernel,
+                            max_truncated_events=8000)
+        return fmc.glasso_matrix(u, tm, thresholds, neg_var, None, s, None, order, share)[1, 4], share[1, 4]
+
+    size = fit(1e-4, False, False)[0]
+    assert size == pytest.approx(0.04, rel=0.15)
+    # the cut as it was: all or nothing either side of the line
+    assert fit(0.75 * size, False, False) == pytest.approx((size, 1.0)) and fit(1.1 * size, False, False) == (0.0, 0.0)
+    # graded: the whole share well above the cut, less and less of it about the line, none well below
+    for kernel in ([False, True] if fmc.LASSO_SIZE_KERNEL_AVAILABLE else [False]):
+        assert fit(size / 8, True, kernel) == pytest.approx((size, 1.0))
+        shares = [fit(cut * size, True, kernel)[1] for cut in (0.75, 0.9, 1.1)]
+        assert 1.0 > shares[0] > shares[1] > shares[2] > 0.0
+        assert fit(1.1 * size, True, kernel)[0] == pytest.approx(size, rel=0.2)
+        assert fit(2.5 * size, True, kernel) == (0.0, 0.0)
+    if fmc.LASSO_SIZE_KERNEL_AVAILABLE:
+        for cut in (0.75 * size, 1.1 * size):
+            assert fit(cut, True, True) == pytest.approx(fit(cut, True, False), abs=1e-9)
+
+
+def test_lasso_kernel_recovers_the_injected_error():
+    if not fmc.LASSO_KERNEL_AVAILABLE:
+        pytest.skip('compiled kernel not built')
+    truth, wrong, names, unstained, stained, _ab = experiment(n=30_000)
+    res = run(wrong, names, unstained, stained, fmc.FixSettings(lasso_kernel=True, check_kernel=True), truth=truth)
+    rec = {r['fluorophore']: r for r in res.recovery}
+    assert rec['Dye 4']['accepted'] and rec['Dye 4']['deg_after'] < 0.2 * rec['Dye 4']['deg_start']
+    assert all(r['deg_after'] < 0.5 for r in res.recovery if r['fluorophore'] != 'Dye 4')

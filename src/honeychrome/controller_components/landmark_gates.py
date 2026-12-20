@@ -57,9 +57,12 @@ bead_scatter_gates() places one Cells box and one Singlets gate for all bead
 samples together, which the caller installs as the same per-sample gates on
 each bead sample (so the hierarchy is shared with the cells). The bead
 samples' events are pooled, each sample weighted equally; the box is the
-densest DENSITY_SHARE of them, widened by BEAD_BOX_PADDING of the box size on
-every side (a bead population is a few bins wide on the displayed scale), and
-the singlet band comes from the events inside it. Bead samples with less than
+connected part of the densest DENSITY_SHARE of them that holds the highest
+density (bead doublets and aggregates form a second, separate cluster at about
+twice the scatter, which a box around both would take in), widened by
+BEAD_BOX_PADDING of the box size on every side (a bead population is a few
+bins wide on the displayed scale), and the singlet band comes from the events
+inside it. Bead samples with less than
 BEAD_MIN_INSIDE of their events in the box (another bead type, or a poor
 sample) are listed so the user can give them their own gate.
 
@@ -84,6 +87,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from scipy import ndimage
 
 from honeychrome.controller_components.fcs_preview import read_fcs_rows, read_preview_metadata
 from honeychrome.controller_components.particle_type import (
@@ -193,9 +197,12 @@ def _smooth(grid: np.ndarray, sigma: float) -> np.ndarray:
     return np.apply_along_axis(np.convolve, 1, grid, kernel, mode='same')
 
 
-def densest_box(points: list, x_limits, y_limits, share: float = DENSITY_SHARE) -> tuple | None:
+def densest_box(points: list, x_limits, y_limits, share: float = DENSITY_SHARE,
+                peak_region: bool = False) -> tuple | None:
     """Bounding box (x_min, x_max, y_min, y_max) of the densest region holding
-    *share* of the pooled points, each array in *points* weighted equally."""
+    *share* of the pooled points, each array in *points* weighted equally.
+    With *peak_region*, only the connected part of that region holding the
+    highest density is boxed."""
     grid = np.zeros((DENSITY_GRID, DENSITY_GRID))
     for xy in points:
         if len(xy):
@@ -208,7 +215,11 @@ def densest_box(points: list, x_limits, y_limits, share: float = DENSITY_SHARE) 
     ordered = np.sort(density.ravel())[::-1]
     cumulative = np.cumsum(ordered) / ordered.sum()
     threshold = ordered[min(np.searchsorted(cumulative, share), len(ordered) - 1)]
-    ix, iy = np.nonzero(density >= threshold)
+    region = density >= threshold
+    if peak_region:
+        labels, _ = ndimage.label(region)
+        region = labels == labels[np.unravel_index(np.argmax(density), density.shape)]
+    ix, iy = np.nonzero(region)
     x_edges = np.linspace(*x_limits, DENSITY_GRID + 1)
     y_edges = np.linspace(*y_limits, DENSITY_GRID + 1)
     return (float(x_edges[ix.min()]), float(x_edges[ix.max() + 1]),
@@ -422,7 +433,7 @@ def bead_scatter_gates(experiment_dir, bead_paths, raw_settings: dict, transform
             shown[path] = points
     if not shown:
         return None
-    box = densest_box([p[:, :2] for p in shown.values()], x_limits, y_limits)
+    box = densest_box([p[:, :2] for p in shown.values()], x_limits, y_limits, peak_region=True)
     if box is None:
         return None
     pad_x = BEAD_BOX_PADDING * (box[1] - box[0])

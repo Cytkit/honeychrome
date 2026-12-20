@@ -27,6 +27,12 @@
 // S W r - (S W E') M^-1 E W r with M = E W E' + T^-1. Each event uses only
 // the shapes whose variance is positive for it (a change of that rank;
 // events with every variance 0 are solved without it).
+// af_posterior (the sample's AF prior and its detector noise, as a dict), with
+// log_ssc (N) and posterior_bend (the AF shape bend's shapes, bins and ramp),
+// gives the noise-aware AF abundance in the same pass: each event's AF row is
+// chosen as without it, its abundance is the posterior mean of af_posterior
+// (always positive), and the event is then solved with that AF fixed, the
+// shape terms' prior variance following from the abundance.
 // The extension also holds the AF shape bend of per-cell AF (bend_r1,
 // af_bend_kernel.cpp); the dense helpers both use are in kernel_linalg.hpp.
 // Build with -DGLS_DGEMM=<symbol> -DGLS_BLAS_INT=<int type> for a BLAS whose
@@ -68,6 +74,7 @@ using kernel_linalg::gemm_rm;
 
 constexpr double kScoreEps = 1e-12;
 constexpr double kTieTol = 1e-9;
+const double kTieFactor = std::exp(kTieTol);   // the tolerance on the summed logs, as a factor on the product
 constexpr double kVarFloor = 1e-24;
 constexpr double kTiny = 1e-12;
 constexpr double kInvSqrt2 = 0.70710678118654752440;
@@ -268,8 +275,11 @@ double median_of(std::vector<double>& v, int n) {
 
 // AF candidate choice for one event from its products (_assign_af_chunk):
 // u = P y, base_r = |y - S' max(u, 0)|^2 + 1e-6, num_j = <y, r_j>, rr_j = <resid, r_j>.
+// The residual directions r_j are orthogonal to the fluorophore spectra, so
+// rr_j equals num_j; callers pass num for both. k_hat, when given, receives
+// the unclamped abundance estimate on the chosen row.
 void r1_score(const Lib& L, const Envelope& E, const double* u, double base_r, const double* num, const double* rr,
-              Scratch& s, double* x_out, double& alpha, int& idx) {
+              Scratch& s, double* x_out, double& alpha, int& idx, double* k_hat = nullptr) {
   const int F = L.F, J = L.J;
   for (int j = 0; j < J; ++j) {
     s.k[j] = std::max(num[j] / L.k_denom[j], 0.0);
@@ -317,11 +327,13 @@ void r1_score(const Lib& L, const Envelope& E, const double* u, double base_r, c
       }
       const double e = base_f - 2.0 * s.k[j] * cross + s.k[j] * s.k[j] * curv;
       s.e_fluor[j] = std::max(e, 0.0) / base_f;
-      s.score[j] = std::log(s.e_fluor[j] + kScoreEps) + std::log(s.e_resid[j] + kScoreEps);
+      // the product of the two terms orders the rows as the sum of their logs does
+      s.score[j] = (s.e_fluor[j] + kScoreEps) * (s.e_resid[j] + kScoreEps);
       if (j == 0 || s.score[j] < smin) smin = s.score[j];
     }
+    const double within = smin * kTieFactor;
     for (int j = 0; j < J; ++j)
-      if (s.score[j] <= smin + kTieTol) { best = j; break; }
+      if (s.score[j] <= within) { best = j; break; }
   } else {
     double base_e = 1e-6;
     for (int f = 0; f < F; ++f) base_e += u[f] * u[f] * L.w_err[f];
@@ -339,13 +351,15 @@ void r1_score(const Lib& L, const Envelope& E, const double* u, double base_r, c
   for (int f = 0; f < F; ++f) x_out[f] = u[f] - kb * L.vT[best * F + f];
   alpha = kb;
   idx = best;
+  if (k_hat) *k_hat = num[best] / L.k_denom[best];
 }
 
 // R1 for one event on a detector subset (saturated re-fit), products computed here.
+// u_out (F) and k_hat, when given, receive the AF-free unmix and the unclamped abundance.
 void r1_event(const Lib& L, const Envelope& E, const double* y, Scratch& s, double* x_out, double& alpha,
-              int& idx) {
+              int& idx, double* u_out = nullptr, double* k_hat = nullptr) {
   const int F = L.F, D = L.D, J = L.J;
-  std::vector<double> u(F), resid(D), num(J), rr(J);
+  std::vector<double> u(F), resid(D), num(J);
   for (int f = 0; f < F; ++f) u[f] = dot(&L.P[f * D], y, D);
   for (int d = 0; d < D; ++d) {
     double v = y[d];
@@ -353,11 +367,164 @@ void r1_event(const Lib& L, const Envelope& E, const double* y, Scratch& s, doub
     resid[d] = v;
   }
   const double base_r = dot(resid.data(), resid.data(), D) + 1e-6;
-  for (int j = 0; j < J; ++j) {
-    num[j] = dot(y, &L.r[j * D], D);
-    rr[j] = dot(resid.data(), &L.r[j * D], D);
+  for (int j = 0; j < J; ++j) num[j] = dot(y, &L.r[j * D], D);
+  r1_score(L, E, u.data(), base_r, num.data(), num.data(), s, x_out, alpha, idx, k_hat);
+  if (u_out) std::memcpy(u_out, u.data(), sizeof(double) * F);
+}
+
+// ---------------------------------------------------------------------------
+// Noise-aware AF abundance (af_posterior): the unclamped estimate k_hat on
+// the chosen row, with sampling variance s2 from the noise model, weighed
+// against the sample's prior, a mixture of two normals truncated at 0 whose
+// mean rises with log SSC. The result is the posterior mean, always
+// positive, and pulled towards the typical AF of cells of that SSC when the
+// spectrum says little about the event's AF.
+// ---------------------------------------------------------------------------
+
+constexpr double kPostTiny = 1e-300;
+constexpr double kSqrt2OverPi = 0.79788456080286535588;
+constexpr double kInvSqrtPi = 0.56418958354775628695;
+constexpr double kLog2Pi = 1.83787706640934548356;
+
+// exp(x^2) erfc(x). Direct below 26 (the square's rounding error carried by an fma); the asymptotic series above.
+double erfcx(double x) {
+  if (x < 26.0) {
+    const double x2 = x * x;
+    const double lo = std::fma(x, x, -x2);
+    return std::exp(x2) * (1.0 + lo) * std::erfc(x);
   }
-  r1_score(L, E, u.data(), base_r, num.data(), rr.data(), s, x_out, alpha, idx);
+  const double z = 1.0 / (2.0 * x * x);
+  // 1 - z + 3 z^2 - 15 z^3 + 105 z^4 - 945 z^5 + 10395 z^6
+  const double series = 1.0 + z * (-1.0 + z * (3.0 + z * (-15.0 + z * (105.0 + z * (-945.0 + z * 10395.0)))));
+  return kInvSqrtPi / x * series;
+}
+
+// log of the standard normal CDF at z.
+double log_ndtr(double z) {
+  if (z < -1.0) return std::log(0.5 * erfcx(-z * kInvSqrt2)) - 0.5 * z * z;
+  return std::log1p(-0.5 * std::erfc(z * kInvSqrt2));
+}
+
+// numpy.interp: linear in xp (increasing), constant beyond the ends.
+double interp(double x, const double* xp, const double* fp, int n, int stride) {
+  if (n == 1 || x <= xp[0]) return fp[0];
+  if (x >= xp[n - 1]) return fp[static_cast<size_t>(n - 1) * stride];
+  const int j = static_cast<int>(std::upper_bound(xp, xp + n, x) - xp) - 1;
+  const double f0 = fp[static_cast<size_t>(j) * stride], f1 = fp[static_cast<size_t>(j + 1) * stride];
+  return (f1 - f0) / (xp[j + 1] - xp[j]) * (x - xp[j]) + f0;
+}
+
+struct AfPosterior {
+  bool on = false;
+  double intercept = 0.0, slope = 0.0, tau2 = 0.0, delta = 0.0, tau2_broad = 0.0, pi_broad = 0.0;
+  double shrink = 1.0, k_typical = 0.0, log_ssc_median = 0.0;
+  std::vector<double> s0, g, c;   // the posterior's detector noise (all detectors)
+  bool quad = false;
+  // c = 0 on every detector: sum_d r_dj^2 V_d splits into a_j + u+ . lin[j]
+  std::vector<double> a, lin;     // J; J x F
+};
+
+// Posterior mean AF of one event (posterior_components with the sample's two-component prior).
+double posterior_mean(const AfPosterior& P, double k_hat, double s2, double log_ssc) {
+  const double m0 = P.intercept + P.slope * log_ssc;
+  const double means[2] = {m0, m0 + P.delta};
+  const double vars[2] = {P.tau2, P.tau2_broad};
+  const double wts[2] = {1.0 - P.pi_broad, P.pi_broad};
+  double log_mass[2], cond[2];
+  for (int q = 0; q < 2; ++q) {
+    const double tot = vars[q] + s2;
+    const double w = vars[q] / tot;
+    const double mu_p = means[q] + w * (k_hat - means[q]);
+    const double sd_p = std::sqrt(std::max(w * s2, kPostTiny));
+    const double a = -mu_p / sd_p;
+    const double dk = k_hat - means[q];
+    log_mass[q] = std::log(std::max(wts[q], kPostTiny)) - 0.5 * (kLog2Pi + std::log(tot)) - 0.5 * dk * dk / tot +
+                  log_ndtr(-a);
+    cond[q] = mu_p + sd_p * (kSqrt2OverPi / erfcx(std::max(a * kInvSqrt2, -26.0)));
+  }
+  const double top = std::max(log_mass[0], log_mass[1]);
+  const double shift = std::isfinite(top) ? top : 0.0;
+  double r0 = std::exp(log_mass[0] - shift), r1 = std::exp(log_mass[1] - shift);
+  const double total = r0 + r1;
+  if (total > 0.0) { r0 /= total; r1 /= total; }
+  else { r0 = r1 = 0.5; }
+  return r0 * cond[0] + r1 * cond[1];
+}
+
+// Sampling variance of the AF estimate on row j (af_variance), on the detectors keep[0..L.D) of the full set
+// (keep null: all detectors, with lin/a precomputed when the noise is linear). u: the AF-free unmix on L;
+// fit_pos (L.D), when given, is S' max(u, 0). A: the AF rows on L's detectors (L.A).
+double af_variance(const AfPosterior& P, const Lib& L, const int* keep, const double* u, const double* fit_pos,
+                   int j, bool quad, std::vector<double>& buf) {
+  const int F = L.F, D = L.D;
+  const double k_typ = std::max(P.k_typical, 0.0);
+  const double* r = &L.r[static_cast<size_t>(j) * D];
+  double total = 0.0;
+  if (!quad && keep == nullptr) {
+    total = P.a[j];
+    const double* lj = &P.lin[static_cast<size_t>(j) * F];
+    for (int f = 0; f < F; ++f) total += std::max(u[f], 0.0) * lj[f];
+  } else {
+    buf.resize(D);
+    if (fit_pos) {
+      std::memcpy(buf.data(), fit_pos, sizeof(double) * D);
+    } else {
+      std::fill(buf.begin(), buf.end(), 0.0);
+      for (int f = 0; f < F; ++f) {
+        const double uf = std::max(u[f], 0.0);
+        if (uf == 0.0) continue;
+        const double* sf = &L.S[static_cast<size_t>(f) * D];
+        for (int d = 0; d < D; ++d) buf[d] += uf * sf[d];
+      }
+    }
+    const double* aj = &L.A[static_cast<size_t>(j) * D];
+    for (int d = 0; d < D; ++d) {
+      const int dd = keep ? keep[d] : d;
+      const double r2 = r[d] * r[d];
+      if (quad) {
+        const double sig = std::max(buf[d] + k_typ * aj[d], 0.0);
+        total += (P.s0[dd] + sig * (P.g[dd] + P.c[dd] * sig)) * r2;
+      } else {
+        total += (P.s0[dd] + P.g[dd] * (buf[d] + k_typ * aj[d])) * r2;
+      }
+    }
+  }
+  const double kd = L.k_denom[j];
+  return std::max(total, kPostTiny) / (kd * kd) * P.shrink;
+}
+
+// The AF shape bend of high-AF events (af_shape_bend.prior_variance and gls_unmix.shape_bend_variance).
+struct ShapeBendPrior {
+  bool on = false;
+  int L = 0, nb = 0;
+  std::vector<double> log_k, sigma2;   // nb; nb x L
+  double from_k = 0.0, full_k = 0.0;
+  bool has_full = false;
+};
+
+// Prior variance of each shape for an event with AF k; false (all zero) below from_k or at the ceiling.
+bool shape_bend_variance(const ShapeBendPrior& B, double k, bool at_ceiling, double* t2) {
+  if (k < B.from_k || at_ceiling) {
+    std::fill(t2, t2 + B.L, 0.0);
+    return false;
+  }
+  const double kp = std::max(k, 0.0);
+  const double lk = std::log(std::max(kp, kPostTiny));
+  double ramp = 1.0;
+  if (B.has_full) {
+    const double lo = std::log(std::max(B.from_k, kPostTiny));
+    const double span = std::max(std::log(std::max(B.full_k, kPostTiny)) - lo, 1e-12);
+    ramp = std::min(std::max((lk - lo) / span, 0.0), 1.0);
+  }
+  bool any = false;
+  for (int l = 0; l < B.L; ++l) {
+    const double s2 = interp(lk, B.log_k.data(), B.sigma2.data() + l, B.nb, B.L);
+    double v = s2 * (kp * kp);
+    if (B.has_full) v *= ramp * ramp;
+    t2[l] = v;
+    any |= shape_moves(v);
+  }
+  return any;
 }
 
 struct Noise {
@@ -367,7 +534,7 @@ struct Noise {
 
 // Thread-local buffers for one chunk of B events.
 struct Chunk {
-  std::vector<double> U, NUM, PU, FIT, RR, X, THETA, MU, W, WY, NSS, RHS, ALPHA, T2, POS, YW, U0;
+  std::vector<double> U, NUM, PU, FIT, X, THETA, MU, W, WY, NSS, RHS, ALPHA, T2, POS, YW, U0;
   std::vector<int> IDX;
   std::vector<double> N, b, inv_diag, work, wsort, pen, nsa;
   std::vector<double> BOUT, INVD, PENB, NSAB, NAAB, RHSAB, WA, sbuf;
@@ -376,7 +543,7 @@ struct Chunk {
   Scratch sc;
   void size(int B, int F, int D, int J, int T) {
     U.resize(B * F); NUM.resize(B * std::max(J, 1)); PU.resize(B * F); FIT.resize(B * D);
-    RR.resize(B * std::max(J, 1)); X.resize(B * F); THETA.resize(B * F); MU.resize(B * D); W.resize(B * D);
+    X.resize(B * F); THETA.resize(B * F); MU.resize(B * D); W.resize(B * D);
     WY.resize(B * D); NSS.resize(static_cast<size_t>(B) * T); RHS.resize(B * F); ALPHA.resize(B);
     T2.resize(B * F); POS.resize(F); IDX.resize(B); YW.resize(B * D); U0.resize(B * F);
     const int p = F + 1;
@@ -632,7 +799,8 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
                           py::object tau_spread_obj, double prior_lambda, int n_iter, double weight_ceiling,
                           int n_threads, bool start_only, py::object af_choice_weights_obj,
                           int batch_lanes, py::object fixed_idx_obj, py::object fixed_scale_obj,
-                          py::object bend_shapes_obj, py::object bend_var_obj) {
+                          py::object bend_shapes_obj, py::object bend_var_obj, py::object af_posterior_obj,
+                          py::object log_ssc_obj, py::object posterior_bend_obj) {
   if (batch_lanes != 0 && batch_lanes != 4 && batch_lanes != 8)
     throw std::invalid_argument("batch_lanes must be 0, 4 or 8");
   PROF_DECL(prof_total);
@@ -663,7 +831,15 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
       if (v < 0 || v >= J) throw std::invalid_argument("fixed_af_idx out of range");
     fixed_scale.assign(static_cast<const double*>(fsb.ptr), static_cast<const double*>(fsb.ptr) + fsb.size);
   }
-  const bool solve_af = has_af && !fixed;
+  // optional noise-aware AF abundance: the AF row chosen here, its abundance from the posterior, then fixed
+  const bool post = has_af && !af_posterior_obj.is_none();
+  if (post && fixed) throw std::invalid_argument("af_posterior and fixed_af_idx are alternatives");
+  if (post && !af_choice_weights_obj.is_none())
+    throw std::invalid_argument("af_posterior chooses the AF on the unweighted detectors (no af_choice_weights)");
+  if (post && !bend_shapes_obj.is_none())
+    throw std::invalid_argument("with af_posterior the AF shape bend is given as posterior_bend");
+  const bool fix_af = fixed || post;
+  const bool solve_af = has_af && !fix_af;
   // optional shape terms (AF fixed or absent): shapes Eb (Lb x D), prior variance per event and shape
   int Lb = 0;
   std::vector<double> Eb;
@@ -698,6 +874,78 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
   for (int d = 0; d < D; ++d) all[d] = d;
   const Lib full = build_lib(S, A, F, D, J, all, false);
   if (!full.ok) throw std::runtime_error("the fluorophore spectra are not identifiable");
+  AfPosterior AP;
+  std::vector<double> log_ssc;
+  ShapeBendPrior SB;
+  if (post) {
+    py::dict pd = af_posterior_obj.cast<py::dict>();
+    AP.on = true;
+    AP.intercept = pd["intercept"].cast<double>();
+    AP.slope = pd["slope"].cast<double>();
+    AP.tau2 = pd["tau2"].cast<double>();
+    AP.delta = pd["delta"].cast<double>();
+    AP.tau2_broad = pd["tau2_broad"].cast<double>();
+    AP.pi_broad = pd["pi_broad"].cast<double>();
+    AP.shrink = pd["choice_shrinkage"].cast<double>();
+    AP.k_typical = pd["k_typical"].cast<double>();
+    AP.log_ssc_median = pd["log_ssc_median"].cast<double>();
+    for (auto [key, vec] : {std::pair<const char*, std::vector<double>*>{"sigma0_sq", &AP.s0}, {"g", &AP.g},
+                            {"c", &AP.c}}) {
+      Arr a = pd[key].cast<Arr>();
+      auto b = a.request();
+      if (b.size != D) throw std::invalid_argument("af_posterior noise must have one value per detector");
+      vec->assign(static_cast<const double*>(b.ptr), static_cast<const double*>(b.ptr) + D);
+    }
+    for (double v : AP.c) AP.quad |= v != 0.0;
+    if (!AP.quad) {
+      const double k_typ = std::max(AP.k_typical, 0.0);
+      AP.a.assign(J, 0.0);
+      AP.lin.assign(static_cast<size_t>(J) * F, 0.0);
+      for (int j = 0; j < J; ++j) {
+        const double* r = &full.r[static_cast<size_t>(j) * D];
+        double a0 = 0.0, a1 = 0.0;
+        for (int d = 0; d < D; ++d) {
+          a0 += r[d] * r[d] * AP.s0[d];
+          a1 += r[d] * r[d] * AP.g[d] * full.A[static_cast<size_t>(j) * D + d];
+        }
+        AP.a[j] = a0 + k_typ * a1;
+        for (int f = 0; f < F; ++f) {
+          double v = 0.0;
+          for (int d = 0; d < D; ++d) v += S[static_cast<size_t>(f) * D + d] * AP.g[d] * r[d] * r[d];
+          AP.lin[static_cast<size_t>(j) * F + f] = v;
+        }
+      }
+    }
+    if (!log_ssc_obj.is_none()) {
+      Arr ls = log_ssc_obj.cast<Arr>();
+      auto lb = ls.request();
+      if (lb.size != N) throw std::invalid_argument("log_ssc must have one value per event");
+      log_ssc.assign(static_cast<const double*>(lb.ptr), static_cast<const double*>(lb.ptr) + N);
+    }
+    if (!posterior_bend_obj.is_none()) {
+      py::dict bd = posterior_bend_obj.cast<py::dict>();
+      Arr es = bd["shapes"].cast<Arr>();
+      Arr lk = bd["log_k"].cast<Arr>();
+      Arr s2 = bd["sigma2"].cast<Arr>();
+      auto esb = es.request(), lkb = lk.request(), s2b = s2.request();
+      if (esb.ndim != 2 || esb.shape[1] != D) throw std::invalid_argument("posterior_bend shapes must be L x D");
+      SB.L = static_cast<int>(esb.shape[0]);
+      SB.nb = static_cast<int>(lkb.size);
+      if (SB.L > 0 && SB.nb > 0) {
+        if (s2b.ndim != 2 || s2b.shape[0] != SB.nb || s2b.shape[1] != SB.L)
+          throw std::invalid_argument("posterior_bend sigma2 must be bins x L");
+        SB.on = true;
+        Lb = SB.L;
+        Eb.assign(static_cast<const double*>(esb.ptr), static_cast<const double*>(esb.ptr) + esb.size);
+        SB.log_k.assign(static_cast<const double*>(lkb.ptr), static_cast<const double*>(lkb.ptr) + SB.nb);
+        SB.sigma2.assign(static_cast<const double*>(s2b.ptr), static_cast<const double*>(s2b.ptr) + s2b.size);
+        SB.from_k = bd["from_k"].cast<double>();
+        SB.has_full = bd.contains("full_k") && !bd["full_k"].is_none();
+        if (SB.has_full) SB.full_k = bd["full_k"].cast<double>();
+        any_bent = true;
+      }
+    }
+  }
   // optional AF choice in coordinates whitened by one weight vector (sqrt w0 per detector)
   std::vector<double> sw0, Sw, Aw;
   const bool whiten = has_af && !fixed && !af_choice_weights_obj.is_none();
@@ -799,6 +1047,8 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
   // saturated-pattern libraries for the R1 re-fit
   std::map<std::string, int> pattern_id;
   std::vector<Lib> pattern_lib;
+  std::vector<std::vector<int>> pattern_keep;
+  std::vector<unsigned char> pattern_quad;
   std::vector<int> event_pattern(N, -1);
   if (!fixed && E.present && E.sat_level > 0.0) {
     for (int i = 0; i < N; ++i) {
@@ -814,6 +1064,11 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
         for (int d = 0; d < D; ++d) if (key[d] == '0') keep.push_back(d);
         it = pattern_id.emplace(key, static_cast<int>(pattern_lib.size())).first;
         pattern_lib.push_back(build_lib(S1, A1, F, D, J, keep, true));
+        bool quad = false;
+        if (post)
+          for (int d : keep) quad |= AP.c[d] != 0.0;
+        pattern_quad.push_back(quad);
+        pattern_keep.push_back(std::move(keep));
       }
       event_pattern[i] = it->second;
     }
@@ -843,6 +1098,8 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
       std::vector<double> bw(D), bswe(static_cast<size_t>(F) * Lb), bz(static_cast<size_t>(F) * Lb),
           bm(static_cast<size_t>(Lb) * Lb), bew(Lb);
       std::vector<int> bact(Lb);
+      std::vector<double> t2b(SB.on ? static_cast<size_t>(kChunk) * Lb : 0), usub(F), fpos(D), vbuf;
+      std::vector<unsigned char> bentb(SB.on ? kChunk : 0);
       PROF_DECL(prof_thread);
 #pragma omp for schedule(dynamic, 1)
       for (int ch = 0; ch < n_chunks; ++ch) {
@@ -859,12 +1116,11 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
           gemm_rm(B, F, D, Y, D, Pt0.data(), F, c.U0.data(), F);   // unweighted OLS for the prior SD
         }
         gemm_rm(B, F, D, Y1, D, Pt.data(), F, c.U.data(), F);
-        if (has_af) {
+        if (has_af && !fixed) {
           gemm_rm(B, J, D, Y1, D, Rt.data(), J, c.NUM.data(), J);
           for (int q = 0; q < B * F; ++q) c.PU[q] = std::max(c.U[q], 0.0);
           gemm_rm(B, D, F, c.PU.data(), F, S1, D, c.FIT.data(), D);
           for (int q = 0; q < B * D; ++q) c.FIT[q] = Y1[q] - c.FIT[q];   // residual
-          gemm_rm(B, J, D, c.FIT.data(), D, Rt.data(), J, c.RR.data(), J);
         }
         PROF_LAP(prof_thread, kR1Products, pt);
         for (int bi = 0; bi < B; ++bi) {
@@ -881,16 +1137,45 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
           } else if (has_af) {
             const double* res = &c.FIT[bi * D];
             const double base_r = dot(res, res, D) + 1e-6;
-            r1_score(r1lib, E, &c.U[bi * F], base_r, &c.NUM[bi * J], &c.RR[bi * J], c.sc, x0, alpha, idx);
+            double k_hat = 0.0;
+            r1_score(r1lib, E, &c.U[bi * F], base_r, &c.NUM[bi * J], &c.NUM[bi * J], c.sc, x0, alpha, idx,
+                     &k_hat);
             PROF_LAP(prof_thread, kR1Score, pt);
             const int pat = event_pattern[i];
+            const double* y = Y + static_cast<size_t>(bi) * D;
+            bool refit = false;
             if (pat >= 0 && pattern_lib[pat].ok) {
-              const double* y = Y + static_cast<size_t>(bi) * D;
               int m = 0;
               for (int d = 0; d < D; ++d) if (y[d] < E.sat_level) ysub[m++] = whiten ? y[d] * sw0[d] : y[d];
-              r1_event(pattern_lib[pat], E, ysub.data(), c.sc, x0, alpha, idx);
+              r1_event(pattern_lib[pat], E, ysub.data(), c.sc, x0, alpha, idx, usub.data(), &k_hat);
+              refit = true;
             }
             PROF_LAP(prof_thread, kR1Saturated, pt);
+            if (post) {
+              double s2;
+              if (refit) {
+                s2 = af_variance(AP, pattern_lib[pat], pattern_keep[pat].data(), usub.data(), nullptr, idx,
+                                 pattern_quad[pat], vbuf);
+              } else {
+                const double* fp = nullptr;
+                if (AP.quad) {
+                  const double* res = &c.FIT[bi * D];
+                  for (int d = 0; d < D; ++d) fpos[d] = y[d] - res[d];
+                  fp = fpos.data();
+                }
+                s2 = af_variance(AP, full, nullptr, &c.U[bi * F], fp, idx, AP.quad, vbuf);
+              }
+              alpha = posterior_mean(AP, k_hat, s2, log_ssc.empty() ? AP.log_ssc_median : log_ssc[i]);
+              const double* u = &c.U[bi * F];
+              const double* vj = &full.vT[static_cast<size_t>(idx) * F];
+              for (int f = 0; f < F; ++f) x0[f] = u[f] - alpha * vj[f];
+              if (SB.on) {
+                bool at_ceiling = false;
+                if (weight_ceiling > 0.0)
+                  for (int d = 0; d < D; ++d) at_ceiling |= y[d] >= 0.999 * weight_ceiling;
+                bentb[bi] = shape_bend_variance(SB, alpha, at_ceiling, &t2b[static_cast<size_t>(bi) * Lb]);
+              }
+            }
           } else {
             std::memcpy(x0, &c.U[bi * F], sizeof(double) * F);
           }
@@ -905,7 +1190,8 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
             double* t2 = &c.T2[bi * F];
             const double* u = whiten ? &c.U0[bi * F] : &c.U[bi * F];
             if (tau_mode == 1) {
-              const double num0 = whiten ? dot(Y + static_cast<size_t>(bi) * D, &full.r[0], D) : c.NUM[bi * J];
+              const double num0 =
+                  whiten || fixed ? dot(Y + static_cast<size_t>(bi) * D, &full.r[0], D) : c.NUM[bi * J];
               const double k0 = std::max(num0 / full.k_denom[0], 0.0);
               const double* cv = &E.null_var[0];
               for (int f = 0; f < F; ++f) {
@@ -955,7 +1241,7 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
               const double al = std::max(c.ALPHA[bi], 0.0);
               const double* arow = A + static_cast<size_t>(c.IDX[bi]) * D;
               for (int d = 0; d < D; ++d) mu[d] += al * arow[d];
-              if (fixed) {
+              if (fix_af) {
                 arow_fixed = arow;
                 al_fixed = c.ALPHA[bi];
               }
@@ -986,10 +1272,10 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
             // any, through the La shapes whose variance is positive for the event
             for (int bi = 0; bi < B; ++bi) {
               const int i = i0 + bi;
-              if (!bent[i]) continue;
+              if (SB.on ? !bentb[bi] : !bent[i]) continue;
               const double* w = &c.W[bi * D];
               const double* wr = &c.WY[bi * D];
-              const double* var = bend_var + static_cast<size_t>(i) * Lb;
+              const double* var = SB.on ? &t2b[static_cast<size_t>(bi) * Lb] : bend_var + static_cast<size_t>(i) * Lb;
               int La = 0;
               for (int l = 0; l < Lb; ++l)
                 if (shape_moves(var[l])) bact[La++] = l;
@@ -1063,7 +1349,7 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
               }
               PROF_LAP(prof_thread, kSolve, pt);
               if (!ok) continue;   // keeps the previous estimate
-              if (!fixed) c.ALPHA[bi] = a_new;
+              if (!fix_af) c.ALPHA[bi] = a_new;
               double* th = &c.THETA[bi * F];
               for (int f = 0; f < F; ++f) {
                 th[f] = c.b[f];
@@ -1126,7 +1412,7 @@ static py::dict unmix_m2p(Arr raw_in, Arr spectra_in, Arr af_in, py::object enve
               const double* bo = &c.BOUT[static_cast<size_t>(bi) * (F + 1)];
               const double* inv = &c.INVD[static_cast<size_t>(bi) * F];
               const double* pen = prior ? &c.PENB[bi * F] : nullptr;
-              if (!fixed) c.ALPHA[bi] = solve_af ? bo[F] : 0.0;
+              if (!fix_af) c.ALPHA[bi] = solve_af ? bo[F] : 0.0;
               double* th = &c.THETA[bi * F];
               double* x = &c.X[bi * F];
               for (int f = 0; f < F; ++f) {
@@ -1200,7 +1486,9 @@ PYBIND11_MODULE(_gls_m2p_kernel, m) {
         py::arg("n_iter") = 2, py::arg("weight_ceiling") = 0.0, py::arg("n_threads") = 0,
         py::arg("start_only") = false, py::arg("af_choice_weights") = py::none(),
         py::arg("batch_lanes") = 0, py::arg("fixed_af_idx") = py::none(), py::arg("fixed_af_scale") = py::none(),
-        py::arg("bend_shapes") = py::none(), py::arg("bend_var") = py::none());
+        py::arg("bend_shapes") = py::none(), py::arg("bend_var") = py::none(),
+        py::arg("af_posterior") = py::none(), py::arg("log_ssc") = py::none(),
+        py::arg("posterior_bend") = py::none());
   m.def("max_threads", &max_threads);
   register_af_bend(m);
 }

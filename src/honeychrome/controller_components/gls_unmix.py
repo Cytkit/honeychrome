@@ -116,6 +116,15 @@ M2pg (``unmix_m2pg``)
     positivity ridge as the near-0 term, and each fluorophore is reported
     with its own ridge removed, as without the bend.
 
+    Spectral variant terms (``variant_terms``, see variant_terms.py). The
+    same idea for the dyes: in events bright for a dye, its spectrum may
+    differ from the reference along a few shapes learnt from its control,
+    by an amount that grows with the event's abundance of the dye. A first
+    pass gives each event's abundances; the dyes' shapes, with prior
+    variances from those abundances, are stacked under the AF shape bend's
+    and integrated out in a second pass. Events below every term's
+    threshold are solved as without them.
+
 Storage
     ``process['noise_model']`` holds the fit's description (unstained
     sample, gate, bead sources, calibration summary, the no-AF negative
@@ -1377,7 +1386,8 @@ def _m2p_refit(raw: np.ndarray, spectra: np.ndarray, start: dict, af_spectra: np
     The plug-in penalised GLS iterations of M2pg from ``start`` (see the
     module docstring). With ``fixed_af`` the start's AF row and abundance
     are kept and only the fluorophores are solved; ``bend`` = (shapes (L,
-    D), prior variance (n, L)) then integrates out the AF shape bend.
+    D), prior variance (n, L)) then integrates out the shape terms (the AF
+    shape bend and the spectral variant terms), as it does without AF.
     """
     from honeychrome.controller_components.autospectral_functions import positivity_weight
 
@@ -1408,7 +1418,7 @@ def _m2p_refit(raw: np.ndarray, spectra: np.ndarray, start: dict, af_spectra: np
                                  None if bend is None else bend[0], prec)
                 x = sol['x']
             else:
-                sol = pgls_solve(y, spectra, rows, w, pen)
+                sol = pgls_solve(y, spectra, rows, w, pen, None if bend is None else bend[0], prec)
                 x, alpha = sol['x'], sol['alpha']
             if pen is not None:
                 x = x / np.maximum(1.0 - pen * sol['inv_diag'], 1e-3)
@@ -1426,11 +1436,35 @@ def kernel_available() -> bool:
     return bool(GLS_M2P_KERNEL_AVAILABLE)
 
 
+def posterior_kernel_available() -> bool:
+    """Whether the compiled kernel chooses the AF and its noise-aware abundance itself (unmix_m2pg's af_posterior)."""
+    if not kernel_available():
+        return False
+    from gls_m2p_kernel_wrapper import POSTERIOR_AVAILABLE
+    return bool(POSTERIOR_AVAILABLE)
+
+
+def _posterior_arg(post) -> dict:
+    """The kernel's form of an af_posterior.AFPosterior: the prior's values and its detector noise."""
+    p = post.prior
+    return {'intercept': p.intercept, 'slope': p.slope, 'tau2': p.tau2, 'delta': p.delta,
+            'tau2_broad': p.tau2_broad, 'pi_broad': p.pi_broad, 'choice_shrinkage': p.choice_shrinkage,
+            'k_typical': p.k_typical, 'log_ssc_median': p.log_ssc_median,
+            'sigma0_sq': post.sigma0_sq, 'g': post.g, 'c': post.c}
+
+
+def _bend_arg(bend) -> dict:
+    """The kernel's form of an af_shape_bend.AFBend."""
+    return {'shapes': bend.shapes, 'log_k': bend.log_k, 'sigma2': bend.sigma2, 'from_k': bend.from_k,
+            'full_k': bend.full_k}
+
+
 def unmix_m2pg(raw_fl: np.ndarray, spectra: np.ndarray, noise: nm.NoiseModel, af_spectra: np.ndarray | None = None,
                envelope: dict | None = None, null_var_no_af: np.ndarray | None = None,
                spread: np.ndarray | None = None, prior_lambda: float = DEFAULT_PRIOR_LAMBDA,
                ceiling: float | None = None, n_threads: int = 0, use_kernel: bool = True,
-               fixed_af: tuple | None = None, af_bend=None) -> dict:
+               fixed_af: tuple | None = None, af_bend=None, variant_terms=None, af_posterior=None,
+               log_ssc: np.ndarray | None = None) -> dict:
     """
     M2pg on raw fluorescence events (see the module docstring). With
     ``af_spectra`` (two or more rows) each event takes one AF row, scored
@@ -1441,6 +1475,17 @@ def unmix_m2pg(raw_fl: np.ndarray, spectra: np.ndarray, noise: nm.NoiseModel, af
     event's AF (the noise-aware abundance); only the fluorophores are then
     solved. With ``fixed_af``, ``af_bend`` (an ``af_shape_bend.AFBend``)
     integrates out the AF shape bend of high-AF events (module docstring).
+    ``variant_terms`` (a ``variant_terms.VariantTerms``), with the AF fixed
+    or without AF, adds a second pass: each dye's spectral variant term at
+    the first pass's abundances, stacked with the AF shape bend; the first
+    pass is then returned as well (``without_terms``).
+    ``af_posterior`` (an ``af_posterior.AFPosterior``), in place of
+    ``fixed_af``, has the compiled kernel choose each event's AF row and its
+    noise-aware abundance in the same pass (``log_ssc`` (n,) each event's
+    log SSC, None for the prior's median), as ``apply_af_unmixing`` with the
+    posterior and then ``fixed_af`` would; ``af_bend`` then follows each
+    event's abundance. It needs a kernel that supports it
+    (``posterior_kernel_available``).
     Returns ``unmixed`` (n, F, uncompensated), ``af_idx`` (0-based, -1
     without AF) and ``af_scale``.
     """
@@ -1453,7 +1498,24 @@ def unmix_m2pg(raw_fl: np.ndarray, spectra: np.ndarray, noise: nm.NoiseModel, af
     else:
         af_spectra, envelope, tau_spread = None, None, spread
     if not has_af:
-        fixed_af = None
+        fixed_af = af_posterior = None
+    first = None
+    if af_posterior is not None:
+        if fixed_af is not None:
+            raise ValueError('unmix_m2pg: af_posterior and fixed_af are alternatives')
+        if not (use_kernel and posterior_kernel_available()):
+            raise ValueError('unmix_m2pg: af_posterior needs the compiled kernel with the noise-aware AF')
+        from gls_m2p_kernel_wrapper import unmix_m2p_kernel
+        bend_on = af_bend is not None and af_bend.active and af_bend.shapes.shape[1] == raw_fl.shape[1]
+        out = unmix_m2p_kernel(
+            raw_fl, spectra, af_spectra, envelope, noise.sigma0_sq, noise.g, noise.c, tau_spread=tau_spread,
+            prior_lambda=prior_lambda, n_iter=N_ITER, ceiling=ceiling or 0.0, n_threads=n_threads,
+            af_posterior=_posterior_arg(af_posterior), log_ssc=log_ssc,
+            posterior_bend=_bend_arg(af_bend) if bend_on else None)
+        first = {'unmixed': out['unmixed'], 'af_idx': out['af_idx'], 'af_scale': out['af_scale']}
+        if variant_terms is None or not len(variant_terms):
+            return first
+        fixed_af = (first['af_idx'], first['af_scale'])
     bend = None
     if fixed_af is not None:
         fixed_idx = np.ascontiguousarray(fixed_af[0], dtype=np.int64)
@@ -1461,37 +1523,52 @@ def unmix_m2pg(raw_fl: np.ndarray, spectra: np.ndarray, noise: nm.NoiseModel, af
         t2_bend = shape_bend_variance(af_bend, fixed_scale, raw_fl, ceiling)
         if t2_bend is not None:
             bend = (np.ascontiguousarray(af_bend.shapes, dtype=np.float64), t2_bend)
-    if use_kernel and kernel_available():
-        from gls_m2p_kernel_wrapper import unmix_m2p_kernel
-        try:
-            out = unmix_m2p_kernel(
-                raw_fl, spectra, af_spectra, envelope, noise.sigma0_sq, noise.g, noise.c,
-                bead_var=None if has_af else null_var_no_af, tau_spread=tau_spread, prior_lambda=prior_lambda,
-                n_iter=N_ITER, ceiling=ceiling or 0.0, n_threads=n_threads,
-                af_choice_weights=sample_af_weights(raw_fl, noise) if has_af and fixed_af is None else None,
-                fixed_af_idx=None if fixed_af is None else fixed_idx,
-                fixed_af_scale=None if fixed_af is None else fixed_scale,
-                bend_shapes=None if bend is None else bend[0], bend_var=None if bend is None else bend[1])
-        except TypeError as exc:
-            if fixed_af is None:
-                raise
-            logger.warning('M2pg: the compiled kernel predates the noise-aware AF abundance or the AF shape bend '
-                           '(%s); the NumPy path is used. Build the kernels again.', exc)
+    def solve(shape_terms):
+        if use_kernel and kernel_available():
+            from gls_m2p_kernel_wrapper import unmix_m2p_kernel
+            try:
+                out = unmix_m2p_kernel(
+                    raw_fl, spectra, af_spectra, envelope, noise.sigma0_sq, noise.g, noise.c,
+                    bead_var=None if has_af else null_var_no_af, tau_spread=tau_spread, prior_lambda=prior_lambda,
+                    n_iter=N_ITER, ceiling=ceiling or 0.0, n_threads=n_threads,
+                    af_choice_weights=sample_af_weights(raw_fl, noise) if has_af and fixed_af is None else None,
+                    fixed_af_idx=None if fixed_af is None else fixed_idx,
+                    fixed_af_scale=None if fixed_af is None else fixed_scale,
+                    bend_shapes=None if shape_terms is None else shape_terms[0],
+                    bend_var=None if shape_terms is None else shape_terms[1])
+            except TypeError as exc:
+                if fixed_af is None and shape_terms is None:
+                    raise
+                logger.warning('M2pg: the compiled kernel predates the noise-aware AF abundance or the shape '
+                               'terms (%s); the NumPy path is used. Build the kernels again.', exc)
+            else:
+                return {'unmixed': out['unmixed'],
+                        'af_idx': out['af_idx'] if has_af else np.full(len(raw_fl), -1),
+                        'af_scale': out['af_scale']}
+        if fixed_af is not None:
+            x0 = _ols(raw_fl - fixed_scale[:, np.newaxis] * af_spectra[fixed_idx], spectra)
+            start = {'unmixed': x0, 'af_idx': fixed_idx, 'af_scale': fixed_scale}
+        elif has_af:
+            start = per_cell_af_whitened(raw_fl, spectra, af_spectra, envelope, sample_af_weights(raw_fl, noise))
         else:
-            return {'unmixed': out['unmixed'], 'af_idx': out['af_idx'] if has_af else np.full(len(raw_fl), -1),
-                    'af_scale': out['af_scale']}
-    if fixed_af is not None:
-        x0 = _ols(raw_fl - fixed_scale[:, np.newaxis] * af_spectra[fixed_idx], spectra)
-        start = {'unmixed': x0, 'af_idx': fixed_idx, 'af_scale': fixed_scale}
-    elif has_af:
-        start = per_cell_af_whitened(raw_fl, spectra, af_spectra, envelope, sample_af_weights(raw_fl, noise))
-    else:
-        start = {'unmixed': _ols(raw_fl, spectra), 'af_idx': np.full(len(raw_fl), -1),
-                 'af_scale': np.zeros(len(raw_fl))}
-    spread_m = None if tau_spread is None else np.asarray(tau_spread, dtype=np.float64)
-    tau = negative_sd(raw_fl, spectra, af_spectra, envelope, None if has_af else null_var_no_af, spread_m)
-    return _m2p_refit(raw_fl, spectra, start, af_spectra, noise, tau, float(prior_lambda), N_ITER, ceiling,
-                      fixed_af=fixed_af is not None, bend=bend)
+            start = {'unmixed': _ols(raw_fl, spectra), 'af_idx': np.full(len(raw_fl), -1),
+                     'af_scale': np.zeros(len(raw_fl))}
+        spread_m = None if tau_spread is None else np.asarray(tau_spread, dtype=np.float64)
+        tau = negative_sd(raw_fl, spectra, af_spectra, envelope, None if has_af else null_var_no_af, spread_m)
+        return _m2p_refit(raw_fl, spectra, start, af_spectra, noise, tau, float(prior_lambda), N_ITER, ceiling,
+                          fixed_af=fixed_af is not None, bend=shape_terms)
+
+    result = first if first is not None else solve(bend)
+    if variant_terms is None or not len(variant_terms) or (has_af and fixed_af is None):
+        return result
+    shapes, t2 = variant_terms.event_variances(result['unmixed'])
+    if shapes is None or shapes.shape[1] != raw_fl.shape[1]:
+        return result
+    if bend is not None:
+        shapes, t2 = np.vstack([bend[0], shapes]), np.hstack([bend[1], t2])
+    second = solve((np.ascontiguousarray(shapes), np.ascontiguousarray(t2)))
+    second['without_terms'] = result['unmixed']
+    return second
 
 
 def assemble_unmixed(raw_event_data: np.ndarray, transfer_matrix: np.ndarray, settings: dict, result: dict,
@@ -1506,12 +1583,26 @@ def assemble_unmixed(raw_event_data: np.ndarray, transfer_matrix: np.ndarray, se
 
     unmixed_settings = settings['unmixed']
     fl_ids_unmixed = np.array(unmixed_settings['fluorescence_channel_ids'])
-    unmixed = raw_event_data @ transfer_matrix
+
+    def put(dest, values):
+        # unmixed[:, dest] = values, written as slices over runs of consecutive columns (indexed column
+        # writes are far slower on tall arrays)
+        breaks = np.flatnonzero(np.diff(dest) != 1) + 1
+        for lo, hi in zip(np.r_[0, breaks], np.r_[breaks, len(dest)]):
+            unmixed[:, dest[lo]:dest[hi - 1] + 1] = values[:, lo:hi]
+
+    # Only the columns not replaced below go through the transfer matrix.
+    n_out = transfer_matrix.shape[1]
+    other = np.setdiff1d(np.arange(n_out), fl_ids_unmixed)
+    unmixed = np.empty((len(raw_event_data), n_out), dtype=np.result_type(raw_event_data, transfer_matrix))
+    if len(other):
+        put(other, raw_event_data @ transfer_matrix[:, other])
     fl = result['unmixed']
     if spillover is not None:
         from honeychrome.controller_components.unmix_method import compensation_matrix
         fl = (compensation_matrix(spillover) @ fl.T).T
-    unmixed[:, fl_ids_unmixed] = fl
+    if len(fl_ids_unmixed):
+        put(fl_ids_unmixed, fl)
     pnn = unmixed_settings.get('event_channels_pnn') or []
     af_idx = np.asarray(result['af_idx'])
     index = np.where(af_idx >= 0, af_idx + 1, 0)

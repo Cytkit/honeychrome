@@ -49,7 +49,7 @@ import ag_core
 import ag_fsea
 import ag_fsea_library as fl
 import ag_help_texts
-from ag_widgets import add_concertina_page, make_concertina
+from ag_widgets import add_concertina_page, block_wheel, make_concertina
 from honeychrome.view_components.focus_mode import mark_focus_chrome
 
 log = ag_core.get_logger(__name__)
@@ -138,7 +138,7 @@ def input_fingerprint(state, samples: list[str], design: dict, library_sha: str,
             'contrast_mode', 'reference_group', 'use_stats_parent', 'exclude_gating_markers',
             'min_marker_events', 'min_parent_events', 'fsea_species', 'fsea_anchor', 'fsea_feature_types',
             'fsea_marker_readout', 'fsea_rank_metric', 'fsea_n_perm', 'fsea_seed',
-            'fsea_min_set_size', 'fsea_overrides')},
+            'fsea_min_set_size', 'fsea_min_relabelings', 'pairing_mode', 'fsea_overrides')},
     }
     return hashlib.sha256(json.dumps(ag_core.to_jsonable(payload), sort_keys=True, default=str)
                           .encode('utf-8')).hexdigest()
@@ -202,7 +202,7 @@ class EnrichmentTab(QWidget):
         row = QHBoxLayout(test_widget)
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QLabel("<b>Test:</b>"))
-        self.cb_comparison = QComboBox()
+        self.cb_comparison = block_wheel(QComboBox())
         self.cb_comparison.setToolTip(
             "What the enrichment tests: a comparison between groups, or the trend with a "
             "numeric variable set on the Results page. Run runs the chosen kind (all group "
@@ -240,7 +240,7 @@ class EnrichmentTab(QWidget):
         row.addWidget(b_bundled)
         layout.addLayout(row)
         form = QFormLayout()
-        self.cb_species = QComboBox()
+        self.cb_species = block_wheel(QComboBox())
         for sp in fl.SPECIES:
             self.cb_species.addItem(sp, sp)
         self.cb_species.currentIndexChanged.connect(self._on_species_changed)
@@ -262,7 +262,7 @@ class EnrichmentTab(QWidget):
     def _build_features_page(self, page):
         layout = QVBoxLayout(page)
         form = QFormLayout()
-        self.cb_anchor = QComboBox()
+        self.cb_anchor = block_wheel(QComboBox())
         self.cb_anchor.setToolTip(
             "Abundance features are each population's share of this population, so samples "
             "with different numbers of events, debris or dead cells compare on the same footing.")
@@ -274,7 +274,7 @@ class EnrichmentTab(QWidget):
             chk.toggled.connect(self._on_feature_types_changed)
             self.chk_types[key] = chk
             form.addRow(chk)
-        self.cb_readout = QComboBox()
+        self.cb_readout = block_wheel(QComboBox())
         for key, text in READOUT_LABELS.items():
             self.cb_readout.addItem(text, key)
         self.cb_readout.currentIndexChanged.connect(self._on_readout_changed)
@@ -301,7 +301,7 @@ class EnrichmentTab(QWidget):
         ml = QVBoxLayout(match_page)
         frow = QHBoxLayout()
         frow.addWidget(QLabel("Show:"))
-        self.cb_match_filter = QComboBox()
+        self.cb_match_filter = block_wheel(QComboBox())
         self.cb_match_filter.addItem("All rows", 'all')
         self.cb_match_filter.addItem("Rows that did not match", 'unmatched')
         self.cb_match_filter.currentIndexChanged.connect(self._fill_matches)
@@ -328,27 +328,37 @@ class EnrichmentTab(QWidget):
     def _build_run_page(self, page):
         layout = QVBoxLayout(page)
         form = QFormLayout()
-        self.cb_metric = QComboBox()
+        self.cb_metric = block_wheel(QComboBox())
         for key, text in METRIC_LABELS.items():
             self.cb_metric.addItem(text, key)
         self.cb_metric.currentIndexChanged.connect(self._on_run_settings_changed)
-        self.sb_perm = QSpinBox()
+        self.sb_perm = block_wheel(QSpinBox())
         self.sb_perm.setRange(100, ag_fsea.MAX_N_PERM)
         self.sb_perm.setSingleStep(500)
         self.sb_perm.setToolTip("Sample-label permutations. The smallest p-value a state can "
                                 "reach is about 2 / (permutations + 1).")
         self.sb_perm.valueChanged.connect(self._on_run_settings_changed)
-        self.sb_seed = QSpinBox()
+        self.sb_seed = block_wheel(QSpinBox())
         self.sb_seed.setRange(0, 2_147_483_647)
         self.sb_seed.valueChanged.connect(self._on_run_settings_changed)
-        self.sb_min_set = QSpinBox()
+        self.sb_min_set = block_wheel(QSpinBox())
         self.sb_min_set.setRange(3, 100)
         self.sb_min_set.setToolTip("States with fewer distinct matched features are not tested.")
         self.sb_min_set.valueChanged.connect(self._on_run_settings_changed)
+        self.sb_min_relabel = block_wheel(QSpinBox())
+        self.sb_min_relabel.setRange(2, ag_fsea.MAX_N_PERM)
+        self.sb_min_relabel.setToolTip(
+            "With the individual as a random effect (several samples per mouse or donor), the "
+            "group labels move individual by individual, and few individuals give few distinct "
+            "labellings (5 against 3 mice: 56). A comparison with fewer is not tested; the "
+            "smallest p-value it can reach is about one over their number. 100 lets a p-value "
+            "reach 0.01.")
+        self.sb_min_relabel.valueChanged.connect(self._on_run_settings_changed)
         form.addRow("Ranking statistic:", self.cb_metric)
         form.addRow("Permutations:", self.sb_perm)
         form.addRow("Random seed:", self.sb_seed)
         form.addRow("Minimum matched features:", self.sb_min_set)
+        form.addRow("Least distinct labellings:", self.sb_min_relabel)
         self.chk_coherence = QCheckBox("Coherence and state network")
         self.chk_coherence.setToolTip(
             "Also ask, within each group, whether each state's features rise and fall together "
@@ -362,7 +372,7 @@ class EnrichmentTab(QWidget):
             "marker's own background, measured in the sample's populations that are negative "
             "for it, before correlating.")
         self.chk_background.toggled.connect(self._on_run_settings_changed)
-        self.sb_reliability = QDoubleSpinBox()
+        self.sb_reliability = block_wheel(QDoubleSpinBox())
         self.sb_reliability.setRange(0.0, 0.9)
         self.sb_reliability.setSingleStep(0.05)
         self.sb_reliability.setDecimals(2)
@@ -441,7 +451,7 @@ class EnrichmentTab(QWidget):
         layout.addWidget(self.tbl_coherence)
         row = QHBoxLayout()
         row.addWidget(QLabel("State pair:"))
-        self.cb_pair = QComboBox()
+        self.cb_pair = block_wheel(QComboBox())
         self.cb_pair.setToolTip("Two states of the network: each donor's two scores, and their "
                                 "member features' correlations drawn along the gate tree.")
         self.cb_pair.currentIndexChanged.connect(self._on_pair_changed)
@@ -486,6 +496,7 @@ class EnrichmentTab(QWidget):
             self.sb_perm.setValue(int(st.fsea_n_perm))
             self.sb_seed.setValue(int(st.fsea_seed))
             self.sb_min_set.setValue(int(st.fsea_min_set_size))
+            self.sb_min_relabel.setValue(int(st.fsea_min_relabelings))
             self.chk_coherence.setChecked(bool(st.coherence_on))
             self.chk_background.setChecked(bool(st.coherence_background))
             self.sb_reliability.setValue(float(st.coherence_min_reliability))
@@ -650,7 +661,9 @@ class EnrichmentTab(QWidget):
         try:
             plans, blocked, _used = ag_fsea.comparison_plans(
                 samples, design['groups'], group_order=list(st.group_names),
-                contrast_mode=st.contrast_mode, reference=st.reference_group)
+                contrast_mode=st.contrast_mode, reference=st.reference_group,
+                pairing=design['pairing'], pairing_mode=st.pairing_mode)
+            plans = ag_fsea.enough_relabellings(plans, blocked, int(st.fsea_min_relabelings))
         except Exception as exc:
             plans, blocked = [], [{'reason': str(exc)}]
         if plans:
@@ -751,6 +764,7 @@ class EnrichmentTab(QWidget):
         st.fsea_n_perm = int(self.sb_perm.value())
         st.fsea_seed = int(self.sb_seed.value())
         st.fsea_min_set_size = int(self.sb_min_set.value())
+        st.fsea_min_relabelings = int(self.sb_min_relabel.value())
         st.coherence_on = self.chk_coherence.isChecked()
         st.coherence_background = self.chk_background.isChecked()
         st.coherence_min_reliability = float(self.sb_reliability.value())
@@ -844,7 +858,7 @@ class EnrichmentTab(QWidget):
                 parent = info.get(rec.get('parent_key'), {}).get('label', '')
                 self.tbl_cells.setItem(r, 0, _item(rec.get('label', key), data=key))
                 self.tbl_cells.setItem(r, 1, _item(parent))
-                combo = QComboBox()
+                combo = block_wheel(QComboBox())
                 combo.addItem("—", '')
                 for ct in cell_types:
                     combo.addItem(ct, ct)
@@ -917,7 +931,8 @@ class EnrichmentTab(QWidget):
             group_order=list(st.group_names), contrast_mode=st.contrast_mode,
             reference=st.reference_group, pairing=design['pairing'],
             covariates=design['covariates'], numeric_covariates=design['numeric'],
-            rank_metric=st.fsea_rank_metric, n_perm=int(st.fsea_n_perm), seed=int(st.fsea_seed))
+            rank_metric=st.fsea_rank_metric, n_perm=int(st.fsea_n_perm), seed=int(st.fsea_seed),
+            pairing_mode=st.pairing_mode, min_relabelings=int(st.fsea_min_relabelings))
         trend = self._trend()
         fingerprint = input_fingerprint(st, samples, design, self._library_sha, trend)
         groups = design['groups']
@@ -925,7 +940,7 @@ class EnrichmentTab(QWidget):
             samples, design = trend['samples'], trend['design']
             summaries = {k: st.summaries[k] for k in samples}
             groups = design['groups']
-            for key in ('group_order', 'contrast_mode', 'reference'):
+            for key in ('group_order', 'contrast_mode', 'reference', 'pairing_mode', 'min_relabelings'):
                 kwargs.pop(key)
             kwargs.update(pairing=design['pairing'], covariates=design['covariates'],
                           numeric_covariates=design['numeric'])
@@ -1329,7 +1344,8 @@ class EnrichmentTab(QWidget):
                  lambda: fp.make_state_network_figure(block, comp, st.pval_threshold,
                                                       _is_dark()))):
             try:
-                self.fig_tabs.addTab(self._figure_widget(make(), f"{title} — {comp}", key), tab)
+                self.fig_tabs.addTab(self._figure_widget(make(), f"{title} — {comp}", key,
+                                                         make=make), tab)
             except Exception as exc:
                 log.exception("%s figure failed", title)
                 self.fig_tabs.addTab(QLabel(f"{title} failed: {exc}"), tab)
@@ -1352,8 +1368,12 @@ class EnrichmentTab(QWidget):
                    for i, g in enumerate(st.group_names)}
         try:
             view = ag_coherence.pair_view(block, comp, s1, s2)
-            fig = fp.make_state_pair_figure(view, s1, s2, comp, groups, _is_dark(), colours)
-            widget = self._figure_widget(fig, f"{s1} and {s2} — {comp}", 'enrichment_state_pair')
+
+            def make_pair():
+                return fp.make_state_pair_figure(view, s1, s2, comp, groups, _is_dark(), colours)
+
+            widget = self._figure_widget(make_pair(), f"{s1} and {s2} — {comp}",
+                                         'enrichment_state_pair', make=make_pair)
         except Exception as exc:
             log.exception("state pair figure failed")
             widget = QLabel(f"State pair failed: {exc}")

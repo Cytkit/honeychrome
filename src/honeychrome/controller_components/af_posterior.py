@@ -555,7 +555,10 @@ class AFNoiseContext:
     What resolving a sample's noise-aware AF needs, read on the main thread
     (``noise_context``) and safe to hand to workers: the noise model per
     particle class, the bead samples, where each AF profile came from, and
-    how to read a sample's raw events.
+    how to read a sample's raw events. With ``scratch`` (a dict), priors and
+    bends that have to be fitted are kept there and not in the experiment's
+    store: for fits under an envelope that is being tried out, which would
+    otherwise push the experiment's own entries out of the store.
     """
     experiment_dir: str
     cell_noise: tuple                 # (sigma0_sq, g, c)
@@ -569,6 +572,20 @@ class AFNoiseContext:
     ssc_name: str | None
     shape_bend: bool = False
     excluded: dict = field(default_factory=dict)   # {sample key: event indices its AF contaminant screen removed}
+    scratch: dict | None = None
+
+    def _kept(self, load, sample_key: str, fingerprint: str):
+        """The prior or bend with this fingerprint: from ``scratch`` when it is there, else from the store."""
+        if self.scratch is not None and (sample_key, fingerprint) in self.scratch:
+            return self.scratch[(sample_key, fingerprint)]
+        return load(self.experiment_dir, sample_key, fingerprint)
+
+    def _keep(self, store, sample_key: str, fitted) -> None:
+        """Keep a fitted prior or bend: in ``scratch`` when set, else in the store."""
+        if self.scratch is not None:
+            self.scratch[(sample_key, fitted.fingerprint)] = fitted
+        else:
+            store(self.experiment_dir, sample_key, fitted)
 
     def _noise_for(self, sample_key) -> tuple:
         return self.bead_noise if str(sample_key) in self.bead_samples else self.cell_noise
@@ -644,18 +661,18 @@ class AFNoiseContext:
         fingerprint = self._fingerprint(sample_key, af, noise)
         if fingerprint is None:
             return None
-        prior = load_prior(self.experiment_dir, sample_key, fingerprint)
+        prior = self._kept(load_prior, sample_key, fingerprint)
         if prior is not None:
             return prior
         key = (self.experiment_dir, sample_key, fingerprint)
         if key in _unfittable:
             return None
         with _fit_lock(key):
-            prior = load_prior(self.experiment_dir, sample_key, fingerprint)
+            prior = self._kept(load_prior, sample_key, fingerprint)
             if prior is None and key not in _unfittable:
                 prior = self._fit(sample_key, af, noise, fingerprint)
                 if prior is not None:
-                    store_prior(self.experiment_dir, sample_key, prior)
+                    self._keep(store_prior, sample_key, prior)
                 else:
                     _unfittable.add(key)
         return prior
@@ -671,14 +688,14 @@ class AFNoiseContext:
         if prior is None:
             return None
         fingerprint = _digest(asb.BEND_VERSION, asb.LEARN_EVENTS, asb.LEARN_SEED, prior.fingerprint)
-        bend = load_bend(self.experiment_dir, sample_key, fingerprint)
+        bend = self._kept(load_bend, sample_key, fingerprint)
         if bend is not None:
             return bend
         key = ('bend', self.experiment_dir, sample_key, fingerprint)
         if key in _unfittable:
             return None
         with _fit_lock(key):
-            bend = load_bend(self.experiment_dir, sample_key, fingerprint)
+            bend = self._kept(load_bend, sample_key, fingerprint)
             if bend is None and key not in _unfittable:
                 events = self._read_unsaturated(sample_key, af, asb.LEARN_EVENTS, asb.LEARN_SEED)
                 if events is not None:
@@ -689,7 +706,7 @@ class AFNoiseContext:
                                           fingerprint=fingerprint, source=str(sample_key))
                     logger.info('AF shape bend: learnt on %s (%d events; %d shapes; from AF %.1f)',
                                 sample_key, bend.n_events, len(bend.shapes), bend.from_k)
-                    store_bend(self.experiment_dir, sample_key, bend)
+                    self._keep(store_bend, sample_key, bend)
                 else:
                     _unfittable.add(key)
         return bend

@@ -475,3 +475,14 @@ def test_envelope_built_from_the_source_sample(data, tmp_path):
     ref, ref_sample = make_envelope_entry(events[UNST], names, truth, syn.af_library(), 'P unstained.npy')
     assert entry == ref and np.array_equal(sample, ref_sample)
     assert set(failed) == {'Q'}
+
+
+def test_variance_terms_recovers_the_line_and_the_square():
+    rng = np.random.default_rng(5)
+    x = np.exp(rng.uniform(np.log(1e3), np.log(1e5), 20000))
+    line, square = np.array([0.5, 0.0, 2.0]), np.array([0.0, 1e-4, 1e-5])
+    values = rng.standard_normal((len(x), 3)) * np.sqrt(400.0 + line * x[:, None] + square * x[:, None] ** 2)
+    got_line, got_square = sc.variance_terms(x, values)
+    assert got_line[0] == pytest.approx(0.5, rel=0.25) and got_square[0] < 2e-6
+    assert got_square[1] == pytest.approx(1e-4, rel=0.25) and got_line[1] < 0.5
+    assert got_line[2] == pytest.approx(2.0, rel=0.4) and got_square[2] == pytest.approx(1e-5, rel=0.4)

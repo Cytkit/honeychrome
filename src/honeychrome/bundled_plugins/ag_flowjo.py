@@ -77,17 +77,21 @@ ELLIPSE_VERTICES = ag_core.ELLIPSE_VERTICES   # ellipses import as polygons
 # A histogram gate whose population holds more than this fraction of its
 # parent is proposed 'mixture' instead of 'tail'.
 HISTOGRAM_MIXTURE_FREQUENCY = 0.25
-# Quadrant layout of sibling shapes drawn on two fluorescence parameters
-# (see _quadrant_layout): grid cells per axis over the shapes' extent, the
-# share of a quadrant a shape must cover to claim it, and how much more
-# mismatch (as a share of the drawn area) a one-parameter layout may have
-# than the best two-parameter one and still be preferred.
+# Layout of sibling shapes drawn on two threshold parameters (see
+# _layout_costs): grid cells per axis over the shapes' extent, clipped to
+# LAYOUT_DISPLAY, and the share of a quadrant a shape must cover for the
+# quadrant to be in its region.
 LAYOUT_GRID = 80
 LAYOUT_MIN_COVER = 0.25
-LAYOUT_1D_TOLERANCE = 0.05
-LAYOUT_EMPTY_COVER = 0.1
-LAYOUT_TIE = 0.01
-LAYOUT_1D_MAX_EXTRA = 0.09
+LAYOUT_DISPLAY = (-0.05, 1.05)
+# Shapes whose drawn edges agree become one gate: each fits the pair of
+# thresholds with a conflict at most this share of its drawn cells above
+# its lowest (see _edge_groups).
+LAYOUT_EDGE_TOLERANCE = 0.1
+# Two scatter-only sibling shapes whose extents on one channel overlap by
+# less than this share of the shorter extent become one 1dsep gate on that
+# channel (see _scatter_split).
+LAYOUT_SCATTER_OVERLAP = 0.1
 # Weight of a quadrant cell given to a shape that does not cover it, against
 # a drawn cell given to another shape or none (drawn shapes seldom fill the
 # quadrant they select).
@@ -801,7 +805,7 @@ def source_from_gating(gating, name: str = 'Experiment hierarchy') -> FJSource:
 def _safe_name(name: str) -> str:
     """Population and gate names may not contain '/' (it separates gate and
     population in population keys)."""
-    return str(name).replace('/', '∕').strip() or 'gate'
+    return ag_core.safe_name(name).strip() or 'gate'
 
 
 class _Axes:
@@ -898,8 +902,8 @@ class _Piece:
               for one channel, 'range'.
     extent  : (lo, hi) per channel of the drawn shape; None is open-ended.
     signs   : per channel, '+' when the shape lies entirely above the
-              channel's raw zero, '-' when it reaches zero or below, None
-              for scatter channels.
+              channel's raw zero, '-' when it reaches zero or below; None
+              for both channels of a shape drawn on two scatter channels.
     """
     pop: FJPopulation
     channels: list
@@ -969,8 +973,9 @@ def _piece(pop: FJPopulation, source: FJSource, mapping: dict,
     if g.kind in ('polygon', 'ellipse') or len(chans) == 2:
         shape = {'shape_channels': list(chans), 'boundary': poly}
     signs = []
+    scatter_only = len(chans) == 2 and all(ch in scatter for ch in chans)
     for ch, ax, (lo, _hi) in zip(chans, axes, extent):
-        if ch in scatter and len(chans) == 2:
+        if scatter_only:
             signs.append(None)
         else:
             signs.append('+' if lo is not None and lo > ax.zero else '-')
@@ -989,20 +994,19 @@ def _plan_gate(grp: list[_Piece]) -> dict:
     'regions' ([region per piece]), 'algorithm' (proposed)}.
     """
     first = grp[0]
+    layout = getattr(grp, 'layout', None)
+    if layout is not None:
+        return {'gate_type': layout['gate_type'], 'sep': layout['sep'],
+                'regions': list(layout['regions']), 'algorithm': 'mixture'}
     if first.singlets:
         return {'gate_type': 'singlets', 'sep': None,
                 'regions': [ag_core.REGION_INSIDE] * len(grp), 'algorithm': 'singlets'}
     if len(first.channels) == 1:
         return {'gate_type': '1dsep', 'sep': 0,
                 'regions': [_region_1d(p.signs[0]) for p in grp], 'algorithm': 'tail'}
-    fluor = [k for k, s in enumerate(first.signs) if s is not None]
-    if not fluor:
+    if all(s is None for s in first.signs):
         return {'gate_type': 'free', 'sep': None,
                 'regions': [ag_core.REGION_INSIDE] * len(grp), 'algorithm': 'cells'}
-    if len(fluor) == 1:
-        k = fluor[0]
-        return {'gate_type': '1dsep', 'sep': k,
-                'regions': [_region_1d(p.signs[k]) for p in grp], 'algorithm': 'mixture'}
     layout = _quadrant_layout(grp) if len(grp) > 1 else None
     if layout is not None:
         return dict(layout, algorithm='mixture')
@@ -1010,36 +1014,27 @@ def _plan_gate(grp: list[_Piece]) -> dict:
             'regions': [f"x{p.signs[0]}y{p.signs[1]}" for p in grp], 'algorithm': 'mixture'}
 
 
-def _quadrant_layout(grp: list[_Piece]) -> dict | None:
-    """Thresholds and regions that best reproduce sibling shapes drawn on
-    two fluorescence parameters, or None when no layout gives every shape
-    a region of its own.
+class _Group(list):
+    """Sibling pieces that become one gate; *layout* (from _edge_groups or
+    _scatter_split) is the gate's plan when the grouping already made it."""
+    layout: dict | None = None
 
-    Over a grid on the shapes' joint extent, each pair of thresholds splits
-    the plot into quadrants; a quadrant goes to the shape covering most of
-    it when that shape covers at least LAYOUT_MIN_COVER of it and most of
-    what is drawn in it. A shape's
-    region is the union of its quadrants, so a shape spanning both sides of
-    a threshold (the x- side, or an L around another shape) keeps all of
-    it. The layout with the fewest mismatched cells (drawn but given to
-    another shape or none, plus LAYOUT_UNDRAWN_WEIGHT times those given but
-    not drawn) wins. The gate
-    separates on one parameter only (1dsep) when one threshold alone does
-    nearly as well (within LAYOUT_1D_TOLERANCE of the drawn area) and the
-    other does not leave two shapes wholly on opposite sides, or when
-    the other threshold separates no two shapes in a layout within
-    LAYOUT_TIE of the best and the one-parameter layout is within
-    LAYOUT_1D_MAX_EXTRA of it: no two shapes lie wholly on
-    opposite sides of it, and each shape's quadrants, mirrored across it,
-    are its own or left undrawn (less than LAYOUT_EMPTY_COVER of the
-    quadrant drawn).
-    """
+
+def _layout_grid(polys: list) -> dict | None:
+    """Cells of a LAYOUT_GRID-square grid over the shapes' joint extent,
+    clipped to the display range LAYOUT_DISPLAY (open rectangle sides reach
+    far beyond it), and the cells each shape covers: {'n', 'lo', 'hi',
+    'sums' (per shape, cumulative cover counts with a leading zero row and
+    column; rows run along y, columns along x), 'drawn' (cells covered per
+    shape), 'union' (cumulative counts of the cells any shape covers)}. None
+    when a shape is not a polygon or the extent is empty."""
     from matplotlib.path import Path as MplPath
-    polys = [np.asarray(p.shape.get('boundary') or [], dtype=float) for p in grp]
+    polys = [np.asarray(pl, dtype=float) for pl in polys]
     if any(pl.ndim != 2 or len(pl) < 3 for pl in polys):
         return None
     pts = np.vstack(polys)
-    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    lo = np.maximum(pts.min(axis=0), LAYOUT_DISPLAY[0])
+    hi = np.minimum(pts.max(axis=0), LAYOUT_DISPLAY[1])
     if not np.all(hi > lo):
         return None
     n = LAYOUT_GRID
@@ -1047,132 +1042,180 @@ def _quadrant_layout(grp: list[_Piece]) -> dict | None:
     cy = lo[1] + (np.arange(n) + 0.5) * (hi[1] - lo[1]) / n
     gx, gy = np.meshgrid(cx, cy)
     centres = np.column_stack([gx.ravel(), gy.ravel()])
-    cover = np.stack([MplPath(pl).contains_points(centres).reshape(n, n) for pl in polys])
-    drawn = cover.any(axis=0)
-    if not drawn.any() or not all(c.any() for c in cover):
-        return None
-    total = float(drawn.sum())
+    cover = [MplPath(pl).contains_points(centres).reshape(n, n) for pl in polys]
 
     def cum(a):
         out = np.zeros((n + 1, n + 1))
         out[1:, 1:] = np.cumsum(np.cumsum(a, axis=0), axis=1)
         return out
 
-    sums = [cum(c.astype(float)) for c in cover]
-    sum_drawn = cum(drawn.astype(float))
+    return {'n': n, 'lo': lo, 'hi': hi, 'sums': [cum(c.astype(float)) for c in cover],
+            'drawn': np.array([float(c.sum()) for c in cover]),
+            'union': cum(np.any(cover, axis=0).astype(float))}
+
+
+def _layout_costs(grid: dict) -> dict:
+    """Regions and costs of every pair of grid thresholds (x between
+    columns, y between rows). Each shape's region is the set of quadrants it
+    covers by at least LAYOUT_MIN_COVER of the quadrant, whatever the other
+    shapes cover; its cost is the cells it covers outside its region plus
+    LAYOUT_UNDRAWN_WEIGHT times the cells of its region it does not cover,
+    and its conflict the cells it covers outside its region plus the cells
+    of its region that only other shapes cover (empty cells, as in a gap
+    between shapes, are no conflict). Returns {'i', 'j' (grid index of each
+    pair's x and y threshold), 'cost', 'conflict', 'code' (shapes × pairs:
+    the cost, the conflict, and the region as a bit mask over
+    ag_core.QUADRANT_REGIONS, 0 for none)}."""
+    n = grid['n']
+    gi, gj = np.meshgrid(np.arange(1, n), np.arange(1, n), indexing='xy')
+    i, j = gi.ravel(), gj.ravel()
+    zero, full = np.zeros_like(i), np.full_like(i, n)
 
     def box(c, r0, r1, c0, c1):
         return c[r1, c1] - c[r0, c1] - c[r1, c0] + c[r0, c0]
 
-    def assign(cells):
-        """cells: {label: (r0, r1, c0, c1)} → (cost, {label: piece index})"""
-        cost, owner = 0.0, {}
-        for lab, (r0, r1, c0, c1) in cells.items():
+    quads = [(zero, j, zero, i), (zero, j, i, full), (j, full, zero, i), (j, full, i, full)]
+    shapes = len(grid['sums'])
+    cost = np.zeros((shapes, len(i)))
+    conflict = np.zeros((shapes, len(i)))
+    code = np.zeros((shapes, len(i)), dtype=int)
+    union = [box(grid['union'], *b) for b in quads]
+    for p, sums in enumerate(grid['sums']):
+        captured = np.zeros(len(i))
+        undrawn = np.zeros(len(i))
+        foreign = np.zeros(len(i))
+        for q, (r0, r1, c0, c1) in enumerate(quads):
             area = (r1 - r0) * (c1 - c0)
-            if area <= 0:
-                continue
-            got = [box(sm, r0, r1, c0, c1) for sm in sums]
-            k = int(np.argmax(got))
-            in_drawn = box(sum_drawn, r0, r1, c0, c1)
-            if got[k] >= LAYOUT_MIN_COVER * area and got[k] >= 0.5 * in_drawn:
-                owner[lab] = k
-                cost += (in_drawn - got[k]) + LAYOUT_UNDRAWN_WEIGHT * (area - got[k])
-            else:
-                cost += in_drawn
-        return cost, owner
+            got = box(sums, r0, r1, c0, c1)
+            inside = (area > 0) & (got >= LAYOUT_MIN_COVER * area)
+            captured += np.where(inside, got, 0.0)
+            undrawn += np.where(inside, area - got, 0.0)
+            foreign += np.where(inside, union[q] - got, 0.0)
+            code[p] += inside.astype(int) << q
+        cost[p] = grid['drawn'][p] - captured + LAYOUT_UNDRAWN_WEIGHT * undrawn
+        conflict[p] = grid['drawn'][p] - captured + foreign
+    return {'i': i, 'j': j, 'cost': cost, 'conflict': conflict, 'code': code}
 
-    def quadrants(i, j):
-        return {'x-y-': (0, j, 0, i), 'x+y-': (0, j, i, n),
-                'x-y+': (j, n, 0, i), 'x+y+': (j, n, i, n)}
 
-    # Every pair of thresholds at once (same rules as assign).
-    gi, gj = np.meshgrid(np.arange(1, n), np.arange(1, n), indexing='ij')
-    zero, full = np.zeros_like(gi), np.full_like(gi, n)
-    total_cost = np.zeros(gi.shape)
-    claimed = np.zeros((len(grp),) + gi.shape, dtype=bool)
-    for r0, r1, c0, c1 in quadrants(gi, gj).values():
-        r0 = zero if np.isscalar(r0) else r0
-        r1 = full if np.isscalar(r1) else r1
-        c0 = zero if np.isscalar(c0) else c0
-        c1 = full if np.isscalar(c1) else c1
-        area = (r1 - r0) * (c1 - c0)
-        got = np.stack([box(sm, r0, r1, c0, c1) for sm in sums])
-        k = np.argmax(got, axis=0)
-        best_got = np.take_along_axis(got, k[None], axis=0)[0]
-        in_drawn = box(sum_drawn, r0, r1, c0, c1)
-        owned = ((area > 0) & (best_got >= LAYOUT_MIN_COVER * area)
-                 & (best_got >= 0.5 * in_drawn))
-        total_cost += np.where(owned, (in_drawn - best_got)
-                               + LAYOUT_UNDRAWN_WEIGHT * (area - best_got), in_drawn)
-        for p in range(len(grp)):
-            claimed[p] |= owned & (k == p)
-    valid = claimed.all(axis=0)
-    layouts = []
-    if valid.any():
-        floor = float(total_cost[valid].min())
-        for i, j in zip(*np.nonzero(valid & (total_cost <= floor + LAYOUT_TIE * total))):
-            cells = quadrants(int(gi[i, j]), int(gj[i, j]))
-            cost, owner = assign(cells)
-            layouts.append((cost, owner, cells))
-    best2 = min(layouts, key=lambda lay: lay[0]) if layouts else None
-    best1 = {}
-    for k_axis in (0, 1):
-        for i in range(1, n):
-            cells = ({'-': (0, n, 0, i), '+': (0, n, i, n)} if k_axis == 0
-                     else {'-': (0, i, 0, n), '+': (i, n, 0, n)})
-            cost, owner = assign(cells)
-            if len(set(owner.values())) == len(grp) and (
-                    k_axis not in best1 or cost < best1[k_axis][0]):
-                best1[k_axis] = (cost, owner, k_axis)
+def _code_region(code: int) -> str:
+    """Region of a layout bit mask over ag_core.QUADRANT_REGIONS."""
+    return ag_core.join_quadrants(q for k, q in enumerate(ag_core.QUADRANT_REGIONS)
+                                  if int(code) >> k & 1)
 
-    def splits(layout, axis_pos: int) -> bool:
-        """True when two shapes lie wholly on opposite sides of the
-        threshold of quadrant character *axis_pos* (1: x, 3: y)."""
-        sides: dict = {}
-        for q, k in layout[1].items():
-            sides.setdefault(k, set()).add(q[axis_pos])
-        return {next(iter(v)) for v in sides.values() if len(v) == 1} == {'+', '-'}
 
-    def redundant(layout, axis_pos: int) -> bool:
-        """True when the threshold of quadrant character *axis_pos* (1: x,
-        3: y) separates no two shapes in a two-parameter layout."""
-        _c, owner, cells = layout
-        if splits(layout, axis_pos):
-            return False
-        for q, k in owner.items():
-            m = q[:axis_pos] + ('+' if q[axis_pos] == '-' else '-') + q[axis_pos + 1:]
-            if owner.get(m, k) != k:
-                return False
-            if m not in owner:
-                r0, r1, c0, c1 = cells[m]
-                area = (r1 - r0) * (c1 - c0)
-                if area and box(sum_drawn, r0, r1, c0, c1) >= LAYOUT_EMPTY_COVER * area:
-                    return False
-        return True
-
-    one_d = [best1[k] for k in (0, 1) if k in best1]
-    if best2 is not None:
-        near = layouts
-        allowed = [best1[k] for k, pos in ((0, 3), (1, 1))
-                   if k in best1 and best1[k][0] <= best2[0] + LAYOUT_1D_MAX_EXTRA * total
-                   and any(redundant(lay, pos) for lay in near)]
-        close = [best1[k] for k, pos in ((0, 3), (1, 1))
-                 if k in best1 and not splits(best2, pos)
-                 and best1[k][0] <= best2[0] + LAYOUT_1D_TOLERANCE * total]
-        one_d = allowed + close
-    if one_d:
-        _cost, owner, k_axis = min(one_d, key=lambda b: b[0])
-        regions = [None] * len(grp)
-        for side, k in owner.items():
-            regions[k] = _region_1d(side)
-        return {'gate_type': '1dsep', 'sep': k_axis, 'regions': regions}
-    if best2 is None:
-        return None
-    quads: list[list[str]] = [[] for _ in grp]
-    for q, k in best2[1].items():
-        quads[k].append(q)
+def _layout_at(grid: dict, costs: dict, s: int, members) -> dict:
+    """Layout of shapes *members* at pair *s*: {'gate_type': '2dsep', 'sep':
+    None, 'regions', 'thresholds' (x, y in display units)}."""
+    step = (grid['hi'] - grid['lo']) / grid['n']
     return {'gate_type': '2dsep', 'sep': None,
-            'regions': [ag_core.join_quadrants(q) for q in quads]}
+            'regions': [_code_region(costs['code'][p, s]) for p in members],
+            'thresholds': (float(grid['lo'][0] + costs['i'][s] * step[0]),
+                           float(grid['lo'][1] + costs['j'][s] * step[1]))}
+
+
+def _quadrant_layout(grp: list[_Piece]) -> dict | None:
+    """Thresholds and regions that best reproduce sibling shapes drawn on
+    two threshold parameters (fluorescence, or fluorescence and scatter),
+    or None when no pair of thresholds gives every shape a region of its
+    own.
+
+    At each pair of thresholds every shape takes the quadrants it covers by
+    at least LAYOUT_MIN_COVER, whatever the other shapes cover (see
+    _layout_costs), so populations may overlap: a single-marker shape
+    spanning the other parameter keeps its double positives, and an L
+    around another shape takes three quadrants. The pair where every shape
+    has a region, no two the same, at the lowest summed cost wins.
+
+    Both parameters are kept: the drawn area cannot tell whether a
+    threshold that separates no two shapes leaves out events (lymphocytes
+    below granulocytes drawn on side scatter, say). Whether it does is
+    decided on the review events when the gate is converted
+    (ag_review.separating_axis_dropped).
+    """
+    grid = _layout_grid([p.shape.get('boundary') or [] for p in grp])
+    if grid is None:
+        return None
+    costs = _layout_costs(grid)
+    code = costs['code']
+    distinct = np.array([bool((col > 0).all()) and len(set(col.tolist())) == len(col)
+                         for col in code.T])
+    if not distinct.any():
+        return None
+    total = costs['cost'].sum(axis=0)
+    candidates = np.flatnonzero(distinct)
+    s = int(candidates[np.argmin(total[candidates])])
+    return _layout_at(grid, costs, s, range(len(grp)))
+
+
+def _edge_groups(cls: list[_Piece]) -> list[_Group]:
+    """Sibling shapes on the same two threshold parameters grouped into
+    gates by their drawn edges.
+
+    A shape fits a pair of thresholds when its conflict there
+    (_layout_costs: its cells cut off, and cells of its region drawn only by
+    other shapes) exceeds its lowest conflict by at most
+    LAYOUT_EDGE_TOLERANCE of the cells it covers. The pair that the most
+    shapes fit (then the lowest summed relative cost) makes the first gate, of the shapes fitting it with
+    regions of their own (the first in workspace order when two have the
+    same region); the others are grouped again the same way. A shape whose
+    edge lies elsewhere (PD1 at 0.669 beside PD1+ at 0.39) so goes to
+    another gate, and a shape spanning one parameter (CXCR5+, full height)
+    fits wherever its edge on the other parameter lies, so it joins the
+    largest group."""
+    grid = _layout_grid([p.shape.get('boundary') or [] for p in cls])
+    if grid is None:
+        return [_Group([p]) for p in cls]
+    costs = _layout_costs(grid)
+    drawn = np.maximum(grid['drawn'], 1.0)
+    cost, conflict = costs['cost'], costs['conflict']
+    fit = (conflict <= conflict.min(axis=1, keepdims=True)
+           + LAYOUT_EDGE_TOLERANCE * drawn[:, None]) & (costs['code'] > 0)
+    remaining = list(range(len(cls)))
+    groups: list[_Group] = []
+    while remaining:
+        f = fit[remaining]
+        count = f.sum(axis=0)
+        if count.max() == 0:
+            groups.extend(_Group([cls[p]]) for p in remaining)
+            break
+        rel = (f * cost[remaining] / drawn[remaining][:, None]).sum(axis=0)
+        best = np.flatnonzero(count == count.max())
+        s = int(best[np.argmin(rel[best])])
+        members, seen = [], set()
+        for p in remaining:
+            c = int(costs['code'][p, s])
+            if fit[p, s] and c not in seen:
+                members.append(p)
+                seen.add(c)
+        grp = _Group(cls[p] for p in members)
+        grp.layout = _layout_at(grid, costs, s, members)
+        groups.append(grp)
+        remaining = [p for p in remaining if p not in members]
+    return groups
+
+
+def _scatter_split(cls: list[_Piece]) -> dict | None:
+    """Layout of a 1dsep gate for two shapes drawn only on the same two
+    scatter channels whose extents on one channel overlap by less than
+    LAYOUT_SCATTER_OVERLAP of the shorter extent (on both: the channel with
+    the wider gap): the upper shape above, the lower below. None
+    otherwise."""
+    if len(cls) != 2:
+        return None
+    best = None
+    for k in (0, 1):
+        ext = [(min(pt[k] for pt in p.shape['boundary']), max(pt[k] for pt in p.shape['boundary']))
+               for p in cls]
+        short = min(e[1] - e[0] for e in ext)
+        overlap = min(e[1] for e in ext) - max(e[0] for e in ext)
+        if not short > 0 or overlap >= LAYOUT_SCATTER_OVERLAP * short:
+            continue
+        if best is None or overlap < best[0]:
+            upper = 0 if sum(ext[0]) > sum(ext[1]) else 1
+            best = (overlap, {'gate_type': '1dsep', 'sep': k,
+                              'regions': [ag_core.REGION_ABOVE if m == upper
+                                          else ag_core.REGION_BELOW for m in (0, 1)]})
+    return best[1] if best else None
 
 
 def _transpose_piece(p: _Piece) -> _Piece:
@@ -1197,32 +1240,69 @@ def _transpose_piece(p: _Piece) -> _Piece:
                   p.notes + [note], p.singlets)
 
 
-def _group_siblings(pieces: list[_Piece], merge: bool) -> list[list[_Piece]]:
-    """Sibling pieces drawn on the same parameters, in either axis order,
-    become one gate, one population each, as long as each takes a different
-    side of the thresholds; a piece drawn with the axes the other way round
-    is transposed to match the first.  Scatter-only shapes and pieces that
-    would share a region stay on their own."""
-    groups: list[list[_Piece]] = []
-    for p in pieces:
-        placed = False
-        if merge and not p.singlets and any(s is not None for s in p.signs):
-            for grp in groups:
-                q = grp[0]
+def _group_siblings(pieces: list[_Piece], merge: bool) -> list[_Group]:
+    """Sibling pieces drawn on the same channels (a piece drawn with the
+    axes the other way round is transposed to match the first) grouped into
+    gates: on two threshold channels by their drawn edges (_edge_groups); on
+    one channel into gates whose populations take different sides; two
+    scatter-only shapes lying apart along one channel into one 1dsep gate
+    (_scatter_split). Singlet shapes, other scatter-only shapes and, without
+    *merge*, every piece stay on their own. Groups come in the order of
+    their first piece."""
+    classes: list[tuple[list[int], list[_Piece]]] = []
+    for k, p in enumerate(pieces):
+        target = None
+        if merge and not p.singlets:
+            for cls in classes:
+                q = cls[1][0]
                 if q.singlets:
                     continue
-                cand = p
-                if q.channels != p.channels:
-                    if len(p.channels) != 2 or q.channels != p.channels[::-1]:
-                        continue
-                    cand = _transpose_piece(p)
-                regions = _plan_gate(grp + [cand])['regions']
-                if len(set(regions)) == len(regions):
-                    grp.append(cand)
-                    placed = True
+                if q.channels == p.channels:
+                    target = cls
                     break
-        if not placed:
-            groups.append([p])
+                if len(p.channels) == 2 and q.channels == p.channels[::-1]:
+                    p = _transpose_piece(p)
+                    target = cls
+                    break
+        if target is None:
+            classes.append(([k], [p]))
+        else:
+            target[0].append(k)
+            target[1].append(p)
+    out: list[tuple[int, _Group]] = []
+    for index, ps in classes:
+        if len(ps) == 1:
+            made = [_Group(ps)]
+        elif all(s is None for s in ps[0].signs):
+            layout = _scatter_split(ps)
+            if layout is None:
+                made = [_Group([p]) for p in ps]
+            else:
+                grp = _Group(ps)
+                grp.layout = layout
+                made = [grp]
+        elif len(ps[0].channels) == 2:
+            made = _edge_groups(ps)
+        else:
+            made = _distinct_groups(ps)
+        keys = [p.pop.key for p in ps]
+        for grp in made:
+            out.append((min(index[keys.index(p.pop.key)] for p in grp), grp))
+    return [grp for _start, grp in sorted(out, key=lambda t: t[0])]
+
+
+def _distinct_groups(ps: list[_Piece]) -> list[_Group]:
+    """Siblings on one channel: a piece joins the first group in which every
+    population keeps a side of its own."""
+    groups: list[_Group] = []
+    for p in ps:
+        for grp in groups:
+            regions = _plan_gate(list(grp) + [p])['regions']
+            if len(set(regions)) == len(regions):
+                grp.append(p)
+                break
+        else:
+            groups.append(_Group([p]))
     return groups
 
 
@@ -1292,9 +1372,14 @@ def build_gate_definitions(source: FJSource, mapping: dict, exp: ExperimentChann
         gates drawn above it are placed directly below it;
       * ellipses are traced as 10-vertex polygons of the same area;
       * sibling gates drawn on the same pair of parameters, with at least
-        one fluorescence parameter, become one gate with one population
-        each (2dsep, or 1dsep on the fluorescence parameter when the other
-        is scatter); proposed algorithm 'mixture';
+        one fluorescence parameter, are grouped by their drawn edges
+        (_edge_groups): shapes whose edges agree on both parameters become
+        one 2dsep gate with one population each, a shape whose edge lies
+        elsewhere goes to another gate; proposed algorithm 'mixture';
+      * two sibling shapes drawn only on the same two scatter parameters
+        and lying apart along one of them become one 1dsep gate on that
+        parameter (_scatter_split), the upper shape above, the lower
+        below; proposed algorithm 'mixture';
       * a histogram (1-D) gate → 1dsep with a histogram view; 'tail', or
         'mixture' when its positive population held more than 25% of the
         parent in the recorded counts (``proposal_rule`` 'histogram' lets
@@ -1323,10 +1408,12 @@ def build_gate_definitions(source: FJSource, mapping: dict, exp: ExperimentChann
     The side of a fluorescence parameter comes from the drawn coordinates:
     entirely above the channel's raw zero selects the positive side,
     reaching zero or below selects the negative side. Sibling shapes on two
-    fluorescence parameters instead take the quadrant layout that best
-    reproduces them (_quadrant_layout): a shape may take several quadrants
-    (a whole side, or an L around another shape), and a parameter that
-    separates no two shapes is dropped (1dsep on the other).
+    threshold parameters instead take every quadrant each covers at the
+    pair of thresholds their edges share (_layout_costs): a shape may take
+    several quadrants (a whole side, or an L around another shape), and
+    populations of one gate may overlap (a single-marker shape keeps its
+    double positives). Whether a parameter separates nothing is decided on
+    the review events when the gate is converted.
 
     native_display : the source's coordinates are already Honeychrome display
               units (see source_from_gating), so no transform is applied.

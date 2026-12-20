@@ -42,3 +42,12 @@ def test_each_database_gets_its_own_patterns():
     assert lm.match_marker('CD4', cd4) == 'CD4'
     assert lm.match_marker('CD4', cd8) is None
     assert lm.match_marker('CD8', cd8) == 'CD8'
+
+
+def test_hyphen_separated_names():
+    fluor, marker = lm.get_fluorophore_db(), lm.get_marker_db()
+    assert lm.match_fluorophore('AU1-A647', fluor) is None
+    assert lm.match_fluorophore('AU1-A647', fluor, hyphen_separated=True) == 'Alexa Fluor 647'
+    assert lm.match_marker('transfer-AU1-A647', marker, hyphen_separated=True) == 'AU1'
+    assert lm.match_fluorophore('CD3-PE-XYZ', fluor, hyphen_separated=True) is None
+    assert lm.match_fluorophore('CD8-PE-Cy7', fluor, hyphen_separated=True) == 'PE-Cy7'

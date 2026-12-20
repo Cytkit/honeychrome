@@ -127,7 +127,7 @@ def test_define_fcs_keywords_af_channels_and_spillover_names():
     assert kw['$SPILLOVER'].split(',')[1:1 + syn.N_FLUOR] == syn.FLUOR_LABELS
     assert kw['AUTOFLUORESCENCE'].startswith(f'{syn.N_AF},{syn.N_DET},')
     i_af = pnn.index(AF_A) + 1
-    assert kw[f'$P{i_af}DISPLAY'] == 'LOG'
+    assert kw[f'P{i_af}DISPLAY'] == 'LOG'
 
 
 @pytest.mark.numpy_only

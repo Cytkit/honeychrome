@@ -372,6 +372,7 @@ class ScatterCleaningViewer(QFrame):
         from honeychrome.controller_components.functions import sample_from_fcs
         from honeychrome.controller_components.spectral_functions import gate_event_mask
         from honeychrome.controller_components.spectral_controller import control_gating
+        from honeychrome.controller_components.particle_type import control_tube_path
 
         self._neg_plot.clear_vb()
         self._pos_plot.clear_vb()
@@ -438,7 +439,7 @@ class ScatterCleaningViewer(QFrame):
         # ---- Positive: load all events + gated subset ----
         pos_scatter_all = None
         pos_scatter_gated = None
-        pos_rel = all_samples_rev.get(control.get('sample_name', ''))
+        pos_rel = control_tube_path(self.controller.experiment.samples, control)
         if pos_rel:
             try:
                 QApplication.setOverrideCursor(Qt.WaitCursor)

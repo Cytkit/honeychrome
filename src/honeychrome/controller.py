@@ -2159,9 +2159,10 @@ class Controller(QObject):
         data = self.data_for_cytometry_plots
         if data:
             # make sure data for cytometry plots is pointing at correct data
-            self.data_for_cytometry_plots_raw.update({'event_data': self.raw_event_data, 'sample_id': self.current_sample_path})
-            self.data_for_cytometry_plots_process.update({'event_data': self.unmixed_event_data, 'sample_id': self.current_sample_path})
-            self.data_for_cytometry_plots_unmixed.update({'event_data': self.unmixed_event_data, 'sample_id': self.current_sample_path})
+            bead_samples = set(self.experiment.samples.get('bead_samples', []))
+            self.data_for_cytometry_plots_raw.update({'event_data': self.raw_event_data, 'sample_id': self.current_sample_path, 'bead_samples': bead_samples})
+            self.data_for_cytometry_plots_process.update({'event_data': self.unmixed_event_data, 'sample_id': self.current_sample_path, 'bead_samples': bead_samples})
+            self.data_for_cytometry_plots_unmixed.update({'event_data': self.unmixed_event_data, 'sample_id': self.current_sample_path, 'bead_samples': bead_samples})
 
             # recalculate everything if it isn't already present
             if force_recalc_histograms or not data['statistics'] or not data['histograms']:

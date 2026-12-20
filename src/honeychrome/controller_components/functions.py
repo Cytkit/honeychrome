@@ -154,6 +154,8 @@ def _blank_na_keywords(meta, path):
 
 # Events per block when reading, unmixing and writing large files.
 FCS_CHUNK_EVENTS = 2_000_000
+# Rows FcsEventReader converts at a time, so each slice stays in cache.
+READ_ROWS = 16_384
 
 
 class FcsEventReader:
@@ -249,19 +251,40 @@ class FcsEventReader:
     def read(self, start: int, stop: int) -> np.ndarray:
         """Events start:stop as an (n, len(channels)) float64 array."""
         block = self._events[start:stop]
-        out = np.zeros((len(block), len(self.channels)), dtype=np.float64)
+        n = len(block)
+        out = np.empty((n, len(self.channels)), dtype=np.float64)
         present = self._columns >= 0
-        out[:, present] = block[:, self._columns[present]]
-        for j, time_step, decades, pnr, log0, gain in self._scaling:
-            col = out[:, j]
-            if time_step is not None:
-                col = col * time_step
-            if decades > 0:
-                col = (10 ** (decades * col / pnr)) * log0
-            if gain != 1.0 and gain != 0:
-                col = col / gain
-            out[:, j] = col
-        np.nan_to_num(out, copy=False, nan=0.0)
+        all_present = bool(present.all())
+        if not all_present:
+            out[:, ~present] = 0.0
+        cols = self._columns[present]
+        dest = np.flatnonzero(present)
+        in_order = all_present and np.array_equal(cols, np.arange(block.shape[1]))
+        scaled = [sc for sc in self._scaling
+                  if sc[1] is not None or sc[2] > 0 or (sc[5] != 1.0 and sc[5] != 0)]
+        # in slices of rows that stay in cache: gather, scale, then replace NaN (0) and infinities
+        for lo in range(0, n, READ_ROWS):
+            hi = min(lo + READ_ROWS, n)
+            part = out[lo:hi]
+            if in_order:
+                part[...] = block[lo:hi]
+            else:
+                rows = np.asarray(block[lo:hi], dtype=np.float64)
+                if all_present:
+                    np.take(rows, cols, axis=1, out=part)
+                else:
+                    part[:, dest] = rows[:, cols]
+            for j, time_step, decades, pnr, log0, gain in scaled:
+                col = part[:, j]
+                if time_step is not None:
+                    col = col * time_step
+                if decades > 0:
+                    col = (10 ** (decades * col / pnr)) * log0
+                if gain != 1.0 and gain != 0:
+                    col = col / gain
+                part[:, j] = col
+            if not np.isfinite(part).all():
+                np.nan_to_num(part, copy=False, nan=0.0)
         return out
 
     def close(self):
