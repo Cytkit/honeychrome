@@ -335,7 +335,8 @@ def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(vie
     assert view.controller.experiment.experiment_type == 'unmixed'
     assert _current_tab(window) == 'Unmixed Data' and view.controller.current_mode == 'unmixed'
     assert not window.tabs.isTabEnabled(_tab(window, 'AutoSpectral'))
-    assert window.tabs.isTabEnabled(_tab(window, 'Raw Data'))
+    hidden = [window.tabs.tabText(i) for i in range(window.tabs.count()) if not window.tabs.isTabVisible(i)]
+    assert hidden == ['Raw Data', 'AutoSpectral']
     assert window.tabs.isTabEnabled(_tab(window, 'Spectral Process'))
     assert 'Import FCS Files' in window.tip_unmixed.findChild(QLabel).text()
 
@@ -348,6 +349,7 @@ def test_raw_experiment_still_opens_on_raw_data_with_every_tab(view, qtbot, monk
     assert view.controller.experiment.experiment_type == 'raw'
     assert _current_tab(window) == 'Raw Data' and view.controller.current_mode == 'raw'
     assert all(window.tabs.isTabEnabled(i) for i in range(window.tabs.count()))
+    assert all(window.tabs.isTabVisible(i) for i in range(window.tabs.count()))
 
 
 def test_file_menu_creates_an_unmixed_experiment(view, qtbot, monkeypatch, tmp_path):
@@ -391,7 +393,7 @@ def test_unmixed_experiment_shows_its_data_once_the_files_are_imported(view, qtb
                                rtol=1e-5, atol=1e-2)
 
 
-def test_raw_data_tab_of_an_unmixed_experiment_shows_its_plots(view, qtbot, monkeypatch, tmp_path):
+def test_plots_of_an_unmixed_experiment_are_not_left_hidden(view, qtbot, monkeypatch, tmp_path):
     (tmp_path / 'exports').mkdir()
     files, _shown = _honeychrome_exports(tmp_path / 'exports')
     _choose_new_file(monkeypatch, tmp_path / 'unmixed')
@@ -409,8 +411,6 @@ def test_raw_data_tab_of_an_unmixed_experiment_shows_its_plots(view, qtbot, monk
     assert raw_plots
     # a hidden plot stays hidden when its tab is shown, unless a resize happens to lay the grid out again
     assert not any(plot.isHidden() for plot in raw_plots)
-    window.tabs.setCurrentIndex(_tab(window, 'Raw Data'))
-    qtbot.waitUntil(lambda: all(plot.isVisible() for plot in raw_plots), timeout=2000)
 
 
 # --- Experiment Settings -----------------------------------------------------------------

@@ -384,9 +384,10 @@ class MainWindow(QMainWindow):
         autospectral_tab_layout.addWidget(self.autospectral_widget)
         self.tabs.addTab(autospectral_tab_widget, AUTOSPECTRAL_TAB_NAME)
         if self.controller.experiment.experiment_type == 'unmixed':
-            index = self.tabs.indexOf(autospectral_tab_widget)
-            self.tabs.setTabEnabled(index, False)
-            self.tabs.setTabToolTip(index, 'Not used for experiments made from unmixed FCS files')
+            # not used for experiments made from unmixed FCS files
+            for tab in (self.raw_tab, autospectral_tab_widget):
+                self.tabs.setTabVisible(self.tabs.indexOf(tab), False)
+            self.tabs.setTabEnabled(self.tabs.indexOf(autospectral_tab_widget), False)
 
         # --- Unmixed ---
         self.unmixed_tab = QWidget()
