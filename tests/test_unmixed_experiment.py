@@ -337,7 +337,7 @@ def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(vie
     assert not window.tabs.isTabEnabled(_tab(window, 'AutoSpectral'))
     hidden = [window.tabs.tabText(i) for i in range(window.tabs.count()) if not window.tabs.isTabVisible(i)]
     assert hidden == ['Raw Data', 'AutoSpectral']
-    assert window.tabs.isTabEnabled(_tab(window, 'Spectral Process'))
+    assert window.tabs.isTabEnabled(_tab(window, 'Compensation'))
     assert 'Import FCS Files' in window.tip_unmixed.findChild(QLabel).text()
 
 
@@ -350,6 +350,38 @@ def test_raw_experiment_still_opens_on_raw_data_with_every_tab(view, qtbot, monk
     assert _current_tab(window) == 'Raw Data' and view.controller.current_mode == 'raw'
     assert all(window.tabs.isTabEnabled(i) for i in range(window.tabs.count()))
     assert all(window.tabs.isTabVisible(i) for i in range(window.tabs.count()))
+    assert 'Compensation' not in [window.tabs.tabText(i) for i in range(window.tabs.count())]
+    assert not window.help_spectral_process.isHidden() and not window.spectral_controls_editor.isHidden()
+
+
+def _spectral_model_parts(window):
+    return (window.help_spectral_process, window.spectral_controls_editor, window.profiles_viewer,
+            window.similarity_viewer, window.hotspot_viewer, window.unmixing_viewer)
+
+
+def test_compensation_tab_of_an_unmixed_experiment_shows_only_the_fine_tuning(view, qtbot, monkeypatch, tmp_path):
+    (tmp_path / 'exports').mkdir()
+    files, _shown = _honeychrome_exports(tmp_path / 'exports')
+    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
+    qtbot.mouseClick(view.splash.btn_new_unmixed, Qt.MouseButton.LeftButton)
+    controller = view.controller
+    for path in files:
+        shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)
+    ImportFCSController(controller.experiment).reconfigure_experiment_from_fcs_files()
+    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
+    view.bus.reloadExpRequested.emit()
+    window = view.main_window
+    with qtbot.waitSignal(view.bus.statusMessage, timeout=10000,
+                          check_params_cb=lambda message: 'Loaded sample' in message):
+        view.bus.loadSampleRequested.emit(_sample(controller, 'plain_sample'))
+
+    window.tabs.setCurrentIndex(_tab(window, 'Compensation'))
+    assert controller.current_mode == 'process'  # the controller still knows the tab as the Spectral Process
+    assert controller.data_for_cytometry_plots is controller.data_for_cytometry_plots_process
+    view.bus.cleaningActivated.emit(True)  # as the saved "Show AutoSpectral Cleaning" box does
+    view.bus.spectralProcessRefreshed.emit()  # refreshes every heatmap, which shows itself
+    parts = (*_spectral_model_parts(window), window.cleaning_section, window.compensation_editor, window.nxn_viewer)
+    assert [part for part in parts if part.isVisible()] == [window.compensation_editor, window.nxn_viewer]
 
 
 def test_file_menu_creates_an_unmixed_experiment(view, qtbot, monkeypatch, tmp_path):
