@@ -16,7 +16,7 @@ import pytest
 import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QFileDialog, QLabel
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QLabel
 
 from honeychrome.controller import Controller
 from honeychrome.controller_components import functions as fn
@@ -411,3 +411,94 @@ def test_raw_data_tab_of_an_unmixed_experiment_shows_its_plots(view, qtbot, monk
     assert not any(plot.isHidden() for plot in raw_plots)
     window.tabs.setCurrentIndex(_tab(window, 'Raw Data'))
     qtbot.waitUntil(lambda: all(plot.isVisible() for plot in raw_plots), timeout=2000)
+
+
+# --- Experiment Settings -----------------------------------------------------------------
+
+def _experiment_settings(controller, qtbot):
+    from honeychrome.view_components.configuration_dialogs import ExperimentSettings
+
+    dialog = ExperimentSettings(controller.experiment, None)
+    qtbot.addWidget(dialog)
+    return dialog
+
+
+def _folder_rows(dialog):
+    """Label and enabled state of each folder row, as the user sees them."""
+    form = dialog.findChild(QFormLayout)
+    fields = (dialog.raw_samples_subdirectory_lineedit, dialog.single_stain_controls_subdirectory_lineedit,
+              dialog.unmixed_samples_subdirectory_lineedit)
+    return [(form.labelForField(field).text(), field.isEnabled()) for field in fields]
+
+
+def test_experiment_settings_of_a_raw_experiment_name_the_export_folder(tmp_path, qtbot):
+    controller = Controller()
+    controller.new_experiment(tmp_path / 'raw')
+
+    assert _folder_rows(_experiment_settings(controller, qtbot)) == [
+        ('Raw Samples Folder', True), ('Single Stain Controls Folder:', True), ('Export Folder:', True)]
+
+
+def test_experiment_settings_of_an_unmixed_experiment_do_not_mention_raw_data(tmp_path, qtbot):
+    dialog = _experiment_settings(_new_unmixed_experiment(tmp_path), qtbot)
+
+    assert _folder_rows(dialog) == [
+        ('Unmixed Samples Folder:', True), ('Single Stain Controls Folder:', False), ('Export Folder:', True)]
+    assert 'Raw' not in dialog.findChild(QFormLayout).labelForField(dialog.magnitude_ceiling_combo).text()
+
+
+@pytest.mark.parametrize('experiment_type, samples, controls', [
+    ('raw', 'Raw', 'Raw/Single stain controls'),
+    ('unmixed', 'Unmixed', 'Unmixed/Single stain controls'),
+])
+def test_restore_defaults_gives_the_folders_of_the_experiment_type(experiment_type, samples, controls, tmp_path, qtbot):
+    controller = Controller()
+    controller.new_experiment(tmp_path / experiment_type, experiment_type=experiment_type)
+    dialog = _experiment_settings(controller, qtbot)
+    dialog.raw_samples_subdirectory_lineedit.setText('Elsewhere')
+    dialog.single_stain_controls_subdirectory_lineedit.setText('Elsewhere/Controls')
+    dialog.unmixed_samples_subdirectory_lineedit.setText('Exports')
+
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.RestoreDefaults).click()
+    dialog.handle_accept()
+    raw = controller.experiment.settings['raw']
+    assert (raw['raw_samples_subdirectory'], raw['single_stain_controls_subdirectory'], _export_folder(controller)) == (
+        samples, controls, 'Export/Unmixed')
+
+
+@pytest.mark.parametrize('experiment_type, export_folder', [
+    ('unmixed', 'Unmixed'),
+    ('unmixed', 'Unmixed/Exports'),
+    ('raw', 'Raw/Single stain controls/Exports'),
+])
+def test_export_folder_inside_a_samples_folder_is_refused(experiment_type, export_folder, tmp_path, qtbot, monkeypatch):
+    from honeychrome.view_components import configuration_dialogs
+
+    shown = []
+
+    class MessageBox:
+        @staticmethod
+        def warning(parent, title, text):
+            shown.append(text)
+
+    monkeypatch.setattr(configuration_dialogs, 'QMessageBox', MessageBox)
+    controller = Controller()
+    controller.new_experiment(tmp_path / experiment_type, experiment_type=experiment_type)
+    dialog = _experiment_settings(controller, qtbot)
+
+    dialog.unmixed_samples_subdirectory_lineedit.setText(export_folder)
+    dialog.handle_accept()
+    assert _export_folder(controller) == 'Export/Unmixed'
+    assert len(shown) == 1 and 'export' in shown[0].lower()
+    assert dialog.result() != QDialog.DialogCode.Accepted
+
+
+def test_experiment_settings_of_a_1_0_0_experiment_are_accepted_unchanged(tmp_path, qtbot):
+    controller = Controller()
+    controller.load_experiment(_copy(OLD_KITS, '1.0.0', tmp_path))
+    before = json.loads(json.dumps(controller.experiment.settings, default=str))
+    dialog = _experiment_settings(controller, qtbot)
+
+    dialog.handle_accept()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    assert json.loads(json.dumps(controller.experiment.settings, default=str)) == before

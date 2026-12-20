@@ -96,6 +96,14 @@ class ExperimentFileError(ValueError):
     """An experiment file that cannot be read as an experiment; the message is for the user."""
 
 
+def input_folders(experiment_type):
+    """Default samples and single-stain controls folders of an experiment of *experiment_type*."""
+    if experiment_type == 'unmixed':
+        # Unmixed/ holds the input files; exports go to Export/Unmixed
+        return {'raw_samples_subdirectory': 'Unmixed', 'single_stain_controls_subdirectory': 'Unmixed/Single stain controls'}
+    return {key: settings_default['raw'][key] for key in ('raw_samples_subdirectory', 'single_stain_controls_subdirectory')}
+
+
 def _add_experiment_type(file_data):
     file_data['settings'].setdefault('experiment_type', 'raw')
 
@@ -154,10 +162,7 @@ class ExperimentModel:
         self.statistics = []
         self.new_identity()
         self.settings['experiment_type'] = experiment_type
-        if experiment_type == 'unmixed':
-            # Unmixed/ holds the input files; exports go to Export/Unmixed
-            self.settings['raw']['raw_samples_subdirectory'] = 'Unmixed'
-            self.settings['raw']['single_stain_controls_subdirectory'] = 'Unmixed/Single stain controls'
+        self.settings['raw'].update(input_folders(experiment_type))
 
         ### set up default raw gating, raw transforms, raw plots ---- check that this corresponds with default channels
         self.cytometry['raw_transforms'] = assign_default_transforms(self.settings['raw'])
