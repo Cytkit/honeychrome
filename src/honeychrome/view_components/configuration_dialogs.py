@@ -778,7 +778,7 @@ class ExperimentSettings(QDialog):
 
         self.unmixed_samples_subdirectory_lineedit = FolderSelectorLineEdit(requirement='unmixed', experiment_path=str(experiment_path), current_path=str(experiment_path / self.settings['unmixed']['unmixed_samples_subdirectory']))
         self.unmixed_samples_subdirectory_lineedit.setToolTip('Exported unmixed FCS files are saved here; reports are saved in the Reports folder')
-        form.addRow("Export Folder:", self.unmixed_samples_subdirectory_lineedit)
+        form.addRow("FCS Export Folder:", self.unmixed_samples_subdirectory_lineedit)
 
         self.magnitude_ceiling_combo = QComboBox()
         self.magnitude_ceiling_combo.addItems(magnitude_ceilings)
@@ -828,8 +828,8 @@ class ExperimentSettings(QDialog):
 
     def handle_accept(self):
         if self._export_folder_is_scanned():
-            QMessageBox.warning(self, 'Export Folder',
-                                'The export folder cannot be a samples folder or a folder inside one: '
+            QMessageBox.warning(self, 'FCS Export Folder',
+                                'The FCS export folder cannot be a samples folder or a folder inside one: '
                                 'Honeychrome would read the exported files as new samples.')
             return
         self.save_settings()

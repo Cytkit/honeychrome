@@ -436,14 +436,14 @@ def test_experiment_settings_of_a_raw_experiment_name_the_export_folder(tmp_path
     controller.new_experiment(tmp_path / 'raw')
 
     assert _folder_rows(_experiment_settings(controller, qtbot)) == [
-        ('Raw Samples Folder', True), ('Single Stain Controls Folder:', True), ('Export Folder:', True)]
+        ('Raw Samples Folder', True), ('Single Stain Controls Folder:', True), ('FCS Export Folder:', True)]
 
 
 def test_experiment_settings_of_an_unmixed_experiment_do_not_mention_raw_data(tmp_path, qtbot):
     dialog = _experiment_settings(_new_unmixed_experiment(tmp_path), qtbot)
 
     assert _folder_rows(dialog) == [
-        ('Unmixed Samples Folder:', True), ('Single Stain Controls Folder:', False), ('Export Folder:', True)]
+        ('Unmixed Samples Folder:', True), ('Single Stain Controls Folder:', False), ('FCS Export Folder:', True)]
     assert 'Raw' not in dialog.findChild(QFormLayout).labelForField(dialog.magnitude_ceiling_combo).text()
 
 
