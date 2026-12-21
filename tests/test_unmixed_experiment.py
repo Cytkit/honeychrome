@@ -254,6 +254,30 @@ def test_facsdiscover_unmixed_files_can_be_imported(tmp_path):
     assert _fluorescence(controller) == ['BV421-A', 'PE-A']
 
 
+def test_conventional_files_are_compensated_with_their_spillover_as_flowjo_does(tmp_path):
+    # FACSDiva writes uncompensated values and the compensation it computed as $SPILLOVER
+    fluorescence = ['FITC-A', 'PE-A', 'APC-A', 'BV421-A']
+    spillover = np.eye(4)
+    spillover[0, 1] = 0.2  # FITC spills 20% into PE
+    text = ','.join(['4', *fluorescence, *[f'{v:g}' for v in spillover.ravel()]])
+    names = ['Time', 'FSC-A', 'FSC-H', 'FSC-W', 'SSC-A', 'SSC-H', 'SSC-W', *fluorescence]
+    markers = {'FITC-A': 'CD3', 'PE-A': 'CD4', 'APC-A': 'CD8', 'BV421-A': 'CD19'}
+    files, events = _vendor_files(tmp_path / 'diva', 'LSRFortessa', 'BD FACSDiva Software Version 9.0', names,
+                                  markers, spillover=text)
+    controller = _import(_new_unmixed_experiment(tmp_path), files)
+
+    assert _fluorescence(controller) == fluorescence
+    raw = controller.experiment.settings['raw']
+    assert [raw['event_channels_pnn'][i] for i in raw['scatter_channel_ids']] == names[1:7]
+    labels = controller.data_for_cytometry_plots_unmixed['pnn_labels']
+    assert [labels[ch] for ch in fluorescence] == ['CD3 FITC-A', 'CD4 PE-A', 'CD8 APC-A', 'CD19 BV421-A']
+    for name, values in events.items():
+        found = _unmixed_values(controller, _sample(controller, name), fluorescence)
+        compensated = np.column_stack([values[ch] for ch in fluorescence]) @ np.linalg.inv(spillover)
+        for i, ch in enumerate(fluorescence):
+            np.testing.assert_allclose(found[ch], compensated[:, i], rtol=1e-5, atol=1e-2, err_msg=f'{name} {ch}')
+
+
 @pytest.mark.parametrize('experiment_type', ['raw', 'unmixed'])
 def test_notes_about_unmixing_with_controls_are_for_raw_experiments_only(experiment_type, tmp_path, recwarn):
     # two instruments, and BV421 detector settings far apart
