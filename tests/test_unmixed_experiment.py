@@ -301,7 +301,7 @@ def test_unmixed_experiment_shows_a_histogram_of_each_fluorescence_channel(tmp_p
 
 
 def _nxn_histograms(kit, first_tab):
-    """The NxN histograms of the Spectral Process (Compensation) tab, opened after *first_tab*."""
+    """The NxN histograms of the Spectral Process tab, opened after *first_tab*."""
     controller = Controller()
     controller.load_experiment(kit)
     controller.set_mode(first_tab)
@@ -314,7 +314,7 @@ def _nxn_histograms(kit, first_tab):
 
 @pytest.mark.parametrize('experiment_type', ['raw', 'unmixed'])
 def test_nxn_plots_are_the_same_whichever_tab_was_open_before(experiment_type, tmp_path):
-    # an unmixed experiment always opens on Unmixed Data before the Compensation tab
+    # an unmixed experiment always opens on Unmixed Data before the Spectral Process tab
     if experiment_type == 'raw':
         controller = _raw_experiment(tmp_path)
     else:
@@ -390,7 +390,8 @@ def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(vie
     assert not window.tabs.isTabEnabled(_tab(window, 'AutoSpectral'))
     hidden = [window.tabs.tabText(i) for i in range(window.tabs.count()) if not window.tabs.isTabVisible(i)]
     assert hidden == ['Raw Data', 'AutoSpectral']
-    assert window.tabs.isTabEnabled(_tab(window, 'Compensation'))
+    assert window.tabs.isTabEnabled(_tab(window, 'Spectral Process'))
+    assert 'Compensation' not in [window.tabs.tabText(i) for i in range(window.tabs.count())]  # spectral terms only
     assert 'Import FCS Files' in window.tip_unmixed.findChild(QLabel).text()
 
 
@@ -403,7 +404,6 @@ def test_raw_experiment_still_opens_on_raw_data_with_every_tab(view, qtbot, monk
     assert _current_tab(window) == 'Raw Data' and view.controller.current_mode == 'raw'
     assert all(window.tabs.isTabEnabled(i) for i in range(window.tabs.count()))
     assert all(window.tabs.isTabVisible(i) for i in range(window.tabs.count()))
-    assert 'Compensation' not in [window.tabs.tabText(i) for i in range(window.tabs.count())]
     assert not window.help_spectral_process.isHidden() and not window.spectral_controls_editor.isHidden()
 
 
@@ -412,7 +412,7 @@ def _spectral_model_parts(window):
             window.similarity_viewer, window.hotspot_viewer, window.unmixing_viewer)
 
 
-def test_compensation_tab_of_an_unmixed_experiment_shows_only_the_fine_tuning(view, qtbot, monkeypatch, tmp_path):
+def test_spectral_process_of_an_unmixed_experiment_shows_only_the_fine_tuning(view, qtbot, monkeypatch, tmp_path):
     (tmp_path / 'exports').mkdir()
     files, _shown = _honeychrome_exports(tmp_path / 'exports')
     _choose_new_file(monkeypatch, tmp_path / 'unmixed')
@@ -428,8 +428,8 @@ def test_compensation_tab_of_an_unmixed_experiment_shows_only_the_fine_tuning(vi
                           check_params_cb=lambda message: 'Loaded sample' in message):
         view.bus.loadSampleRequested.emit(_sample(controller, 'plain_sample'))
 
-    window.tabs.setCurrentIndex(_tab(window, 'Compensation'))
-    assert controller.current_mode == 'process'  # the controller still knows the tab as the Spectral Process
+    window.tabs.setCurrentIndex(_tab(window, 'Spectral Process'))
+    assert controller.current_mode == 'process'
     assert controller.data_for_cytometry_plots is controller.data_for_cytometry_plots_process
     view.bus.cleaningActivated.emit(True)  # as the saved "Show AutoSpectral Cleaning" box does
     view.bus.spectralProcessRefreshed.emit()  # refreshes every heatmap, which shows itself

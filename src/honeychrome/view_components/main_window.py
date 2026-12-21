@@ -373,12 +373,9 @@ class MainWindow(QMainWindow):
         self.process_layout.addWidget(self.nxn_viewer)
         self.process_layout.addStretch()
         self.process_tab.setLayout(self.process_layout)
-        process_index = self.tabs.addTab(scroll_area, "Spectral Process")
-        # the controller and plugins know this tab as the Spectral Process, whatever its title
-        self.tabs.tabBar().setTabData(process_index, 'Spectral Process')
+        self.tabs.addTab(scroll_area, "Spectral Process")
         if unmixed:
-            # files unmixed elsewhere only need their compensation fine-tuned
-            self.tabs.setTabText(process_index, 'Compensation')
+            # files unmixed elsewhere only need their compensation fine-tuned;
             # a hidden holder, as the heatmaps show themselves whenever they are refreshed
             self._spectral_model_holder = QWidget(self)
             self._spectral_model_holder.hide()
@@ -636,7 +633,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message)
 
     def on_tab_changed(self, index):
-        tab_name = self.tabs.tabBar().tabData(index) or self.tabs.tabText(index)
+        tab_name = self.tabs.tabText(index)
         logger.info(f'View: tab changed {tab_name}')
         # Focus mode belongs to the tab it was turned on in.
         self.action_focus.setChecked(False)
