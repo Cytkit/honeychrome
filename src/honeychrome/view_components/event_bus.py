@@ -4,7 +4,6 @@ from PySide6.QtCore import QObject, Signal
 class EventBus(QObject):
     ### experiment file actions
     newExpRequested = Signal() #new exp dialog
-    newUnmixedExpRequested = Signal() #new exp dialog, for already-unmixed FCS files
     newExpRequestedFromTemplate = Signal() #new exp dialog
     newExpRequestedFromThisTemplate = Signal() #new exp dialog from specified template
     openExpRequested = Signal() #open exp dialog

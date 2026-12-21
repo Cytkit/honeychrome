@@ -16,7 +16,8 @@ import pytest
 import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QLabel
+from PySide6.QtWidgets import (QAbstractButton, QCommandLinkButton, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+                               QLabel, QPushButton)
 
 from honeychrome.controller import Controller
 from honeychrome.controller_components import functions as fn
@@ -396,6 +397,33 @@ def _choose_new_file(monkeypatch, path):
     monkeypatch.setattr(view_module, 'NewFileDialog', Dialog)
 
 
+def _choose_in_new_experiment_dialog(monkeypatch, choice):
+    """Answer the New Experiment dialog by clicking the button titled *choice*, or cancel it when None."""
+    from honeychrome import view as view_module
+    from honeychrome.view_components.new_file_dialog import NewExperimentDialog
+
+    class Dialog(NewExperimentDialog):
+        def exec(self):
+            if choice is None:
+                self.reject()
+            else:
+                next(b for b in self.findChildren(QAbstractButton) if b.text() == choice).click()
+            return self.result()
+
+    monkeypatch.setattr(view_module, 'NewExperimentDialog', Dialog)
+
+
+def _new_experiment(view, qtbot, monkeypatch, path, choice):
+    """New Experiment on the splash screen, answered with the button *choice* and the file *path*."""
+    _choose_in_new_experiment_dialog(monkeypatch, choice)
+    _choose_new_file(monkeypatch, path)
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+    return view.main_window
+
+
+ACQUISITION, IMPORT_RAW, IMPORT_UNMIXED = 'Acquisition from an Instrument', 'Import Raw Data', 'Import Unmixed Data'
+
+
 def _tab(window, title):
     return next(i for i in range(window.tabs.count()) if window.tabs.tabText(i) == title)
 
@@ -405,10 +433,8 @@ def _current_tab(window):
 
 
 def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(view, qtbot, monkeypatch, tmp_path):
-    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
-    qtbot.mouseClick(view.splash.btn_new_unmixed, Qt.MouseButton.LeftButton)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED)
 
-    window = view.main_window
     assert view.controller.experiment.experiment_type == 'unmixed'
     assert _current_tab(window) == 'Unmixed Data' and view.controller.current_mode == 'unmixed'
     assert not window.tabs.isTabEnabled(_tab(window, 'AutoSpectral'))
@@ -420,10 +446,8 @@ def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(vie
 
 
 def test_raw_experiment_still_opens_on_raw_data_with_every_tab(view, qtbot, monkeypatch, tmp_path):
-    _choose_new_file(monkeypatch, tmp_path / 'raw')
-    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'raw', ACQUISITION)
 
-    window = view.main_window
     assert view.controller.experiment.experiment_type == 'raw'
     assert _current_tab(window) == 'Raw Data' and view.controller.current_mode == 'raw'
     assert all(window.tabs.isTabEnabled(i) for i in range(window.tabs.count()))
@@ -439,8 +463,7 @@ def _spectral_model_parts(window):
 def test_spectral_process_of_an_unmixed_experiment_shows_only_the_fine_tuning(view, qtbot, monkeypatch, tmp_path):
     (tmp_path / 'exports').mkdir()
     files, _shown = _honeychrome_exports(tmp_path / 'exports')
-    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
-    qtbot.mouseClick(view.splash.btn_new_unmixed, Qt.MouseButton.LeftButton)
+    _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED)
     controller = view.controller
     for path in files:
         shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)
@@ -461,23 +484,59 @@ def test_spectral_process_of_an_unmixed_experiment_shows_only_the_fine_tuning(vi
     assert [part for part in parts if part.isVisible()] == [window.compensation_editor, window.nxn_viewer]
 
 
-def test_file_menu_creates_an_unmixed_experiment(view, qtbot, monkeypatch, tmp_path):
-    _choose_new_file(monkeypatch, tmp_path / 'raw')
-    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
-    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
-    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
+def test_new_experiment_dialog_offers_three_ways_to_start(qtbot):
+    from honeychrome.view_components.new_file_dialog import NewExperimentDialog
 
-    action = next(a for a in view.main_window.findChildren(QAction) if a.text() == 'New Experiment (unmixed FCS files)')
-    action.trigger()
+    dialog = NewExperimentDialog()
+    qtbot.addWidget(dialog)
+    buttons = {b.text(): b for b in dialog.findChildren(QCommandLinkButton)}
+    assert list(buttons) == [ACQUISITION, IMPORT_RAW, IMPORT_UNMIXED]
+    assert 'single-stain controls' in buttons[IMPORT_RAW].description()
+    assert 'fine-tune' in buttons[IMPORT_UNMIXED].description()
+
+
+@pytest.mark.parametrize('choice, experiment_type, opens_import', [
+    (ACQUISITION, 'raw', False),
+    (IMPORT_RAW, 'raw', True),
+    (IMPORT_UNMIXED, 'unmixed', True),
+])
+def test_new_experiment_starts_the_way_the_user_chose(choice, experiment_type, opens_import, view, qtbot,
+                                                      monkeypatch, tmp_path):
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', choice)
+
+    assert view.controller.experiment.experiment_type == experiment_type
+    import_dialog = window._import_fcs_dialog
+    assert (import_dialog is not None and import_dialog.isVisible()) == opens_import
+
+
+def test_cancelling_the_new_experiment_dialog_creates_nothing(view, qtbot, monkeypatch, tmp_path):
+    assert _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', None) is None
+    assert not list(tmp_path.iterdir())
+    assert view.current_window is view.splash
+
+
+def test_file_menu_new_experiment_offers_the_same_choices(view, qtbot, monkeypatch, tmp_path):
+    _new_experiment(view, qtbot, monkeypatch, tmp_path / 'raw', ACQUISITION)
+    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
+    _choose_in_new_experiment_dialog(monkeypatch, IMPORT_UNMIXED)
+    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
+
+    actions = {a.text(): a for a in view.main_window.findChildren(QAction)}
+    assert 'New Experiment (unmixed FCS files)' not in actions
+    actions['New Experiment (default template)'].trigger()
     assert view.controller.experiment.experiment_type == 'unmixed'
     assert _current_tab(view.main_window) == 'Unmixed Data'
+
+
+def test_splash_screen_starts_every_new_experiment_from_one_button(view):
+    texts = [b.text() for b in view.splash.findChildren(QPushButton)]
+    assert 'New Experiment' in texts and 'New Experiment from Unmixed FCS Files' not in texts
 
 
 def test_unmixed_experiment_shows_its_data_once_the_files_are_imported(view, qtbot, monkeypatch, tmp_path):
     (tmp_path / 'exports').mkdir()
     files, shown = _honeychrome_exports(tmp_path / 'exports')
-    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
-    qtbot.mouseClick(view.splash.btn_new_unmixed, Qt.MouseButton.LeftButton)
+    _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED)
     controller = view.controller
     for path in files:
         shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)
@@ -505,8 +564,7 @@ def test_unmixed_experiment_shows_its_data_once_the_files_are_imported(view, qtb
 def test_plots_of_an_unmixed_experiment_are_not_left_hidden(view, qtbot, monkeypatch, tmp_path):
     (tmp_path / 'exports').mkdir()
     files, _shown = _honeychrome_exports(tmp_path / 'exports')
-    _choose_new_file(monkeypatch, tmp_path / 'unmixed')
-    qtbot.mouseClick(view.splash.btn_new_unmixed, Qt.MouseButton.LeftButton)
+    _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED)
     controller = view.controller
     for path in files:
         shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)

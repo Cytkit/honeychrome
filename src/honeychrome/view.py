@@ -56,7 +56,7 @@ from honeychrome.view_components.splash_dialog import SplashScreen
 from honeychrome.view_components.main_window import MainWindow
 from honeychrome.controller_components.functions import add_recent_file
 from honeychrome.settings import experiments_folder, file_extension
-from honeychrome.view_components.new_file_dialog import NewFileDialog
+from honeychrome.view_components.new_file_dialog import NewExperimentDialog, NewFileDialog
 from honeychrome import __version__
 
 import pyqtgraph as pg
@@ -112,7 +112,6 @@ class View(QObject):
     def _connect_signals(self):
         # file actions
         self.bus.newExpRequested.connect(self.new_experiment)
-        self.bus.newUnmixedExpRequested.connect(self.new_unmixed_experiment)
         self.bus.newExpRequestedFromTemplate.connect(self.new_from_template)
         self.bus.newExpRequestedFromThisTemplate.connect(self.new_from_this_template)
         self.bus.openExpRequested.connect(self.open_experiment)
@@ -225,7 +224,7 @@ class View(QObject):
     def load_main_window_with_experiment_and_template(self, experiment_file, new=False, template_path=None,
                                                       experiment_type='raw'):
         if self._reload_refused():
-            return
+            return False
         try:
             self.current_window.blockSignals(True)
 
@@ -269,12 +268,14 @@ class View(QObject):
                 status = 'Experiment ready.'
             self.bus.statusMessage.emit(status)
             # QTimer.singleShot(0, lambda: self.bus.statusMessage.emit(f'Failed to load sample.'))
+            return True
 
         except (FileNotFoundError, ExperimentFileError) as e:
             warnings.warn(f'{e}')
             self.current_window.blockSignals(False)
             if self.bus:
                 self.bus.warningMessage.emit(f'{e}')
+            return False
 
 
     @Slot(str)
@@ -419,14 +420,10 @@ class View(QObject):
 
     @Slot()
     def new_experiment(self):
-        self._new_experiment('raw')
-
-    @Slot()
-    def new_unmixed_experiment(self):
-        self._new_experiment('unmixed')
-
-    def _new_experiment(self, experiment_type):
         if self._reload_refused():
+            return
+        start = NewExperimentDialog(self.current_window)
+        if start.exec() != QDialog.Accepted:
             return
         # Modal: the experiment is loaded only after the native save panel has
         # fully closed, because loading closes the window that owns the dialog.
@@ -434,7 +431,10 @@ class View(QObject):
         if new_file_dialog.exec() == QFileDialog.Accepted:
             file = Path(new_file_dialog.selectedFiles()[0]).with_suffix('.kit')
             add_recent_file(file)
-            self.load_main_window_with_experiment_and_template(file, new=True, experiment_type=experiment_type)
+            loaded = self.load_main_window_with_experiment_and_template(file, new=True,
+                                                                       experiment_type=start.experiment_type)
+            if loaded and start.import_files:
+                self.main_window.open_import_fcs_files_widget()
 
     @Slot()
     def open_experiment(self):

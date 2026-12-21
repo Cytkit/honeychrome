@@ -137,12 +137,6 @@ class SplashScreen(QDialog):
         self.btn_new.clicked.connect(self.view.new_experiment)
         layout.addWidget(self.btn_new)
 
-        self.btn_new_unmixed = QPushButton("New Experiment from Unmixed FCS Files")
-        self.btn_new_unmixed.setToolTip('Analyse FCS files that are already unmixed or compensated, '
-                                        'for example exported by SpectroFlo, FlowJo or Honeychrome')
-        self.btn_new_unmixed.clicked.connect(self.view.new_unmixed_experiment)
-        layout.addWidget(self.btn_new_unmixed)
-
         self.btn_open = QPushButton("Open Experiment")
         self.btn_open.clicked.connect(self.view.open_experiment)
         layout.addWidget(self.btn_open)
@@ -227,7 +221,6 @@ class SplashScreen(QDialog):
 
     def handle_recent_clicked(self, index):
         self.btn_new.setEnabled(False)
-        self.btn_new_unmixed.setEnabled(False)
         self.btn_open.setEnabled(False)
         self.btn_template.setEnabled(False)
         self.recent_view.setEnabled(False)

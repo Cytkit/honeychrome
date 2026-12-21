@@ -144,8 +144,6 @@ class MainWindow(QMainWindow):
         # file menu actions
         action_new = QAction(icon('file'), "New Experiment (default template)", self)
         action_new.triggered.connect(self.bus.newExpRequested)
-        action_new_unmixed = QAction(icon('file'), "New Experiment (unmixed FCS files)", self)
-        action_new_unmixed.triggered.connect(self.bus.newUnmixedExpRequested)
         action_new_from_this_template = QAction(icon('file-plus'), "New Experiment (this experiment as template)", self)
         action_new_from_this_template.triggered.connect(self.bus.newExpRequestedFromThisTemplate)
         action_new_from_choose_template = QAction(icon("file-spark"), "New Experiment (choose template)", self)
@@ -173,7 +171,6 @@ class MainWindow(QMainWindow):
         self.populate_recent_menu(recent_menu)
 
         file_menu.addAction(action_new)
-        file_menu.addAction(action_new_unmixed)
         file_menu.addAction(action_new_from_this_template)
         file_menu.addAction(action_new_from_choose_template)
         file_menu.addAction(action_open)
@@ -186,7 +183,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(action_generate_report)
         file_menu.addAction(action_quit)
         # these replace the experiment or run a heavy job
-        guard_while_busy(self.controller, action_new, action_new_unmixed, action_new_from_this_template,
+        guard_while_busy(self.controller, action_new, action_new_from_this_template,
                          action_new_from_choose_template,
                          action_open, recent_menu.menuAction(), action_import_fcs_files, action_export_all)
 
