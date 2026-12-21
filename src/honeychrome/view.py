@@ -56,7 +56,7 @@ from honeychrome.view_components.splash_dialog import SplashScreen
 from honeychrome.view_components.main_window import MainWindow
 from honeychrome.controller_components.functions import add_recent_file
 from honeychrome.settings import experiments_folder, file_extension
-from honeychrome.view_components.new_file_dialog import NewExperimentDialog, NewFileDialog
+from honeychrome.view_components.new_file_dialog import NewExperimentDialog, NewFileDialog, new_experiment_file_problem
 from honeychrome import __version__
 
 import pyqtgraph as pg
@@ -425,17 +425,23 @@ class View(QObject):
         start = NewExperimentDialog(self.current_window)
         if start.exec() != QDialog.Accepted:
             return
-        # Modal: the experiment is loaded only after the native save panel has
-        # fully closed, because loading closes the window that owns the dialog.
-        new_file_dialog = NewFileDialog(self.current_window)
-        if new_file_dialog.exec() == QFileDialog.Accepted:
+        while True:
+            # Modal: the experiment is loaded only after the native save panel has
+            # fully closed, because loading closes the window that owns the dialog.
+            new_file_dialog = NewFileDialog(self.current_window)
+            if new_file_dialog.exec() != QFileDialog.Accepted:
+                return
             file = Path(new_file_dialog.selectedFiles()[0]).with_suffix('.kit')
-            add_recent_file(file)
-            loaded = self.load_main_window_with_experiment_and_template(file, new=True,
-                                                                       experiment_type=start.experiment_type,
-                                                                       acquisition=not start.import_files)
-            if loaded and start.import_files:
-                self.main_window.open_import_fcs_files_widget()
+            problem = new_experiment_file_problem(file)
+            if problem is None:
+                break
+            QMessageBox.warning(self.current_window, 'New Experiment', problem)
+        add_recent_file(file)
+        loaded = self.load_main_window_with_experiment_and_template(file, new=True,
+                                                                   experiment_type=start.experiment_type,
+                                                                   acquisition=not start.import_files)
+        if loaded and start.import_files:
+            self.main_window.open_import_fcs_files_widget()
 
     @Slot()
     def open_experiment(self):

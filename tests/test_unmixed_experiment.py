@@ -380,19 +380,21 @@ def view(qtbot, monkeypatch):
         window.close()
 
 
-def _choose_new_file(monkeypatch, path):
-    """Answer the New Experiment file dialog with *path*."""
+def _choose_new_file(monkeypatch, *paths):
+    """Answer the New Experiment file dialogs with *paths*, one per dialog; cancel once they run out."""
     from honeychrome import view as view_module
+
+    answers = list(paths)
 
     class Dialog:
         def __init__(self, parent):
-            pass
+            self.path = answers.pop(0) if answers else None
 
         def exec(self):
-            return QFileDialog.Accepted
+            return QFileDialog.Accepted if self.path is not None else QFileDialog.Rejected
 
         def selectedFiles(self):
-            return [str(path)]
+            return [str(self.path)]
 
     monkeypatch.setattr(view_module, 'NewFileDialog', Dialog)
 
@@ -539,6 +541,47 @@ def test_cancelling_the_new_experiment_dialog_creates_nothing(view, qtbot, monke
     assert _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', None) is None
     assert not list(tmp_path.iterdir())
     assert view.current_window is view.splash
+
+
+@pytest.mark.parametrize('typed', ['taken.kit', 'taken'])
+def test_an_existing_experiment_name_is_refused_and_asked_again(typed, view, qtbot, monkeypatch, tmp_path):
+    from honeychrome import view as view_module
+
+    existing = tmp_path / 'taken.kit'
+    existing.write_text('{"kept": true}', encoding='utf-8')
+    shown = []
+    monkeypatch.setattr(view_module.QMessageBox, 'warning', lambda *args: shown.append(args[2]))
+    _choose_in_new_experiment_dialog(monkeypatch, IMPORT_RAW)
+    _choose_new_file(monkeypatch, tmp_path / typed, tmp_path / 'fresh')
+
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+    assert len(shown) == 1 and 'already exists' in shown[0]
+    assert existing.read_text(encoding='utf-8') == '{"kept": true}'
+    assert Path(view.controller.experiment.experiment_path) == tmp_path / 'fresh.kit'
+
+
+def test_an_existing_name_then_cancel_creates_nothing(view, qtbot, monkeypatch, tmp_path):
+    from honeychrome import view as view_module
+
+    (tmp_path / 'taken.kit').write_text('{}', encoding='utf-8')
+    monkeypatch.setattr(view_module.QMessageBox, 'warning', lambda *args: None)
+    _choose_in_new_experiment_dialog(monkeypatch, IMPORT_RAW)
+    _choose_new_file(monkeypatch, tmp_path / 'taken.kit')
+
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+    assert view.main_window is None and view.current_window is view.splash
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['taken.kit']
+
+
+@pytest.mark.parametrize('name, problem', [
+    ('fine', None), ('taken', 'already exists'), ('taken.kit', 'already exists'), ('bad|name', 'invalid characters'),
+])
+def test_new_experiment_names_are_checked_with_the_kit_suffix(name, problem, tmp_path):
+    from honeychrome.view_components.new_file_dialog import new_experiment_file_problem
+
+    (tmp_path / 'taken.kit').write_text('{}', encoding='utf-8')
+    found = new_experiment_file_problem(tmp_path / name)
+    assert (found is None) if problem is None else (problem in found)
 
 
 def test_file_menu_new_experiment_offers_the_same_choices(view, qtbot, monkeypatch, tmp_path):

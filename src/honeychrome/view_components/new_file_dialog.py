@@ -1,5 +1,5 @@
 from PySide6.QtWidgets import (QApplication, QCommandLinkButton, QDialog, QDialogButtonBox, QFileDialog, QLabel,
-                               QMessageBox, QVBoxLayout)
+                               QVBoxLayout)
 from pathlib import Path
 import sys
 
@@ -52,33 +52,23 @@ class NewFileDialog(QFileDialog):
         super().__init__(parent, "New Experiment Name", base_directory, "Experiment File (*.kit);;All Files (*)")
         self.setAcceptMode(QFileDialog.AcceptSave)
         self.setFileMode(QFileDialog.AnyFile)
-        self.setOption(QFileDialog.DontConfirmOverwrite, True)  # we handle overwrite ourselves
+        self.setOption(QFileDialog.DontConfirmOverwrite, True)  # checked by new_experiment_file_problem
 
-    def accept(self):
-        selected = self.selectedFiles()
-        if not selected:
-            return
 
-        path = Path(selected[0]).expanduser()
+def new_experiment_file_problem(path):
+    """Why *path*, with the .kit suffix the experiment file gets, cannot be a new experiment; None if it can.
 
-        # Basic empty-string guard
-        if not path.name.strip():
-            QMessageBox.warning(self, "Invalid Name", "Filename cannot be empty.")
-            return
-
-        # Check for invalid characters (example for Windows + common restrictions)
-        invalid_chars = set(r'\/:*?"<>|')
-        if any(c in invalid_chars for c in path.name):
-            QMessageBox.warning(self, "Invalid Name", f"Filename contains invalid characters: {invalid_chars}")
-            return
-
-        # Reject filenames that already exist
-        if path.exists():
-            QMessageBox.warning(self, "File Exists", f"The file '{path.name}' already exists.\nPlease choose another name.")
-            return
-
-        # If all checks pass, accept the dialog
-        super().accept()
+    Checked after the save panel has closed: a native panel kept open from accept() blocks the app.
+    """
+    path = Path(path).expanduser().with_suffix('.kit')
+    if not path.stem.strip():
+        return 'Filename cannot be empty.'
+    invalid_chars = set(r'\/:*?"<>|')
+    if any(c in invalid_chars for c in path.name):
+        return f'Filename contains invalid characters: {invalid_chars}'
+    if path.exists():
+        return f"The file '{path.name}' already exists.\nPlease choose another name."
+    return None
 
 
 if __name__ == "__main__":
