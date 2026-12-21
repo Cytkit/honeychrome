@@ -8,6 +8,7 @@ Trace Analyser:
 '''
 
 import multiprocessing as mp
+import pickle
 from multiprocessing import shared_memory, Lock
 import threading
 import numpy as np
@@ -61,14 +62,41 @@ def peak_start_stop_baseline(tr, threshold):
     # if no peak, then n_start=0 and n_end=end index of trace
     return n_start, n_end, baseline
 
+def fit_gaussian_peak(trace, start, stop):
+    """
+    Fit  y ≈ A*exp(-((t - t0)/w)**2) + B
+    with t0 and w fixed. Returns (A, B).
+    """
+    n = trace.size
+    t = np.arange(n)
+    t0 = (start + stop)/2
+    w = (stop - start)/2
+    g = np.exp(-((t - t0) / w) ** 2)   # the Gaussian basis
+
+    # Normal equations for X = [g, 1]  ->  (XᵀX) [A B]ᵀ = Xᵀy
+    Sg  = g.sum()
+    Sgg = g @ g
+    Sgy = g @ trace
+    Sy  = trace.sum()
+
+    det = Sgg * n - Sg * Sg
+    if det == 0.0:
+        raise ValueError("A and B are not identifiable for this (t0, w).")
+
+    area = (n * Sgy - Sg * Sy) / det
+    background = (Sgg * Sy - Sg * Sgy) / det
+    return area, background
+
 def peak_measurements(tr, n_start, n_end, deltaT, area_indices, height_indices):
     # baselines = np.concatenate((tr[:,gap:n_start-gap], tr[:,n_end-gap:]), axis=1).mean(axis=1)
     # baselines = tr[:,gap:n_start-gap].mean(axis=1)
 
     baselines = np.zeros(len(tr))
+    # areas = np.zeros(len(tr))
     for ch in range(len(tr)):
         baseline_start = np.isnan(tr[ch]).argmin() + left_gap
         baselines[ch] = tr[ch,baseline_start:n_start-gap].mean() # todo error here if empty slice, then areas and heights will be nan
+        # areas[ch], baselines[ch] = fit_gaussian_peak(tr[ch], n_start, n_end)
 
     traces_truncated_baseline_subtracted = tr[:,n_start:n_end] - baselines.reshape(-1,1)
     heights = np.max(traces_truncated_baseline_subtracted[height_indices,:], axis=1)
@@ -349,6 +377,11 @@ class TraceAnalyser(mp.Process):
                     # push to events cache anything above threshold, or failing that, any trace at all
                     if trace_push_count == 0:
                         baselines = np.median(traces[:, n_start:n_end], axis=1)
+
+                        # for ch in range(len(traces)):
+                        #     baseline_start = np.isnan(traces[ch]).argmin() + left_gap
+                        #     baselines[ch] = np.median(traces[ch, baseline_start:n_start - gap])
+
                         self.oscilloscope_traces_queue.put({'event_id': None, 'time': None,
                                                             'traces': traces_batch_scaled[last_event_index],
                                                             'n_start': n_start, 'n_end': n_end, 'peak': peak,

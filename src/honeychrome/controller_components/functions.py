@@ -1557,7 +1557,10 @@ def calc_hist2d(event_data, mask, id_channel_x, id_channel_y, transform_x, trans
 
     # make sure all unit bins get lowest LUT
     global_max_value = heatmap.max()
-    inside_max_value = heatmap[1:-1,1:-1].max()
+    try:
+        inside_max_value = heatmap[1:-1,1:-1].max()
+    except:
+        inside_max_value = 0
 
     if inside_max_value and inside_max_value < global_max_value:
         # heatmap[0,:] *= inside_max_value
@@ -1716,4 +1719,4 @@ from scipy.ndimage import gaussian_filter1d
 # sigma controls the width of the Gaussian kernel
 # truncate (default 4.0) controls kernel size; lower = faster but less accurate
 def smoothing_filter(trace):
-    return gaussian_filter1d(trace, sigma=2.0, axis=-1, truncate=4.0)
+    return gaussian_filter1d(trace, sigma=10.0, axis=-1, truncate=4.0)

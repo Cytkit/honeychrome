@@ -19,7 +19,7 @@ nearly_floor_uint16 = 65536*0.01
 nearly_ceiling_uint16 = 65536*0.99
 half_uint16 = 65536*0.5
 FSC_sense = -1
-FL_sense = -1
+FL_sense = 1
 
 # note timebases for ps5000aRunBlock command
 # 3→8 ns
@@ -56,7 +56,7 @@ B_range_text = '5V'
 deltaT = SAMPLE_INTERVAL_NS * 1e-9
 analysis_decimation = 64 # e.g. 1024 x 8ns --> 8 us, 64 --> 0.5 us
 deltaT_analysis = deltaT * analysis_decimation
-PRE_TRIGGER = 12000 # e.g. 4000 x 8ns --> 32 us
+PRE_TRIGGER = 14000 # e.g. 4000 x 8ns --> 32 us
 # POST_TRIGGER = 2000 # e.g. 6000, or total window 8000 --> 64 us
 # TOTAL_WINDOW = PRE_TRIGGER + POST_TRIGGER
 TOTAL_WINDOW = int(analysis_decimation * n_time_points_in_event * 1.1)
@@ -457,7 +457,7 @@ class Pico5000_Device:
                         else:
                             new_baseline = (baseline - nearly_floor_uint16) * adc_scale_uv/1000
 
-                        if abs(old_baseline - new_baseline) > 5:
+                        if abs(old_baseline - new_baseline) > self.threshold * 0.2:
                             self.baseline = new_baseline  # FIX 4: set the baseline first; the trigger was one baseline behind
                             self.set_pico_trigger()
 
