@@ -509,6 +509,22 @@ def test_new_experiment_starts_the_way_the_user_chose(choice, experiment_type, o
     assert (import_dialog is not None and import_dialog.isVisible()) == opens_import
 
 
+@pytest.mark.parametrize('choice, folders, button', [
+    (IMPORT_RAW, ['"Raw"', '"Single stain controls"'], 'Open Raw Subfolder'),
+    (IMPORT_UNMIXED, ['"Unmixed"'], 'Open Unmixed Subfolder'),
+])
+def test_import_dialog_names_the_folders_of_the_experiment(choice, folders, button, view, qtbot, monkeypatch,
+                                                            tmp_path):
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', choice)
+
+    import_dialog = window._import_fcs_dialog
+    text = ' '.join(label.text() for label in import_dialog.findChildren(QLabel))
+    assert all(folder in text for folder in folders)
+    if choice == IMPORT_UNMIXED:
+        assert 'Raw' not in text and 'Single stain' not in text
+    assert button in [b.text() for b in import_dialog.findChildren(QPushButton)]
+
+
 def test_cancelling_the_new_experiment_dialog_creates_nothing(view, qtbot, monkeypatch, tmp_path):
     assert _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', None) is None
     assert not list(tmp_path.iterdir())

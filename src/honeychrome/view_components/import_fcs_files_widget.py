@@ -2,6 +2,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, 
                                QLabel, QPushButton, QDialogButtonBox, QCheckBox)
 from PySide6.QtGui import QRegularExpressionValidator, QDesktopServices
 from PySide6.QtCore import QRegularExpression, Qt, QUrl, QThread, QRect
+import html
 import sys
 
 from honeychrome.controller_components.functions import get_all_subfolders_recursive
@@ -36,21 +37,34 @@ class ImportFCSFilesWidget(QDialog):
             layout.addStretch()
 
         else:
-            part_oneA_label = QLabel('''
+            if self.controller is not None and self.controller.experiment.experiment_type == 'unmixed':
+                samples_folder = self.controller.experiment.settings['raw']['raw_samples_subdirectory']
+                folder = html.escape(samples_folder)
+                files_text = f'Copy or move your unmixed FCS files into the experiment\'s "{folder}" folder using your file browser.'
+                link_text = ('Set the "Unmixed Samples Folder" in Experiment Settings to the folder of your FCS files. '
+                             '(This creates a symbolic link if the folder is outside the experiments folder.)')
+                folder_button_text = f'Open {samples_folder} Subfolder'
+            else:
+                files_text = 'Copy or move FCS files into the experiment\'s "Raw" and "Single stain controls" folders using your file browser.'
+                link_text = ('Set the "Raw" and "Single stain controls" folders in Experiment Settings to find your FCS files. '
+                             '(This creates a symbolic link if the target folder is outside the experiments folder.)')
+                folder_button_text = 'Open Raw Subfolder'
+
+            part_oneA_label = QLabel(f'''
             <h2>To import FCS files, you have two options.</h2>
             <h4>Option A: Copy/Move FCS Files</h4>
-            <p>Copy or move FCS files into the experiment's "Raw" and "Single stain controls" folders using your file browser.</p>
+            <p>{files_text}</p>
             ''')
             part_oneA_label.setTextFormat(Qt.RichText)
             part_oneA_label.setWordWrap(True)
 
-            part_oneA_button = QPushButton(icon('folder-search'), "Open Raw Subfolder")
+            part_oneA_button = QPushButton(icon('folder-search'), folder_button_text)
             part_oneA_button.clicked.connect(self.open_samples_folder)
             part_oneA_button_layout = QHBoxLayout()
 
-            part_oneB_label = QLabel('''
+            part_oneB_label = QLabel(f'''
             <h4>Option B: Link to Existing Data Folders</h4>
-            <p>Set the "Raw" and "Single stain controls" folders in Experiment Settings to find your FCS files. (This creates a symbolic link if the target folder is outside the experiments folder.)</p>
+            <p>{link_text}</p>
             ''')
             part_oneB_label.setTextFormat(Qt.RichText)
             part_oneB_label.setWordWrap(True)
