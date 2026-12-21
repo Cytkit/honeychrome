@@ -509,6 +509,16 @@ def test_new_experiment_starts_the_way_the_user_chose(choice, experiment_type, o
     assert (import_dialog is not None and import_dialog.isVisible()) == opens_import
 
 
+@pytest.mark.parametrize('choice, acquisition', [(ACQUISITION, True), (IMPORT_RAW, False), (IMPORT_UNMIXED, False)])
+def test_only_acquisition_shows_the_instrument_controls(choice, acquisition, view, qtbot, monkeypatch, tmp_path):
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', choice)
+
+    actions = {a.text(): a for a in window.findChildren(QAction)}
+    assert actions['Acquisition Panel'].isEnabled() == acquisition
+    assert actions['Gains Panel'].isEnabled() == acquisition
+    assert (window.oscilloscope_widget is not None) == acquisition
+
+
 @pytest.mark.parametrize('choice, folders, button', [
     (IMPORT_RAW, ['"Raw"', '"Single stain controls"'], 'Open Raw Subfolder'),
     (IMPORT_UNMIXED, ['"Unmixed"'], 'Open Unmixed Subfolder'),

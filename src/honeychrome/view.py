@@ -222,7 +222,7 @@ class View(QObject):
 
     @Slot(str)
     def load_main_window_with_experiment_and_template(self, experiment_file, new=False, template_path=None,
-                                                      experiment_type='raw'):
+                                                      experiment_type='raw', acquisition=True):
         if self._reload_refused():
             return False
         try:
@@ -230,7 +230,7 @@ class View(QObject):
 
             if new:
                 self.controller.new_experiment(experiment_file, template_path=template_path,
-                                               experiment_type=experiment_type)
+                                               experiment_type=experiment_type, acquisition=acquisition)
             else:
                 self.controller.load_experiment(experiment_file)
             process = self.controller.experiment.process
@@ -432,7 +432,8 @@ class View(QObject):
             file = Path(new_file_dialog.selectedFiles()[0]).with_suffix('.kit')
             add_recent_file(file)
             loaded = self.load_main_window_with_experiment_and_template(file, new=True,
-                                                                       experiment_type=start.experiment_type)
+                                                                       experiment_type=start.experiment_type,
+                                                                       acquisition=not start.import_files)
             if loaded and start.import_files:
                 self.main_window.open_import_fcs_files_widget()
 
