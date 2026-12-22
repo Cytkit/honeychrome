@@ -226,6 +226,22 @@ def _forward_slashes(value):
     return value.replace('\\', '/') if isinstance(value, str) else value
 
 
+@pytest.mark.parametrize('latest, offered', [
+    ('v1.0.0', False), ('v1.1.0', False), ('v1.1.1', True), ('v1.10.0', True), ('nightly', False)])
+def test_only_a_newer_release_is_offered_as_an_update(monkeypatch, latest, offered):
+    from honeychrome.view_components import splash_dialog
+
+    class Response:
+        def json(self):
+            return {'tag_name': latest}
+    monkeypatch.setattr(splash_dialog, '__version__', '1.1.0')
+    monkeypatch.setattr(splash_dialog.requests, 'get', lambda url, timeout: Response())
+    message = splash_dialog.check_for_updates()
+    assert (message is not None) == offered
+    if offered:
+        assert latest in message
+
+
 def _make_inputs():
     """The raw FCS files and spectra every release's experiment is made from (current code)."""
     import af_synthetic as syn
