@@ -94,7 +94,7 @@ adc_channels = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B1
 area_channels = ['FSC', 'SSC', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14'] # make sure there is equal number to n_channels_trace in instrument config
 height_channels = ['FSC']
 width_channels = ['FSC']
-height_channel_retrieved = str(instrument_settings.value("height_channel", height_channels))  # there can be more than one height channel, but currently only allowing one
+height_channel_retrieved = str(instrument_settings.value("height_channel", height_channels[0]))  # there can be more than one height channel, but currently only allowing one
 width_channel_retrieved = str(instrument_settings.value("width_channel", width_channels[0]))  # there can be more than one width channel, but currently only allowing one
 height_channels = [height_channel_retrieved]
 width_channels = [width_channel_retrieved]
@@ -265,7 +265,7 @@ raw_settings = {
 }
 
 unmixed_settings = {
-    'unmixed_samples_subdirectory': 'Unmixed',
+    'unmixed_samples_subdirectory': 'Export/Unmixed',
     'area_channels': None,
     'height_channels': None,
     'width_channels': None,
@@ -283,6 +283,7 @@ unmixed_settings = {
 }
 
 settings_default = {
+    'experiment_type': 'raw',
     'raw':raw_settings,
     'unmixed':unmixed_settings,
     'unmixing_method': 'OLS',

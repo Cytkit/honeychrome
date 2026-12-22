@@ -580,7 +580,7 @@ class SampleWidget(QWidget):
     def move_to_folder(self, path, folder):
         sample_path = self.controller.experiment_dir / path
         print(sample_path, folder)
-        shutil.move(str(sample_path), str(folder))
+        shutil.move(str(sample_path), str(self.controller.experiment_dir / folder))
         self.refresh_sample_tree()
 
     def generate_report(self):

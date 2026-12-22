@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 
+from packaging.version import Version
+
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QPushButton, QFileDialog, QLabel, QListView, QMenu, QDialog, QDialogButtonBox, QVBoxLayout as QVLayout, QStyledItemDelegate, QCheckBox, QFrame)
 from PySide6.QtCore import Qt, QSettings, QStringListModel, QPoint, QObject, QModelIndex, Signal
 from PySide6.QtGui import QPixmap, QPainter, QIcon
@@ -37,12 +39,12 @@ def check_for_updates():
                                 timeout=UPDATE_CHECK_TIMEOUT_S)
         latest_tag = response.json()["tag_name"]
 
-        if latest_tag != f"v{__version__}":
+        if Version(latest_tag) > Version(__version__):
             return f'New version {latest_tag} available! (You have v{__version__}.) <a href="https://honeychrome.cytkit.com">Update!</a>'
         else:
             return None
     except Exception:
-        return None  # Stay silent if offline
+        return None  # Stay silent if offline, or if the tag is not a version
 
 def toggle_send_debug_data_setting(checked):
     q_settings_app_config.setValue("send_debug_data", checked)

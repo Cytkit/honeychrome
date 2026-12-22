@@ -43,6 +43,7 @@ from copy import deepcopy
 from multiprocessing import shared_memory
 import time
 
+from honeychrome import __version__
 from honeychrome.controller_components.per_sample_gating_functions import install_custom_gate, copy_gate_geometry, serialize_custom_sample_gates
 from honeychrome.experiment_model import ExperimentModel, check_fcs_matches_experiment
 from honeychrome.controller_components.functions import apply_gates_in_place, gate_lookup_tables, apply_transfer_matrix, build_transfer_matrix, generate_transformations, update_transforms, initialise_hists, calc_hists, calc_stats, initialise_stats, assign_default_transforms, define_quad_gates, define_range_gate, define_polygon_gate, define_rectangle_gate, define_ellipse_gate, add_recent_file, empty_queue_nowait, define_process_plots, get_set_or_initialise_label_offset, sample_from_fcs, build_display_label_map, ensure_af_channels, sync_af_index_transform, resolve_base_gate, gate_channels, prune_gating_to_channels, prune_plots_to_channels
@@ -207,7 +208,17 @@ class Controller(QObject):
         # signals: note controller actions are connected in view
         self.bus = None
 
-    def new_experiment(self, experiment_path, template_path=None):
+    @staticmethod
+    def prepare_experiment(experiment_path, experiment_type):
+        """A new experiment saved at *experiment_path* with its folders, without opening it."""
+        experiment = ExperimentModel()
+        experiment.create(experiment_path, experiment_type)
+        experiment.settings['auto_clean_controls'] = settings.auto_clean_controls_retrieved
+        experiment.save()
+        experiment.generate_subdirs()
+        return experiment
+
+    def new_experiment(self, experiment_path, template_path=None, experiment_type='raw'):
         # get experiment_path from gui
         experiment_path = Path(experiment_path).with_suffix('.kit')
         if template_path is not None:
@@ -216,7 +227,7 @@ class Controller(QObject):
             self.experiment.experiment_path = str(experiment_path)
             self.experiment.new_identity()
         else:
-            self.experiment.create(experiment_path) # initialises and saves experiment
+            self.experiment.create(experiment_path, experiment_type) # initialises and saves experiment
         self.experiment.settings['auto_clean_controls'] = settings.auto_clean_controls_retrieved  # app default for new experiments
         self.experiment.save()
 
@@ -344,6 +355,14 @@ class Controller(QObject):
         if self.experiment.load(experiment_path):
             # Keep the id just given to an experiment saved before ids existed.
             self.experiment.save()
+        if self.experiment.saved_by_newer_version:
+            text = (f'This experiment was saved with Honeychrome {self.experiment.saved_by_newer_version}. '
+                    f'You are using {__version__}. Saving it may lose settings that this version does not support.')
+            logger.warning(f'Controller: {experiment_path}: {text}')
+            if self.warning_collector is not None:
+                self.warning_collector.append(text)
+            elif self.bus is not None:
+                self.bus.warningMessage.emit(text)
         self.experiment_dir = self.experiment.generate_subdirs()
         add_recent_file(experiment_path)
         experiment_paths.migrate(self.experiment_dir)
@@ -559,6 +578,8 @@ class Controller(QObject):
         # if the edited gate is customised for the current sample, refresh the
         # stored per-sample copy so the in-place ROI edit survives reloads.
         self._sync_custom_gate_from_strategy(mode, top_gate)
+        if mode == 'unmixed':
+            self._drop_nxn_histograms()
 
         if mode == self.current_mode:
             if len(self.data_for_cytometry_plots['histograms']) != len(self.data_for_cytometry_plots['plots']):
@@ -593,6 +614,11 @@ class Controller(QObject):
 
             self.data_for_cytometry_plots['statistics'] = initialise_stats(self.data_for_cytometry_plots['gating'])
             self.calc_hists_and_stats(gates_to_calculate=gates_to_recalculate, indices_plots_to_calculate=indices_plots_to_recalculate)
+
+    def _drop_nxn_histograms(self):
+        """Have the NxN plots recalculated when the Spectral Process is next opened."""
+        if self.current_mode != 'process':
+            self.data_for_cytometry_plots_process['histograms'] = []
 
     def calculate_lookup_tables(self, mode=None, top_gate='root'):
         # apply gating strategy to unit images to produce masks
@@ -884,7 +910,9 @@ class Controller(QObject):
 
     def initialise_ephemeral_data(self, scope=None):
         # called when an experiment is created or loaded (or spectral process is refreshed)
-        self.experiment_compatible_with_acquisition = settings.event_channels_pnn == self.experiment.settings['raw']['event_channels_pnn'] #todo should refer to instrument/analyst/acq config rather than defaults
+        self.experiment_compatible_with_acquisition = (
+            self.experiment.experiment_type == 'raw'
+            and settings.event_channels_pnn == self.experiment.settings['raw']['event_channels_pnn'])  #todo should refer to instrument/analyst/acq config rather than defaults
         self.filter_raw_fluorescence_channels()
 
         if scope is None:
@@ -2112,9 +2140,12 @@ class Controller(QObject):
                 self.data_for_cytometry_plots = self.data_for_cytometry_plots_raw
             elif tab_name == 'Spectral Process':
                 self.current_mode = 'process'
-                self.data_for_cytometry_plots_process['histograms'] = self.data_for_cytometry_plots_unmixed['histograms']
-                self.data_for_cytometry_plots_process['statistics'] = self.data_for_cytometry_plots_unmixed['statistics']
-                self.data_for_cytometry_plots = self.data_for_cytometry_plots_process
+                process = self.data_for_cytometry_plots_process
+                # same gates as Unmixed Data, so the same statistics; the NxN plots need histograms of their own
+                process['statistics'] = self.data_for_cytometry_plots_unmixed['statistics']
+                if len(process['histograms'] or []) != len(process['plots'] or []):
+                    process['histograms'] = []
+                self.data_for_cytometry_plots = process
             elif tab_name == 'Unmixed Data':
                 self.current_mode = 'unmixed'
                 self.data_for_cytometry_plots = self.data_for_cytometry_plots_unmixed
@@ -2243,6 +2274,8 @@ class Controller(QObject):
     @Slot(str)
     def recalc_after_axis_transform(self, channel):
         # recalculate histograms, gates and stats
+        if self.current_mode != 'raw':
+            self._drop_nxn_histograms()
         # which plots have changed?
         indices_plots_to_recalculate = []
         child_gates = []
@@ -2619,15 +2652,18 @@ class Controller(QObject):
                 self.experiment.cytometry['gating'] = to_gml(unmixed_gating)
                 unmixed_gate_names = [g[0] for g in unmixed_gating.get_gate_ids()]
 
-                # copy all non-fl plots from raw
+                # copy all non-fl plots from raw; fl plots too when the raw channels are the unmixed ones
+                copy_fluorescence = self.experiment.experiment_type == 'unmixed'
                 self.experiment.cytometry['plots'] = []
                 for plot in self.data_for_cytometry_plots_raw['plots']:
                     if plot['type'] == 'hist1d':
-                        if self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_x']) in self.data_for_cytometry_plots_raw['fluoro_indices']:
+                        if (not copy_fluorescence and self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_x'])
+                                in self.data_for_cytometry_plots_raw['fluoro_indices']):
                             continue
                     elif plot['type'] == 'hist2d':
-                        if (self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_x']) in self.data_for_cytometry_plots_raw['fluoro_indices']
-                        or self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_y']) in self.data_for_cytometry_plots_raw['fluoro_indices']):
+                        if not copy_fluorescence and (
+                                self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_x']) in self.data_for_cytometry_plots_raw['fluoro_indices']
+                                or self.data_for_cytometry_plots_raw['pnn'].index(plot['channel_y']) in self.data_for_cytometry_plots_raw['fluoro_indices']):
                             continue
                     elif plot['type'] == 'ribbon':
                         continue
@@ -2648,6 +2684,7 @@ class Controller(QObject):
                     self._carry_over_unmixed_cytometry(previous_unmixed)
         elif not (spectral_model and spectral_model_valid):
             unmixed_settings = settings_default['unmixed'].copy()
+            unmixed_settings.pop('unmixed_samples_subdirectory')  # the user's export folder stays
             self.experiment.settings['unmixed'].update(unmixed_settings)
 
             self.experiment.process.update({'condition_number': None, 'similarity_matrix': None, 'hotspot_matrix': None, 'unmixing_matrix': None, 'spillover': None})
