@@ -615,6 +615,33 @@ def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(vie
     assert 'Compensation' not in [window.tabs.tabText(i) for i in range(window.tabs.count())]  # spectral terms only
 
 
+@pytest.mark.parametrize('choice, samples_folder', [(IMPORT_RAW, 'Raw'), (IMPORT_UNMIXED, 'Unmixed')])
+def test_move_to_keeps_a_sample_inside_the_experiment(choice, samples_folder, view, qtbot, monkeypatch, tmp_path):
+    from honeychrome.view_components import sample_widget
+
+    files = _files_for(choice, tmp_path)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'experiment', choice, files)
+    samples = tmp_path / 'experiment' / samples_folder
+    (samples / 'Day 1').mkdir()
+    (tmp_path / 'elsewhere').mkdir()
+    monkeypatch.chdir(tmp_path / 'elsewhere')
+    browser, name = window.sample_tree, files[0].name
+
+    def move_to(folder):
+        class Menu(sample_widget.QMenu):
+            def exec(self, position):
+                next(a for a in self.actions() if a.text() == str(folder)).trigger()
+        monkeypatch.setattr(sample_widget, 'QMenu', Menu)
+        key = next(k for k in view.controller.experiment.samples['all_samples'] if Path(k).name == name)
+        index = browser.model.find_index_iterative(2, key)
+        browser.show_context_menu(browser.tree_view.visualRect(index).center())
+
+    move_to(Path(samples_folder) / 'Day 1')
+    assert (samples / 'Day 1' / name).exists() and not (samples / name).exists()
+    move_to(Path(samples_folder))
+    assert (samples / name).exists() and list((tmp_path / 'elsewhere').iterdir()) == []
+
+
 def test_raw_experiment_still_opens_on_raw_data_with_every_tab(view, qtbot, monkeypatch, tmp_path):
     window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'raw', ACQUISITION)
 
