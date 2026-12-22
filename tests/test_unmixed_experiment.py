@@ -311,10 +311,24 @@ def test_files_with_different_channels_are_refused(tmp_path):
         shutil.copy2(path, controller.experiment_dir / 'Unmixed' / path.name)
 
     with pytest.warns(UserWarning, match='same channels') as refused:
-        ImportFCSController(controller.experiment).reconfigure_experiment_from_fcs_files()
+        importer = ImportFCSController(controller.experiment)
+        importer.reconfigure_experiment_from_fcs_files()
     message = str(next(w.message for w in refused if 'same channels' in str(w.message)))
     assert 'APC-A' in message and 'PE-A' in message
+    assert importer.refusal == message and importer.reload_message is None
     assert controller.experiment.process['spectral_model'] == []
+
+
+@pytest.mark.parametrize('experiment_type, folder', [('raw', '"Raw"'), ('unmixed', '"Unmixed"')])
+def test_an_import_without_files_names_the_folder_to_put_them_in(experiment_type, folder, tmp_path):
+    controller = Controller()
+    controller.new_experiment(tmp_path / experiment_type, experiment_type=experiment_type)
+
+    importer = ImportFCSController(controller.experiment)
+    with pytest.warns(UserWarning, match='No FCS files'):
+        importer.reconfigure_experiment_from_fcs_files()
+    assert folder in importer.refusal and '<' not in importer.refusal
+    assert importer.reload_message is None
 
 
 def test_unmixed_experiment_shows_a_histogram_of_each_fluorescence_channel(tmp_path):

@@ -175,6 +175,13 @@ class ImportFCSController(QObject):
         # (message, is_warning) once the experiment has been reconfigured: the
         # import dialog asks for the reload after this thread has ended, then shows it
         self.reload_message = None
+        self.refusal = None  # why the experiment could not be set up from its files
+
+    def _refuse(self, text):
+        self.refusal = text
+        warnings.warn(text)
+        if self.bus:
+            self.bus.warningMessage.emit(text)
 
     def reconfigure_experiment_from_fcs_files(self):
         """Reconfigure on the calling thread (scripts). The app runs
@@ -190,8 +197,7 @@ class ImportFCSController(QObject):
             self._reconfigure()
         except Exception as e:
             logger.exception('ImportFCSController: reconfiguration failed')
-            if self.bus:
-                self.bus.warningMessage.emit(f'Cannot set up the experiment file:\n{e}')
+            self._refuse(f'Cannot set up the experiment file:\n{e}')
         finally:
             self.finished.emit()
 
@@ -300,9 +306,7 @@ class ImportFCSController(QObject):
                     text = ('Cannot set up the experiment file:\n'
                             'All the files of an unmixed experiment must have the same channels. '
                             'These channels are not in every file:\n' + listed)
-                    warnings.warn(text)
-                    if self.bus:
-                        self.bus.warningMessage.emit(text)
+                    self._refuse(text)
                     return
 
                 if _per_file_drops:
@@ -330,9 +334,7 @@ class ImportFCSController(QObject):
                         'Some FCS files are missing required whitelisted channels:\n'
                         + '\n'.join(f'  {sp}: {m}' for sp, m in files_missing.items())
                     )
-                    warnings.warn(text)
-                    if self.bus:
-                        self.bus.warningMessage.emit(text)
+                    self._refuse(text)
                     return
 
                 # Without fluorescence channels common to every file there is
@@ -352,9 +354,7 @@ class ImportFCSController(QObject):
                         'detectors). Replace them with the raw versions, '
                         'then import again.'
                     )
-                    warnings.warn(text)
-                    if self.bus:
-                        self.bus.warningMessage.emit(text)
+                    self._refuse(text)
                     return
 
                 # Channel consistency: check only the whitelisted subset.
@@ -834,9 +834,7 @@ class ImportFCSController(QObject):
                     text = ('Cannot set up the experiment file: \n'
                             'the FCS files supplied do not have a consistent set of channels (channel names and ranges). \n'
                             'Please make sure the FCS files are all from a single experiment on a single instrument.')
-                    warnings.warn(text)
-                    if self.bus:
-                        self.bus.warningMessage.emit(text)
+                    self._refuse(text)
 
             except Exception as e:
                 text = (f'Cannot set up the experiment file: \n'
@@ -844,15 +842,11 @@ class ImportFCSController(QObject):
                         f'Please make sure the FCS files are all from a single experiment on a single instrument.\n'
                         f'Exception:\n'
                         f'{e}')
-                warnings.warn(text)
-                if self.bus:
-                    self.bus.warningMessage.emit(text)
+                self._refuse(text)
 
         else:
-            text = 'No FCS files found in the experiment <tt>Raw</tt> folder.'
-            warnings.warn(text)
-            if self.bus:
-                self.bus.warningMessage.emit(text)
+            folder = self.experiment.settings['raw']['raw_samples_subdirectory']
+            self._refuse(f'No FCS files found in the experiment "{folder}" folder.')
 
 
 
