@@ -356,6 +356,58 @@ def test_nxn_plots_are_the_same_whichever_tab_was_open_before(experiment_type, t
         np.testing.assert_array_equal(got, want)
 
 
+# --- Discarding a new experiment that was never opened ------------------------------------
+
+def _never_opened_experiment(folder, experiment_type='unmixed'):
+    from honeychrome.experiment_model import ExperimentModel
+
+    experiment = ExperimentModel()
+    experiment.create(Path(folder) / 'new.kit', experiment_type)
+    experiment.save()
+    experiment.generate_subdirs()
+    return Path(experiment.experiment_path)
+
+
+def _tree(folder):
+    return sorted(p.relative_to(folder).as_posix() for p in Path(folder).rglob('*'))
+
+
+@pytest.mark.parametrize('experiment_type', ['raw', 'unmixed'])
+def test_discarding_a_new_experiment_removes_what_honeychrome_made(experiment_type, tmp_path):
+    from honeychrome.experiment_model import discard_new_experiment
+
+    kit = _never_opened_experiment(tmp_path, experiment_type)
+    assert discard_new_experiment(kit) == []
+    assert _tree(tmp_path) == []
+
+
+def test_discarding_a_new_experiment_keeps_the_files_the_user_put_in(tmp_path):
+    from honeychrome.experiment_model import discard_new_experiment
+
+    kit = _never_opened_experiment(tmp_path)
+    moved = tmp_path / 'new' / 'Unmixed' / 'Day 1' / 'sample.fcs'  # moved there, maybe the only copy
+    moved.parent.mkdir()
+    moved.write_bytes(b'FCS3.1')
+
+    assert discard_new_experiment(kit) == [moved]
+    assert _tree(tmp_path) == ['new', 'new/Unmixed', 'new/Unmixed/Day 1', 'new/Unmixed/Day 1/sample.fcs']
+
+
+def test_discarding_a_new_experiment_removes_a_link_but_not_its_folder(tmp_path):
+    from honeychrome.experiment_model import discard_new_experiment
+    from honeychrome.view_components.configuration_dialogs import create_folder_link
+
+    data = tmp_path / 'data'
+    (data / 'Empty').mkdir(parents=True)
+    (data / 'sample.fcs').write_bytes(b'FCS3.1')
+    (tmp_path / 'experiments').mkdir()
+    kit = _never_opened_experiment(tmp_path / 'experiments')
+    create_folder_link(tmp_path / 'experiments' / 'new', 'Link_to_raw', data)  # Option B of the Import dialog
+
+    assert discard_new_experiment(kit) == []
+    assert _tree(tmp_path) == ['data', 'data/Empty', 'data/sample.fcs', 'experiments']
+
+
 # --- The main window ---------------------------------------------------------------------
 
 @pytest.fixture

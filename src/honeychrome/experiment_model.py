@@ -104,6 +104,37 @@ def input_folders(experiment_type):
     return {key: settings_default['raw'][key] for key in ('raw_samples_subdirectory', 'single_stain_controls_subdirectory')}
 
 
+def _is_link(path):
+    return path.is_symlink() or os.path.isjunction(path)
+
+
+def _discard_folder(folder, kept):
+    for entry in folder.iterdir():
+        if _is_link(entry):
+            # only the link goes, never the folder it points to
+            entry.unlink() if entry.is_symlink() else os.rmdir(entry)
+        elif entry.is_dir():
+            _discard_folder(entry, kept)
+        else:
+            kept.append(entry)
+    if not any(folder.iterdir()):
+        folder.rmdir()
+
+
+def discard_new_experiment(experiment_path):
+    """Delete a new experiment that was never opened: its .kit file, links to data folders and empty folders.
+
+    Files in the experiment folder, such as FCS files the user moved there, are kept and returned.
+    """
+    kit = Path(experiment_path).with_suffix('.kit')
+    experiment_dir = kit.parent / kit.stem
+    kit.unlink(missing_ok=True)
+    kept = []
+    if experiment_dir.is_dir() and not _is_link(experiment_dir):
+        _discard_folder(experiment_dir, kept)
+    return sorted(kept)
+
+
 def _add_experiment_type(file_data):
     file_data['settings'].setdefault('experiment_type', 'raw')
 
