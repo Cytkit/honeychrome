@@ -183,8 +183,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(action_generate_report)
         file_menu.addAction(action_quit)
         # these replace the experiment or run a heavy job
-        guard_while_busy(self.controller, action_new, action_new_from_this_template,
-                         action_new_from_choose_template,
+        guard_while_busy(self.controller, action_new, action_new_from_this_template, action_new_from_choose_template,
                          action_open, recent_menu.menuAction(), action_import_fcs_files, action_export_all)
 
         # edit menu

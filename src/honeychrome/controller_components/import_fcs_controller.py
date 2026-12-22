@@ -67,9 +67,12 @@ def unmixed_spectral_process(fl_pnn, pns_by_pnn, spillover_texts):
     matrices = []
     for path, text in spillover_texts.items():
         try:
-            matrices.append(None if text is None else parse_spillover(text, fl_pnn))
+            matrix = None if text is None else parse_spillover(text, fl_pnn)
+            if matrix is not None and (not np.isfinite(matrix).all() or np.linalg.matrix_rank(matrix) < len(matrix)):
+                raise ValueError('it cannot be inverted')
+            matrices.append(matrix)
         except ValueError as e:
-            note = f'The compensation matrix ($SPILLOVER) of {path} could not be read ({e}); none is applied.'
+            note = f'The compensation matrix ($SPILLOVER) of {path} could not be used ({e}); none is applied.'
             matrices = []
             break
     spillover = np.eye(len(fl_pnn))

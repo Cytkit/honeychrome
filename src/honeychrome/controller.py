@@ -578,6 +578,8 @@ class Controller(QObject):
         # if the edited gate is customised for the current sample, refresh the
         # stored per-sample copy so the in-place ROI edit survives reloads.
         self._sync_custom_gate_from_strategy(mode, top_gate)
+        if mode == 'unmixed':
+            self._drop_nxn_histograms()
 
         if mode == self.current_mode:
             if len(self.data_for_cytometry_plots['histograms']) != len(self.data_for_cytometry_plots['plots']):
@@ -612,6 +614,11 @@ class Controller(QObject):
 
             self.data_for_cytometry_plots['statistics'] = initialise_stats(self.data_for_cytometry_plots['gating'])
             self.calc_hists_and_stats(gates_to_calculate=gates_to_recalculate, indices_plots_to_calculate=indices_plots_to_recalculate)
+
+    def _drop_nxn_histograms(self):
+        """Have the NxN plots recalculated when the Spectral Process is next opened."""
+        if self.current_mode != 'process':
+            self.data_for_cytometry_plots_process['histograms'] = []
 
     def calculate_lookup_tables(self, mode=None, top_gate='root'):
         # apply gating strategy to unit images to produce masks
@@ -2267,6 +2274,8 @@ class Controller(QObject):
     @Slot(str)
     def recalc_after_axis_transform(self, channel):
         # recalculate histograms, gates and stats
+        if self.current_mode != 'raw':
+            self._drop_nxn_histograms()
         # which plots have changed?
         indices_plots_to_recalculate = []
         child_gates = []

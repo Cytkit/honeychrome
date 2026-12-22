@@ -370,6 +370,59 @@ def test_nxn_plots_are_the_same_whichever_tab_was_open_before(experiment_type, t
         np.testing.assert_array_equal(got, want)
 
 
+def _move_source_gate(controller):
+    source_gate = controller.data_for_cytometry_plots_process['plots'][0]['source_gate']
+    for dimension in controller.unmixed_gating.get_gate(source_gate).dimensions:
+        dimension.min, dimension.max = 0.0, 0.05
+    controller.on_gate_change('unmixed', source_gate)
+
+
+def _change_axis(controller):
+    controller.unmixed_transformations['F1'].set_transform(limits=[0, 0.5])
+    controller.recalc_after_axis_transform('F1')
+
+
+@pytest.mark.parametrize('change', [_move_source_gate, _change_axis])
+def test_nxn_plots_follow_changes_made_on_unmixed_data(change, tmp_path):
+    controller = _raw_experiment(tmp_path)
+    controller.save_experiment()
+    kit = Path(controller.experiment.experiment_path)
+    controller = Controller()
+    controller.load_experiment(kit)
+    controller.set_mode('Spectral Process')
+    controller.load_sample(_sample(controller, 'plain_sample'))
+    before = [h.copy() for h in controller.data_for_cytometry_plots_process['histograms']]
+
+    controller.set_mode('Unmixed Data')
+    change(controller)
+    controller.set_mode('Spectral Process')
+    shown = [h.copy() for h in controller.data_for_cytometry_plots_process['histograms']]
+    controller.reinitialise_data_for_process_plots()
+    fresh = controller.data_for_cytometry_plots_process['histograms']
+    assert any(not np.array_equal(a, b) for a, b in zip(before, fresh))  # the change does alter the plots
+    assert len(shown) == len(fresh)
+    for got, want in zip(shown, fresh):
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize('values', ['0,0,0,0', '1,1,1,1', '1,nan,0,1'])
+def test_an_unusable_spillover_is_left_out_and_reported(values, tmp_path):
+    files, events = _vendor_files(tmp_path / 'files', 'Aurora', 'SpectroFlo', ['Time', 'FSC-A', 'SSC-A', 'BV421-A', 'PE-A'],
+                                  {}, spillover=f'2,BV421-A,PE-A,{values}')
+    controller = _new_unmixed_experiment(tmp_path)
+    for path in files:
+        shutil.copy2(path, controller.experiment_dir / 'Unmixed' / path.name)
+    importer = ImportFCSController(controller.experiment)
+    importer.reconfigure_experiment_from_fcs_files()
+    text, is_warning = importer.reload_message
+    assert is_warning and '$SPILLOVER' in text and 'Aurora_0.fcs' in text and 'none is applied' in text
+
+    controller.load_experiment(Path(controller.experiment.experiment_path))
+    controller.refresh_spectral_process()
+    found = _unmixed_values(controller, _sample(controller, 'Aurora_0'), ['BV421-A'])['BV421-A']
+    np.testing.assert_allclose(found, events['Aurora_0']['BV421-A'], rtol=1e-6)
+
+
 # --- Discarding a new experiment that was never opened ------------------------------------
 
 def _never_opened_experiment(folder, experiment_type='unmixed'):
@@ -593,6 +646,21 @@ def test_spectral_process_of_an_unmixed_experiment_shows_only_the_fine_tuning(vi
     view.bus.spectralProcessRefreshed.emit()  # refreshes every heatmap, which shows itself
     parts = (*_spectral_model_parts(window), window.cleaning_section, window.compensation_editor, window.nxn_viewer)
     assert [part for part in parts if part.isVisible()] == [window.compensation_editor, window.nxn_viewer]
+
+
+def test_nxn_plots_are_not_left_empty_by_a_refresh_from_another_tab(view, qtbot, monkeypatch, tmp_path):
+    files, _shown = _honeychrome_exports(tmp_path)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED, files)
+    controller = view.controller
+    with qtbot.waitSignal(view.bus.statusMessage, timeout=10000,
+                          check_params_cb=lambda message: 'Loaded sample' in message):
+        view.bus.loadSampleRequested.emit(_sample(controller, 'plain_sample'))
+    assert _current_tab(window) == 'Unmixed Data'
+
+    controller.refresh_spectral_process()
+    window.tabs.setCurrentIndex(_tab(window, 'Spectral Process'))
+    tiles = [tile for row in window.nxn_viewer.heatmaps for tile in row if tile is not None]
+    assert tiles and any(tile.any() for tile in tiles)
 
 
 def test_new_experiment_dialog_offers_three_ways_to_start(qtbot):
