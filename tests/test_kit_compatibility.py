@@ -22,16 +22,18 @@ then copy the .kit and its results from <work dir> into test_data/old_kits.
 """
 
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
 
 import pytest
+from packaging.version import Version
 
 import honeychrome
 from honeychrome.controller import Controller
 from honeychrome.controller_components.import_fcs_controller import ImportFCSController
-from honeychrome.experiment_model import ExperimentModel
+from honeychrome.experiment_model import _UPGRADES, ExperimentModel
 
 import experiment_results as results
 
@@ -104,6 +106,24 @@ def _copy(kits, version, folder):
 
 def _expected(version):
     return json.loads((OLD_KITS / f'{_name(version)}_results.json').read_text(encoding='utf-8'))
+
+
+def test_the_kit_format_is_not_newer_than_this_version():
+    newest_format = max(Version(introduced_in) for introduced_in, _upgrade in _UPGRADES)
+    assert newest_format <= Version(honeychrome.__version__)
+
+
+@pytest.mark.parametrize('name, pattern', [
+    ('pyproject.toml', r'^version = "([\d.]+)"'),
+    ('honeychrome.iss', r'^#define MyAppVersion "([\d.]+)"'),
+    ('AppxManifest.xml', r'^\s+Version="([\d.]+)\.0"'),
+    ('create_dmg_mac.sh', r'^VERSION="([\d.]+)"'),
+    ('Makefile', r'^VERSION = ([\d.]+)'),
+    ('install_linux.sh', r'^Version=([\d.]+)'),
+])
+def test_every_package_has_this_version(name, pattern):
+    text = (Path(__file__).parents[1] / name).read_text(encoding='utf-8')
+    assert re.findall(pattern, text, flags=re.MULTILINE) == [honeychrome.__version__]
 
 
 def test_there_are_old_kits():
