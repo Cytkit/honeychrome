@@ -481,10 +481,59 @@ def _choose_in_new_experiment_dialog(monkeypatch, choice):
     monkeypatch.setattr(view_module, 'NewExperimentDialog', Dialog)
 
 
-def _new_experiment(view, qtbot, monkeypatch, path, choice):
-    """New Experiment on the splash screen, answered with the button *choice* and the file *path*."""
+def _answer_import_dialog(monkeypatch, *steps):
+    """Answer the Import FCS Files dialog of a new experiment with *steps*; returns the dialogs shown."""
+    from honeychrome import view as view_module
+    from honeychrome.view_components.import_fcs_files_widget import ImportFCSFilesWidget
+
+    shown = []
+
+    class Dialog(ImportFCSFilesWidget):
+        def exec(self):
+            shown.append(self)
+            self.show()
+            for step in steps:
+                step(self)
+            return self.result()
+
+    monkeypatch.setattr(view_module, 'ImportFCSFilesWidget', Dialog)
+    return shown
+
+
+def _put_in_samples_folder(dialog, files):
+    experiment = dialog.experiment
+    folder = Path(experiment.experiment_path).with_suffix('') / experiment.settings['raw']['raw_samples_subdirectory']
+    for path in files:
+        shutil.copy2(path, folder / Path(path).name)
+
+
+def _submit(qtbot):
+    def step(dialog):
+        qtbot.mouseClick(dialog.btn_submit, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: dialog.thread is None or not dialog.isVisible(), timeout=20000)
+    return step
+
+
+def _cancel(dialog):
+    dialog.btn_cancel.click()
+
+
+def _files_for(choice, folder):
+    """FCS files a user would import with *choice*."""
+    if choice == IMPORT_UNMIXED:
+        return _vendor_files(Path(folder) / 'files', 'Aurora', 'SpectroFlo 3.3.0',
+                             ['Time', 'FSC-A', 'SSC-A', 'BV421-A', 'PE-A'], {'BV421-A': 'CD3', 'PE-A': 'CD4'})[0]
+    (Path(folder) / 'files').mkdir()
+    path = Path(folder) / 'files' / 'raw_sample.fcs'
+    syn.write_raw_fcs(path, syn.raw_events(2000, seed=1))
+    return [path]
+
+
+def _new_experiment(view, qtbot, monkeypatch, path, choice, files=()):
+    """New Experiment on the splash screen, answered with the button *choice*, the file *path* and FCS *files*."""
     _choose_in_new_experiment_dialog(monkeypatch, choice)
     _choose_new_file(monkeypatch, path)
+    _answer_import_dialog(monkeypatch, lambda dialog: _put_in_samples_folder(dialog, files), _submit(qtbot))
     qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
     return view.main_window
 
@@ -501,7 +550,8 @@ def _current_tab(window):
 
 
 def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(view, qtbot, monkeypatch, tmp_path):
-    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED,
+                             _files_for(IMPORT_UNMIXED, tmp_path))
 
     assert view.controller.experiment.experiment_type == 'unmixed'
     assert _current_tab(window) == 'Unmixed Data' and view.controller.current_mode == 'unmixed'
@@ -510,7 +560,6 @@ def test_new_unmixed_experiment_from_the_splash_screen_opens_on_unmixed_data(vie
     assert hidden == ['Raw Data', 'AutoSpectral']
     assert window.tabs.isTabEnabled(_tab(window, 'Spectral Process'))
     assert 'Compensation' not in [window.tabs.tabText(i) for i in range(window.tabs.count())]  # spectral terms only
-    assert 'Import FCS Files' in window.tip_unmixed.findChild(QLabel).text()
 
 
 def test_raw_experiment_still_opens_on_raw_data_with_every_tab(view, qtbot, monkeypatch, tmp_path):
@@ -531,14 +580,8 @@ def _spectral_model_parts(window):
 def test_spectral_process_of_an_unmixed_experiment_shows_only_the_fine_tuning(view, qtbot, monkeypatch, tmp_path):
     (tmp_path / 'exports').mkdir()
     files, _shown = _honeychrome_exports(tmp_path / 'exports')
-    _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED, files)
     controller = view.controller
-    for path in files:
-        shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)
-    ImportFCSController(controller.experiment).reconfigure_experiment_from_fcs_files()
-    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
-    view.bus.reloadExpRequested.emit()
-    window = view.main_window
     with qtbot.waitSignal(view.bus.statusMessage, timeout=10000,
                           check_params_cb=lambda message: 'Loaded sample' in message):
         view.bus.loadSampleRequested.emit(_sample(controller, 'plain_sample'))
@@ -563,23 +606,41 @@ def test_new_experiment_dialog_offers_three_ways_to_start(qtbot):
     assert 'fine-tune' in buttons[IMPORT_UNMIXED].description()
 
 
-@pytest.mark.parametrize('choice, experiment_type, opens_import', [
-    (ACQUISITION, 'raw', False),
-    (IMPORT_RAW, 'raw', True),
-    (IMPORT_UNMIXED, 'unmixed', True),
-])
-def test_new_experiment_starts_the_way_the_user_chose(choice, experiment_type, opens_import, view, qtbot,
-                                                      monkeypatch, tmp_path):
-    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', choice)
+def test_acquisition_opens_the_main_window_without_the_import_dialog(view, qtbot, monkeypatch, tmp_path):
+    _choose_in_new_experiment_dialog(monkeypatch, ACQUISITION)
+    _choose_new_file(monkeypatch, tmp_path / 'new')
+    shown = _answer_import_dialog(monkeypatch, _cancel)
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
 
-    assert view.controller.experiment.experiment_type == experiment_type
-    import_dialog = window._import_fcs_dialog
-    assert (import_dialog is not None and import_dialog.isVisible()) == opens_import
+    assert not shown and view.main_window is not None
+    assert view.controller.experiment.experiment_type == 'raw'
+
+
+@pytest.mark.parametrize('choice, experiment_type', [(IMPORT_RAW, 'raw'), (IMPORT_UNMIXED, 'unmixed')])
+def test_files_are_imported_before_the_main_window_opens(choice, experiment_type, view, qtbot, monkeypatch, tmp_path):
+    files = _files_for(choice, tmp_path)
+    windows = []
+    _choose_in_new_experiment_dialog(monkeypatch, choice)
+    _choose_new_file(monkeypatch, tmp_path / 'new')
+    _answer_import_dialog(monkeypatch, lambda dialog: windows.append(view.main_window),
+                          lambda dialog: _put_in_samples_folder(dialog, files), _submit(qtbot),
+                          lambda dialog: windows.append(view.main_window))
+    messages = []
+    for signal in (view.bus.popupMessage, view.bus.warningMessage):
+        signal.connect(messages.append)
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+
+    assert windows == [None, None] and view.main_window is not None
+    experiment = view.controller.experiment
+    assert experiment.experiment_type == experiment_type
+    assert sorted(Path(p).name for p in experiment.samples['all_samples']) == sorted(p.name for p in files)
+    assert len(messages) == 1 and 'successfully configured' in messages[0]
 
 
 @pytest.mark.parametrize('choice, acquisition', [(ACQUISITION, True), (IMPORT_RAW, False), (IMPORT_UNMIXED, False)])
 def test_only_acquisition_shows_the_instrument_controls(choice, acquisition, view, qtbot, monkeypatch, tmp_path):
-    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', choice)
+    files = [] if acquisition else _files_for(choice, tmp_path)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', choice, files)
 
     actions = {a.text(): a for a in window.findChildren(QAction)}
     assert actions['Acquisition Panel'].isEnabled() == acquisition
@@ -593,14 +654,101 @@ def test_only_acquisition_shows_the_instrument_controls(choice, acquisition, vie
 ])
 def test_import_dialog_names_the_folders_of_the_experiment(choice, folders, button, view, qtbot, monkeypatch,
                                                             tmp_path):
-    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'new', choice)
+    _choose_in_new_experiment_dialog(monkeypatch, choice)
+    _choose_new_file(monkeypatch, tmp_path / 'new')
+    shown = _answer_import_dialog(monkeypatch, _cancel)
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
 
-    import_dialog = window._import_fcs_dialog
-    text = ' '.join(label.text() for label in import_dialog.findChildren(QLabel))
+    text = ' '.join(label.text() for label in shown[0].findChildren(QLabel))
     assert all(folder in text for folder in folders)
     if choice == IMPORT_UNMIXED:
         assert 'Raw' not in text and 'Single stain' not in text
-    assert button in [b.text() for b in import_dialog.findChildren(QPushButton)]
+    assert button in [b.text() for b in shown[0].findChildren(QPushButton)]
+
+
+@pytest.mark.parametrize('choice', [IMPORT_RAW, IMPORT_UNMIXED])
+def test_cancelling_the_import_discards_the_new_experiment(choice, view, qtbot, monkeypatch, tmp_path):
+    from honeychrome import view as view_module
+
+    recent = []
+    monkeypatch.setattr(view_module, 'add_recent_file', recent.append)
+    _choose_in_new_experiment_dialog(monkeypatch, choice)
+    _choose_new_file(monkeypatch, tmp_path / 'new')
+    _answer_import_dialog(monkeypatch, _cancel)
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+
+    assert _tree(tmp_path) == [] and recent == []
+    assert view.main_window is None and view.current_window is view.splash and view.splash.isVisible()
+
+
+def test_cancelling_the_import_keeps_the_files_put_in_the_folder_and_says_so(view, qtbot, monkeypatch, tmp_path):
+    from honeychrome import view as view_module
+
+    files = _files_for(IMPORT_UNMIXED, tmp_path)
+    shown = []
+    monkeypatch.setattr(view_module.QMessageBox, 'information', lambda *args: shown.append(args[2]))
+    _choose_in_new_experiment_dialog(monkeypatch, IMPORT_UNMIXED)
+    _choose_new_file(monkeypatch, tmp_path / 'new')
+    _answer_import_dialog(monkeypatch, lambda dialog: _put_in_samples_folder(dialog, files), _cancel)
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+
+    assert _tree(tmp_path / 'new') == ['Unmixed'] + sorted(f'Unmixed/{p.name}' for p in files)
+    assert not (tmp_path / 'new.kit').exists()
+    assert len(shown) == 1 and str(tmp_path / 'new') in shown[0]
+
+
+def test_cancelling_the_import_leaves_the_open_experiment_alone(view, qtbot, monkeypatch, tmp_path):
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'open', ACQUISITION)
+    qtbot.waitUntil(lambda: not window._plugin_loader.isRunning())
+    experiment, before = view.controller.experiment, _tree(tmp_path)
+    _choose_in_new_experiment_dialog(monkeypatch, IMPORT_UNMIXED)
+    _choose_new_file(monkeypatch, tmp_path / 'new')
+    _answer_import_dialog(monkeypatch, _cancel)
+
+    view.bus.newExpRequested.emit()
+    assert view.main_window is window and window.isVisible()
+    assert view.controller.experiment is experiment and experiment.experiment_type == 'raw'
+    assert Path(experiment.experiment_path) == tmp_path / 'open.kit'
+    assert _tree(tmp_path) == before
+
+
+def test_a_refused_import_says_why_and_can_be_tried_again(view, qtbot, monkeypatch, tmp_path):
+    files = _files_for(IMPORT_UNMIXED, tmp_path)
+    warned = []
+    monkeypatch.setattr(view, 'warning_message', lambda text, parent=None: warned.append((text, parent)))
+    after_refusal = []
+    _choose_in_new_experiment_dialog(monkeypatch, IMPORT_UNMIXED)
+    _choose_new_file(monkeypatch, tmp_path / 'new')
+    shown = _answer_import_dialog(
+        monkeypatch, _submit(qtbot),  # no files yet
+        lambda dialog: after_refusal.append((dialog.isVisible(), dialog.btn_submit.isEnabled(),
+                                             dialog.btn_cancel.isEnabled(), view.main_window)),
+        lambda dialog: _put_in_samples_folder(dialog, files), _submit(qtbot))
+    with pytest.warns(UserWarning, match='No FCS files'):
+        qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+
+    assert after_refusal == [(True, True, True, None)]
+    assert warned == [('No FCS files found in the experiment "Unmixed" folder.', shown[0])]
+    assert view.main_window is not None and len(view.controller.experiment.samples['all_samples']) == len(files)
+
+
+def test_escape_does_not_discard_an_experiment_while_its_files_are_imported(view, qtbot, monkeypatch, tmp_path):
+    files = _files_for(IMPORT_UNMIXED, tmp_path)
+    still_open = []
+
+    def submit_then_escape(dialog):
+        dialog.btn_submit.click()
+        qtbot.keyClick(dialog, Qt.Key.Key_Escape)
+        still_open.append(dialog.isVisible())
+        qtbot.waitUntil(lambda: not dialog.isVisible(), timeout=20000)
+
+    _choose_in_new_experiment_dialog(monkeypatch, IMPORT_UNMIXED)
+    _choose_new_file(monkeypatch, tmp_path / 'new')
+    _answer_import_dialog(monkeypatch, lambda dialog: _put_in_samples_folder(dialog, files), submit_then_escape)
+    qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
+
+    assert still_open == [True]
+    assert view.main_window is not None and (tmp_path / 'new.kit').exists()
 
 
 def test_cancelling_the_new_experiment_dialog_creates_nothing(view, qtbot, monkeypatch, tmp_path):
@@ -619,6 +767,8 @@ def test_an_existing_experiment_name_is_refused_and_asked_again(typed, view, qtb
     monkeypatch.setattr(view_module.QMessageBox, 'warning', lambda *args: shown.append(args[2]))
     _choose_in_new_experiment_dialog(monkeypatch, IMPORT_RAW)
     _choose_new_file(monkeypatch, tmp_path / typed, tmp_path / 'fresh')
+    files = _files_for(IMPORT_RAW, tmp_path)
+    _answer_import_dialog(monkeypatch, lambda dialog: _put_in_samples_folder(dialog, files), _submit(qtbot))
 
     qtbot.mouseClick(view.splash.btn_new, Qt.MouseButton.LeftButton)
     assert len(shown) == 1 and 'already exists' in shown[0]
@@ -655,6 +805,8 @@ def test_file_menu_new_experiment_offers_the_same_choices(view, qtbot, monkeypat
     qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
     _choose_in_new_experiment_dialog(monkeypatch, IMPORT_UNMIXED)
     _choose_new_file(monkeypatch, tmp_path / 'unmixed')
+    files = _files_for(IMPORT_UNMIXED, tmp_path)
+    _answer_import_dialog(monkeypatch, lambda dialog: _put_in_samples_folder(dialog, files), _submit(qtbot))
 
     actions = {a.text(): a for a in view.main_window.findChildren(QAction)}
     assert 'New Experiment (unmixed FCS files)' not in actions
@@ -671,15 +823,8 @@ def test_splash_screen_starts_every_new_experiment_from_one_button(view):
 def test_unmixed_experiment_shows_its_data_once_the_files_are_imported(view, qtbot, monkeypatch, tmp_path):
     (tmp_path / 'exports').mkdir()
     files, shown = _honeychrome_exports(tmp_path / 'exports')
-    _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED, files)
     controller = view.controller
-    for path in files:
-        shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)
-    ImportFCSController(controller.experiment).reconfigure_experiment_from_fcs_files()
-    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
-
-    view.bus.reloadExpRequested.emit()  # what the Import FCS Files dialog does when it has finished
-    window = view.main_window
     assert controller.experiment.process['unmixing_matrix'] is not None
     assert _current_tab(window) == 'Unmixed Data'
     assert window.tip_unmixed.isHidden() and not window.cytometry_grid_unmixed.isHidden()
@@ -699,14 +844,8 @@ def test_unmixed_experiment_shows_its_data_once_the_files_are_imported(view, qtb
 def test_plots_of_an_unmixed_experiment_are_not_left_hidden(view, qtbot, monkeypatch, tmp_path):
     (tmp_path / 'exports').mkdir()
     files, _shown = _honeychrome_exports(tmp_path / 'exports')
-    _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED)
+    window = _new_experiment(view, qtbot, monkeypatch, tmp_path / 'unmixed', IMPORT_UNMIXED, files)
     controller = view.controller
-    for path in files:
-        shutil.copy2(path, controller.experiment_dir / 'Unmixed' / Path(path).name)
-    ImportFCSController(controller.experiment).reconfigure_experiment_from_fcs_files()
-    qtbot.waitUntil(lambda: not view.main_window._plugin_loader.isRunning())
-    view.bus.reloadExpRequested.emit()
-    window = view.main_window
     qtbot.wait(600)  # the user looks at Unmixed Data while the grids lay out their plots (300 ms debounce)
 
     raw_plots = window.cytometry_grid_raw.plot_widgets

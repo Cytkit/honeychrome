@@ -1,9 +1,10 @@
 from PySide6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, QRadioButton, QButtonGroup, QLineEdit,
                                QLabel, QPushButton, QDialogButtonBox, QCheckBox)
 from PySide6.QtGui import QRegularExpressionValidator, QDesktopServices
-from PySide6.QtCore import QRegularExpression, Qt, QUrl, QThread, QRect
+from PySide6.QtCore import QRegularExpression, Qt, QUrl, QThread, QRect, Signal
 import html
 import sys
+from pathlib import Path
 
 from honeychrome.controller_components.functions import get_all_subfolders_recursive
 from honeychrome.controller_components.import_fcs_controller import ImportFCSController
@@ -13,9 +14,17 @@ from honeychrome.view_components.icon_loader import icon
 
 
 class ImportFCSFilesWidget(QDialog):
-    def __init__(self, parent, bus=None, controller=None, failed_to_load_sample_warning=False):
+    """Imports FCS files into the open experiment, or into *new_experiment*, one not opened yet.
+
+    For a new experiment the dialog stays open when the files are refused, and leaves opening it to the caller.
+    """
+    refused = Signal(str)
+
+    def __init__(self, parent, bus=None, controller=None, failed_to_load_sample_warning=False, new_experiment=None):
         super().__init__(parent=parent, modal=True)
-        self.bus = bus
+        self.new_experiment = new_experiment is not None
+        self.experiment = new_experiment if self.new_experiment else getattr(controller, 'experiment', None)
+        self.bus = None if self.new_experiment else bus  # the bus speaks for the open experiment
         self.controller = controller
         self.setWindowTitle("Import FCS Files")
 
@@ -37,8 +46,8 @@ class ImportFCSFilesWidget(QDialog):
             layout.addStretch()
 
         else:
-            if self.controller is not None and self.controller.experiment.experiment_type == 'unmixed':
-                samples_folder = self.controller.experiment.settings['raw']['raw_samples_subdirectory']
+            if self.experiment is not None and self.experiment.experiment_type == 'unmixed':
+                samples_folder = self.experiment.settings['raw']['raw_samples_subdirectory']
                 folder = html.escape(samples_folder)
                 files_text = f'Copy or move your unmixed FCS files into the experiment\'s "{folder}" folder using your file browser.'
                 link_text = ('Set the "Unmixed Samples Folder" in Experiment Settings to the folder of your FCS files. '
@@ -148,7 +157,7 @@ class ImportFCSFilesWidget(QDialog):
         self.btn_submit.setEnabled(False)
         self.btn_cancel.setEnabled(False)
         self.thread = QThread(QApplication.instance())  # survives the main window rebuild this import triggers
-        self.import_fcs_controller = ImportFCSController(self.controller.experiment, bus=self.bus)
+        self.import_fcs_controller = ImportFCSController(self.experiment, bus=self.bus)
         self.import_fcs_controller.moveToThread(self.thread)
         self.thread.started.connect(self.import_fcs_controller._reconfigure_experiment_from_fcs_files_impl)
         self.import_fcs_controller.finished.connect(self.thread.quit)
@@ -158,9 +167,19 @@ class ImportFCSFilesWidget(QDialog):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.thread.start()
 
+    def reject(self):
+        if self.thread is None:  # Escape and the close button wait for a running import, as Cancel does
+            super().reject()
+
     def _on_thread_finished(self):
         self._job_token.release()
         bus, result = self.bus, self.import_fcs_controller.reload_message
+        if self.new_experiment and result is None:
+            self.thread = None
+            self.btn_submit.setEnabled(True)
+            self.btn_cancel.setEnabled(True)
+            self.refused.emit(self.import_fcs_controller.refusal)
+            return
         self.accept()
         if result is not None and bus is not None:
             text, is_warning = result
@@ -168,10 +187,11 @@ class ImportFCSFilesWidget(QDialog):
             (bus.warningMessage if is_warning else bus.popupMessage).emit(text)
 
     def open_samples_folder(self):
-        QDesktopServices.openUrl(QUrl.fromLocalFile(self.controller.experiment_dir / self.controller.experiment.settings['raw']['raw_samples_subdirectory']))
+        experiment_dir = Path(self.experiment.experiment_path).with_suffix('')
+        QDesktopServices.openUrl(QUrl.fromLocalFile(experiment_dir / self.experiment.settings['raw']['raw_samples_subdirectory']))
 
     def open_experiment_settings(self):
-        dialog = ExperimentSettings(self.controller.experiment, self.bus, self)
+        dialog = ExperimentSettings(self.experiment, self.bus, self)
         dialog.exec()
 
 

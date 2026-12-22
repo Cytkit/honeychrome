@@ -200,8 +200,6 @@ class Controller(QObject):
             self.events_cache = None
 
         self.experiment_compatible_with_acquisition = None
-        # False for a new experiment made to import FCS files, until it is loaded again
-        self.acquisition_chosen = True
 
         # Oscilloscope traces queue
         self.oscilloscope_traces_queue = oscilloscope_traces_queue
@@ -210,7 +208,17 @@ class Controller(QObject):
         # signals: note controller actions are connected in view
         self.bus = None
 
-    def new_experiment(self, experiment_path, template_path=None, experiment_type='raw', acquisition=True):
+    @staticmethod
+    def prepare_experiment(experiment_path, experiment_type):
+        """A new experiment saved at *experiment_path* with its folders, without opening it."""
+        experiment = ExperimentModel()
+        experiment.create(experiment_path, experiment_type)
+        experiment.settings['auto_clean_controls'] = settings.auto_clean_controls_retrieved
+        experiment.save()
+        experiment.generate_subdirs()
+        return experiment
+
+    def new_experiment(self, experiment_path, template_path=None, experiment_type='raw'):
         # get experiment_path from gui
         experiment_path = Path(experiment_path).with_suffix('.kit')
         if template_path is not None:
@@ -226,7 +234,6 @@ class Controller(QObject):
         add_recent_file(experiment_path)
         self.experiment_dir = self.experiment.generate_subdirs()
         self.current_mode = 'raw'
-        self.acquisition_chosen = acquisition
         self.initialise_ephemeral_data()
         logger.info(f'Controller: new experiment created {self.experiment_dir}')
 
@@ -362,7 +369,6 @@ class Controller(QObject):
         experiment_paths.prune_cache(self.experiment_dir)
 
         self.current_mode = 'raw'
-        self.acquisition_chosen = True
         self.initialise_ephemeral_data()
         self._load_cleaned_events()
         self._load_autospectral_variants()
@@ -899,7 +905,6 @@ class Controller(QObject):
         # called when an experiment is created or loaded (or spectral process is refreshed)
         self.experiment_compatible_with_acquisition = (
             self.experiment.experiment_type == 'raw'
-            and self.acquisition_chosen
             and settings.event_channels_pnn == self.experiment.settings['raw']['event_channels_pnn'])  #todo should refer to instrument/analyst/acq config rather than defaults
         self.filter_raw_fluorescence_channels()
 
