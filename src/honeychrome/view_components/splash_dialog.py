@@ -33,7 +33,7 @@ class UpdateNotifier(QObject):
 
 def check_for_updates():
     try:
-        response = requests.get("https://api.github.com/repos/salmansamson/honeychrome/releases/latest",
+        response = requests.get("https://api.github.com/repos/Cytkit/honeychrome/releases/latest",
                                 timeout=UPDATE_CHECK_TIMEOUT_S)
         latest_tag = response.json()["tag_name"]
 

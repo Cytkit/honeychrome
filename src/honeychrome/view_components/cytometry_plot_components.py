@@ -318,7 +318,7 @@ class InteractiveLabel(pg.LabelItem):
             actions[action] = n
         chosen_action = menu.exec(pos)
 
-        if chosen_action:
+        if chosen_action in actions:
             self.rightItemSelected = actions[chosen_action]
             func = self.rightClickMenuFunction
             func(self.rightItemSelected, self.parent())

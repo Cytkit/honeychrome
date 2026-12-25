@@ -88,6 +88,10 @@ class SideTabWidget(QWidget):
         if item is not None:
             item.setText(text)
 
+    def tabText(self, index: int) -> str:
+        item = self._nav.item(index)
+        return item.text() if item is not None else ''
+
     def currentIndex(self) -> int:
         return self._stack.currentIndex()
 

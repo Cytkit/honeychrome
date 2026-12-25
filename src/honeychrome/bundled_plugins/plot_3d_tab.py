@@ -520,7 +520,7 @@ class AxisControlStrip(QtWidgets.QLabel):
                 action.setChecked(True)
             actions[action] = n
         chosen = menu.exec(global_pos)
-        if chosen is not None:
+        if chosen in actions:
             self.rightItemSelected = actions[chosen]
             if self.rightClickMenuFunction is not None:
                 self.rightClickMenuFunction(self.rightItemSelected, self)

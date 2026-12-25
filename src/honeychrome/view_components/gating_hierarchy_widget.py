@@ -285,6 +285,7 @@ class GatingHierarchyWidget(QWidget):
         self.tree_view.setSelectionBehavior(QTreeView.SelectRows)
         # self.tree_view.setSelectionMode(QTreeView.ExtendedSelection)  # Multi-select
         # self.tree_view.setSelectionBehavior(QTreeView.SelectItems)
+        self.tree_view.setAccessibleName('Gating hierarchy')
         self.tree_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree_view.customContextMenuRequested.connect(self.show_context_menu)
         self.tree_view.doubleClicked.connect(self.on_double_clicked)

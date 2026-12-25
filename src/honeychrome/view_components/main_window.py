@@ -4,6 +4,7 @@ from pathlib import Path
 
 from honeychrome.controller_components.functions import q_settings
 from honeychrome.controller_components.job_gate import guard_while_busy
+from honeychrome.controller_components.user_report import CHANGE_REQUEST, PROBLEM
 # load_tabbed_plugins is imported inside _PluginLoaderWorker.run() to keep it off the main thread
 # from honeychrome.controller_components.plugin_loaders import load_tabbed_plugins
 from honeychrome.settings import file_extension, experiments_folder
@@ -232,9 +233,15 @@ class MainWindow(QMainWindow):
 
         # help menu
         action_forum = QAction(icon('bubble-text'), "Discussions", self)
-        action_forum.triggered.connect(lambda: self.bus.popupMessage.emit('Do you want to ask a question, or discuss an issue or a feature request? Visit the <a href="https://github.com/salmansamson/honeychrome/discussions">Honeychrome discussions page on Github</a>.'))
+        action_forum.triggered.connect(lambda: self.bus.popupMessage.emit('Do you want to ask a question, or discuss an issue or a feature request? Visit the <a href="https://github.com/Cytkit/honeychrome/discussions">Honeychrome discussions page on Github</a>.'))
         action_about = QAction(icon('carambola'), "About Honeychrome", self)
         action_about.triggered.connect(self.bus.aboutHoneychrome.emit)
+        action_problem = QAction(icon('bubble-text'), "Report a Problem", self)
+        action_problem.triggered.connect(lambda: self.bus.userReportRequested.emit(PROBLEM))
+        action_change = QAction(icon('bubble-text'), "Request a Change", self)
+        action_change.triggered.connect(lambda: self.bus.userReportRequested.emit(CHANGE_REQUEST))
+        help_menu.addAction(action_problem)
+        help_menu.addAction(action_change)
         help_menu.addAction(action_forum)
         help_menu.addAction(action_about)
 

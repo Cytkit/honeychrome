@@ -4,7 +4,7 @@
 
 # <img src="https://honeychrome.cytkit.com/src/honeychrome/view_components/assets/cytkit_web_logo.png" width="60"> Honeychrome
 
-Open-Source Cross-Platform GUI App for Cytometry Acquisition and Analysis. Built in Python. [Source code on GitHub.](https://github.com/salmansamson/honeychrome) Part of the [Cytkit](https://cytkit.com) project to provide a complete open-source spectral cytometer.
+Open-Source Cross-Platform GUI App for Cytometry Acquisition and Analysis. Built in Python. [Source code on GitHub.](https://github.com/Cytkit/honeychrome) Part of the [Cytkit](https://cytkit.com) project to provide a complete open-source spectral cytometer.
 
 <div>
   <a href="https://youtu.be/RQ4-RQkDCm4"><img src="https://honeychrome.cytkit.com/other/honeychrome screenshot animation.webp" alt="Animated Demo" width="800"></a>
@@ -61,14 +61,14 @@ A set of compressed binary installers are available below.
 2. Double click to run the installer
 
 #### Linux (Ubuntu with Wayland) > 24.04)
-1. Download [Honeychrome for Linux x64 Ubuntu > 24.04](https://github.com/salmansamson/honeychrome/releases/download/v0.8.3/honeychrome-v0.8.3-linux-x64.tar.gz)
+1. Download [Honeychrome for Linux x64 Ubuntu > 24.04](https://github.com/Cytkit/honeychrome/releases/download/v0.8.3/honeychrome-v0.8.3-linux-x64.tar.gz)
 2. Extract the honeychrome folder and put it somewhere appropriate for the single user or system
 3. Change to the honeychrome folder and run ./install_linux.sh
 
 (For other Linux systems, please use the Python instructions below.)
 
 #### MacOs
-1. Download [Honeychrome for MacOS (arm64)](https://github.com/salmansamson/honeychrome/releases/download/v0.8.3/honeychrome-v0.8.3-macos.dmg)
+1. Download [Honeychrome for MacOS (arm64)](https://github.com/Cytkit/honeychrome/releases/download/v0.8.3/honeychrome-v0.8.3-macos.dmg)
 2. Open the disk image and drag honeychrome.app to your Applications folder.
 3. Double click the app in your Applications folder to run 
 
@@ -144,7 +144,7 @@ Follow these steps to clone the repository and run the application from source:
 
 1.  **Clone the repository:**
     ```bash
-    git clone https://github.com/salmansamson/honeychrome.git
+    git clone https://github.com/Cytkit/honeychrome.git
     cd honeychrome
     ```
 

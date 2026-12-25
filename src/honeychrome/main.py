@@ -23,6 +23,7 @@ from honeychrome import __version__
 from honeychrome.settings import experiments_folder, send_debug_data, detailed_log
 from honeychrome.settings import q_settings as q_settings_app_config
 from honeychrome.settings import appearance as appearance_default
+from honeychrome.controller_components.user_report import SENTRY_DSN, scrub_paths
 
 current_file_path = Path(__file__).resolve()
 
@@ -74,7 +75,6 @@ from honeychrome.view import View, logo_icon
 
 import logging
 import logging.handlers
-import re
 import warnings
 import uuid
 import sentry_sdk
@@ -179,26 +179,12 @@ def configure_multiprocessing():
     #     if os.name == 'posix':
     #         mp.set_start_method('spawn', force=True)
 
-_HOME_PATH_PATTERN = re.compile(r'(?i)([A-Z]:\\{1,2}Users\\{1,2}|/Users/|/home/)[^\\/\'"\s]+')
-_DATA_FILE_PATTERN = re.compile(r'(?i)[^\\/\'"\s:]+\.(fcs|kc|csv|tsv|xlsx|xls|wsp|xml|json|h5|hdf5|parquet)\b')
-
-def _scrub_paths(value):
-    # replace the user-name part of home-folder paths and the names of data files anywhere in the event
-    if isinstance(value, str):
-        value = _HOME_PATH_PATTERN.sub(r'\1~', value)
-        return _DATA_FILE_PATTERN.sub(r'<file>.\1', value)
-    if isinstance(value, dict):
-        return {k: _scrub_paths(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_scrub_paths(v) for v in value]
-    return value
-
 def _sentry_before_send(event, hint):
     exc_info = hint.get('exc_info')
     if exc_info and issubclass(exc_info[0], KeyboardInterrupt):
         return None
     event.pop('server_name', None)
-    return _scrub_paths(event)
+    return scrub_paths(event)
 
 def get_install_id():
     """Return a random identifier for this installation, created on first launch and stored in the app settings.
@@ -219,7 +205,7 @@ def init_sentry(install_id):
             event_level=logging.ERROR  # Actually send ERROR and above as alerts
         )
         # Anonymous reporting: no default personal data, no machine name, and no local variable values in stack frames
-        sentry_sdk.init(dsn="https://c99858ad29b86e3c551978e9b72c7724@o4511334133334016.ingest.de.sentry.io/4511334139887696",
+        sentry_sdk.init(dsn=SENTRY_DSN,
                         shutdown_timeout=1,
                         integrations=[sentry_logging],
                         release=f"honeychrome@{__version__}",

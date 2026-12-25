@@ -99,4 +99,5 @@ class EventBus(QObject):
     requestUpdateProcessHists = Signal()
     spilloverSelectedCellChanged = Signal(str, str)
     rawGateRenamed = Signal(str, str)   # (old_name, new_name) — propagate raw gate rename to spectral model
+    userReportRequested = Signal(str)   # open the report form: user_report.PROBLEM or CHANGE_REQUEST
     gateRenamed = Signal(str, str, str)   # (mode, old_name, new_name) — any gate rename, from a plot label or the hierarchy tree

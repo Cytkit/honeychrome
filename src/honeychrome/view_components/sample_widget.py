@@ -358,6 +358,7 @@ class SampleWidget(QWidget):
         self.tree_view.collapsed.connect(self._on_folder_collapsed)
         self.tree_view.expanded.connect(self._on_folder_expanded)
         # Enable context menu
+        self.tree_view.setAccessibleName('Sample browser')
         self.tree_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree_view.customContextMenuRequested.connect(self.show_context_menu)
 
