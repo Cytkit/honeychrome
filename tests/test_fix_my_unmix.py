@@ -1116,6 +1116,43 @@ def test_residual_ramp_scales_the_step_where_the_gate_is_lifted():
     assert np.array_equal(gated.spectra, run(wrong, names, unstained, stained).spectra)
 
 
+def test_gate_ramp_moves_a_row_part_of_the_way_past_a_cut_it_misses():
+    truth, wrong, names, unstained, stained, _ab = experiment(n=30_000)
+
+    def dye_4(**settings):
+        res = run(wrong, names, unstained, stained, fmc.FixSettings(**settings))
+        entry = next(e for e in res.signature_log if e['fluorophore'] == 'Dye 4')
+        return entry, float(fmc.row_angle(wrong, res.spectra)[4]), res.spectra
+
+    whole, moved, spectra = dye_4()
+    assert whole['accepted'] and np.isnan(whole['gate_share'])
+    # no gate is missed with the cuts as they are, so the ramp changes nothing
+    assert np.array_equal(dye_4(gate_ramp=2.0)[2], spectra)
+    # a fit at 1.5 times its cut: refused without the ramp, 0.374 of the step with it, refused by a ramp ending short of it
+    cut = dict(max_resid=whole['resid_rel'] / 1.5)
+    assert dye_4(**cut)[0]['reason'] == 'fit'
+    entry, part, _spectra = dye_4(**cut, gate_ramp=2.0)
+    assert entry['accepted'] and entry['gate_share'] == pytest.approx(0.374, abs=0.005) and 0.0 < part < moved
+    assert dye_4(**cut, gate_ramp=1.4)[0]['reason'] == 'fit'
+    # leakage that falls, by less than the margin asks for
+    margin = dict(leakage_margin=-0.95)
+    assert dye_4(**margin)[0]['reason'] == 'leakage'
+    entry, part, _spectra = dye_4(**margin, gate_ramp=2.0)
+    assert entry['accepted'] and 0.0 < entry['gate_share'] < 1.0 and 0.0 < part < moved
+    assert entry['gate_shares'].startswith('leakage')
+    # a share of the change outside the plausibility box at 1.5 times its cut
+    box = dict(plausibility_ratio=0.05, plausibility_floor=0.001, leakage_margin=1e9)
+    box['plausibility_reject'] = dye_4(**box, plausibility_reject=1.0)[0]['implausible_frac'] / 1.5
+    assert dye_4(**box)[0]['reason'] == 'implausible'
+    entry = dye_4(**box, gate_ramp=2.0)[0]
+    assert entry['accepted'] and entry['gate_share'] == pytest.approx(0.374, abs=0.005)
+    # settings that lift the gates lift their ramps
+    lifted = dict(fmc.GATES_LIFTED)
+    assert np.array_equal(dye_4(**lifted, gate_ramp=2.0)[2], dye_4(**lifted)[2])
+    with pytest.raises(ValueError):
+        dye_4(gate_ramp=0.5)
+
+
 # ---------------------------------------------------------------------------
 # The plausibility ramp, and the candidates' checks and the joint lasso in the kernel
 # ---------------------------------------------------------------------------
@@ -1245,6 +1282,34 @@ def test_event_trust_holds_a_row_part_of_the_way_and_weights_a_source_by_its_eve
         assert row['source_weight'] == pytest.approx(0.0 if row['fixed'] or above < 0 else above / (above + 125.0))
     with pytest.raises(ValueError, match='row_event_count'):
         _rounds(wrong, names, unstained, stained, truth, row_event_trust=285.0, row_event_count='all')
+
+
+def test_row_shrink_trust_keeps_a_steady_correction_and_holds_back_one_the_rounds_disagree_on():
+    # three rounds returned each row: the first the same row every time, the second rows as far apart as its change
+    start = np.zeros((2, 3))
+    returned = np.array([[[0.10, 0.0, 0.0], [0.10, 0.0, 0.0], [0.10, 0.0, 0.0]],
+                         [[0.20, 0.0, 0.0], [0.00, 0.0, 0.0], [0.10, 0.0, 0.0]]])
+    mean = returned.mean(axis=1)
+    trust = fmc.shrink_trust(mean - start, returned.sum(axis=1), (returned ** 2).sum(axis=(1, 2)), np.array([3, 3]))
+    assert trust[0] == pytest.approx(1.0)
+    assert trust[1] == pytest.approx(0.01 / (0.01 + 0.02 / 6.0))            # squared change over itself plus SE squared
+    assert np.all(fmc.shrink_trust(mean - start, returned[:, 0], (returned[:, 0] ** 2).sum(axis=1),
+                                   np.array([1, 1])) == 1.0)               # one round: no measure, left whole
+
+    truth, names, unstained, stained = coexpressed_experiment(n=40_000)
+    wrong = truth.copy()
+    wrong[4] = fmc._normalise_rows((truth[4] + 0.08 * truth[5])[None, :])[0]
+    plain = _rounds(wrong, names, unstained, stained, truth, row_shrink_trust=0.0)
+    moved = {}
+    for scale in (1.0, 1e9):
+        res = _rounds(wrong, names, unstained, stained, truth, row_shrink_trust=scale)
+        moved[scale] = fmc.row_angle(wrong, res.spectra)[4]
+        trust = next(e for e in res.signature_log if e['index'] == 4)['shrink_trust']
+        assert (trust > 0.9) if scale == 1.0 else (trust < 0.1)
+    assert moved[1.0] > 0.9 * fmc.row_angle(wrong, plain.spectra)[4] and moved[1e9] < 0.1 * moved[1.0]
+    assert 'shrink_trust' not in plain.signature_log[0] and 'event_trust' not in res.signature_log[0]
+    with pytest.raises(ValueError, match='shrink trust'):
+        _rounds(wrong, names, unstained, stained, truth, row_shrink_trust=-1.0)
 
 
 def test_mode_polish_does_not_jump_when_a_few_events_leave_the_sample():
