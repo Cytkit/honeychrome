@@ -45,6 +45,23 @@ plugins: one row per cell type and species, positive and negative markers
 in canonical marker names (``marker_database.csv``), separated by
 semicolons.
 
+Rows that automated gating can produce have gating columns as well, which
+leave the scoring markers their meaning as evidence. Rows without scoring
+markers are populations used only for gating.
+
+    gate_parent   : the population it is gated from.
+    gate_markers  : the signs that define it within its parent, separated by
+                    semicolons, with ``hi`` or ``dim`` for a level. ``|``
+                    separates alternatives: the first whose markers are all
+                    stained is used, unless it contradicts the gate of a
+                    population above. ``not X`` is the rest of the parent
+                    after population X; ``scatter:`` names a scatter gate.
+    gate_optional : ``yes`` when, without its markers on the panel, the
+                    populations below it are gated from its parent.
+    gate_negative, gate_positive : ``marker:population`` pairs, a population
+                    known to be negative or positive for the marker, to check
+                    where its threshold lies.
+
 No Qt.
 """
 
