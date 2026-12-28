@@ -22,6 +22,15 @@ from honeychrome.view_components.profiles_viewer import ProfilesViewer
 import logging
 logger = logging.getLogger(__name__)
 
+# Tab shown for each of the controller's modes; a plugin tab's mode is its own name.
+TAB_FOR_MODE = {
+    'raw': 'Raw Data',
+    'process': 'Spectral Process',
+    'unmixed': 'Unmixed Data',
+    'statistics': 'Simple Stats',
+}
+
+
 def resize_tableview(widget):
     table = widget.view
 
@@ -129,6 +138,10 @@ class ReportGenerator(QObject):
             self.bus.warningMessage.emit('Sample has no events')
             return
 
+        starting_mode = self.controller.current_mode
+        old_bg = pg.getConfigOption("background")
+        old_fg = pg.getConfigOption("foreground")
+
         # Everything below creates and renders real QWidgets (plots, heatmaps,
         # NxN grid) to build the report images. This is only legal on the main
         # GUI thread, so this method must be called directly (not via QThread /
@@ -143,13 +156,8 @@ class ReportGenerator(QObject):
             full_sample_path = self.controller.experiment_dir / report_rel_path
             full_sample_path.parent.mkdir(parents=True, exist_ok=True)
             docx_path = str(full_sample_path.with_suffix('.docx'))
-            current_mode = self.controller.current_mode
             resolution = 450
             scale_factor = cytometry_plot_width_export / 25.4 * 300 / resolution # for 300 DPI, width in mm
-
-            # --- Save old PyQtGraph colors ---
-            old_bg = pg.getConfigOption("background")
-            old_fg = pg.getConfigOption("foreground")
 
             # set up document
             doc = docx.Document()
@@ -344,12 +352,11 @@ class ReportGenerator(QObject):
 
             container.deleteLater()
 
-            # restore cytometry
-            self.controller.set_mode(current_mode)
-            pg.setConfigOptions(background=old_bg, foreground=old_fg)
-
         finally:
+            # back to the tab the report was started from, whether or not it was written
             QApplication.restoreOverrideCursor()
+            pg.setConfigOptions(background=old_bg, foreground=old_fg)
+            self.controller.set_mode(TAB_FOR_MODE.get(starting_mode, starting_mode))
 
         self.finished.emit()
 

@@ -317,7 +317,11 @@ class StatisticalComparisonWidget(QWidget):
             return
         # add to statistics specification; only the new comparison is calculated
         self.controller.experiment.statistics.append(statistics_comparison)
-        self._start_statistics(token, only_new=True)
+        try:
+            self._start_statistics(token, only_new=True)
+        except Exception:
+            self.controller.experiment.statistics.pop()
+            raise
 
     def refresh_statistical_comparisons(self):
         token = acquire_job(self.controller, 'Simple Stats')
@@ -325,10 +329,17 @@ class StatisticalComparisonWidget(QWidget):
             self._start_statistics(token)
 
     def _start_statistics(self, token, only_new=False):
+        try:
+            calculator = StatisticsCalculator(self.bus, self.controller, only_new=only_new)
+        except Exception as e:
+            # no thread will run to release the token, so other jobs would stay blocked
+            token.release()
+            self.bus.statusMessage.emit(f'Statistics failed: {e}')
+            raise
         self._job_token = token
         self.setEnabled(False)
         self.thread = QThread()
-        self.statistics_calculator = StatisticsCalculator(self.bus, self.controller, only_new=only_new)
+        self.statistics_calculator = calculator
         self.statistics_calculator.moveToThread(self.thread)
         self.thread.started.connect(self.statistics_calculator.run)
         self.statistics_calculator.finished.connect(self.thread.quit)
