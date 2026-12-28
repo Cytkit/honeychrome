@@ -1119,8 +1119,8 @@ def test_residual_ramp_scales_the_step_where_the_gate_is_lifted():
 def test_gate_ramp_moves_a_row_part_of_the_way_past_a_cut_it_misses():
     truth, wrong, names, unstained, stained, _ab = experiment(n=30_000)
 
-    def dye_4(**settings):
-        res = run(wrong, names, unstained, stained, fmc.FixSettings(**settings))
+    def dye_4(gate_ramp=0.0, **settings):
+        res = run(wrong, names, unstained, stained, fmc.FixSettings(gate_ramp=gate_ramp, **settings))
         entry = next(e for e in res.signature_log if e['fluorophore'] == 'Dye 4')
         return entry, float(fmc.row_angle(wrong, res.spectra)[4]), res.spectra
 

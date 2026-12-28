@@ -507,7 +507,7 @@ class FixSettings:
     fold is scored by the out-of-span part measured on the other folds,
     with the back-solved row and the replication weight of all the events.
 
-    ``gate_ramp`` is 0 (off). Without it phase two refuses a row that
+    ``gate_ramp`` is 2 (0: off). Without it phase two refuses a row that
     misses a gate by any margin and moves a row that passes them all the
     whole way to its candidate. With it (a number above 1) four of the
     gates scale the row's step. The fit (``max_resid``), the offset
@@ -731,7 +731,7 @@ class FixSettings:
     restricted_folds: int = 5               # 'restricted': parts the row's events are split into; each is scored by a fit on the rest
     restricted_min_z: float = 3.0           # 'restricted': fall of the held-out residual a candidate needs, in its standard errors
     residual_ramp: bool = False             # residual gate not 'restricted': that fall scales the row's step, 0 to restricted_min_z
-    gate_ramp: float = 0.0                  # 0: off; else the fit, offset, out-of-box and leakage gates scale a row's step: whole at the cut, none at this x the cut
+    gate_ramp: float = 2.0                  # 0: off; else the fit, offset, out-of-box and leakage gates scale a row's step: whole at the cut, none at this x the cut
     use_kernel: bool = True                 # compiled pair slopes when built
     pair_kernel: bool = True                # each source's pair slopes in the compiled kernel, events read in place
     check_kernel: bool = True               # the candidates' proportion check and hypernegative weight in the compiled kernel
