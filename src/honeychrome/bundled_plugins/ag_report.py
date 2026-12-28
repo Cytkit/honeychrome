@@ -200,6 +200,9 @@ def label_position(gate_type: str, region: str | None, entry: dict,
         tx = float(entry.get('threshold_x') or 0.0)
         xs = coords[:, 0] if coords.ndim == 2 and len(coords) else np.array([tx])
         return float(np.mean(xs)), 0.5 * (y_lim[0] + y_lim[1]), 'center', 'center'
+    if region == ag_core.REGION_OUTSIDE:
+        return (x_lim[1] - 0.02 * (x_lim[1] - x_lim[0]), y_lim[1] - 0.02 * (y_lim[1] - y_lim[0]),
+                'right', 'top')
     if coords.ndim == 2 and len(coords):
         return float(coords[:, 0].mean()), float(coords[:, 1].mean()), 'center', 'center'
     return 0.5 * (x_lim[0] + x_lim[1]), 0.5 * (y_lim[0] + y_lim[1]), 'center', 'center'

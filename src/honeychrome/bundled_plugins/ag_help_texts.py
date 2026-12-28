@@ -63,7 +63,19 @@ scatter but higher on side scatter (neutrophils in fixed whole blood) stay
 in, wherever they sit. Its <i>factor</i> moves the curve out from the
 corner (above 1) or in towards it (below 1) on both axes, and its forward
 scatter <i>weight</i> changes the curve's shape: above 1 it turns towards a
-forward-scatter cut, below 1 towards a side-scatter cut. <b>all</b> takes the convex hull of the parent
+forward-scatter cut, below 1 towards a side-scatter cut. Tick <i>Mostly
+debris</i> where the corner population is the large majority of the events.
+<b>landmarks</b> finds cells by their staining first and then draws the gate
+round where they lie: viable, CD45+ cells positive for a lineage marker (CD3,
+CD4, CD14, CD16 or CD56 in human samples; a lymphocyte and a myeloid marker
+in mouse samples). Monocytes and lymphocytes both stay in, however the debris
+lies. A second peak of small T cells is left out as dying cells where dead
+cells are at least three times as frequent at that size (always in mouse
+samples). Tick <i>Whole blood</i> to take granulocytes in. Without the
+markers, or with too few such cells, the <i>cells</i> rectangle is used.
+<b>lymphocytes</b> keeps everything below a limit on side scatter, four
+spreads above the lymphocytes' peak, which keeps large autofluorescent tissue
+cells out of the T cells. <b>all</b> takes the convex hull of the parent
 population.</li>
 <li><b>replicate</b> (gate type): reuses another gate's boundary on a
 different parent.</li>
@@ -74,8 +86,23 @@ cells, is not taken for them); their lower half is mirrored about that peak
 (negatives are symmetric on a logicle axis). <b>Tail fraction</b> is the
 share of that mirrored population left above the threshold: smaller is
 stricter.</li>
+<li><b>robust_tail</b>: as tail, but the width of the negative population
+is measured from the whole of its lower half instead of its few lowest
+events, so outliers below the negatives hardly move the threshold. The
+distances of the lower half from the peak are compared with those of a normal
+distribution by a robust straight-line fit, and the threshold is the peak plus
+as many of those widths as the <b>tail fraction</b> asks for.</li>
+<li><b>positive_tail</b>: robust_tail turned round, for a marker nearly all
+cells carry: the lower edge of the positive population, leaving the tail
+fraction of it below the threshold.</li>
 <li><b>mixture</b>: threshold where two (or three) Gaussian components
 cross. Good for two clear peaks.</li>
+<li><b>blend</b>: a weighted mean of the mixture and robust_tail
+thresholds. The better the two populations separate, the more the mixture
+counts; with few or no positive cells it is the tail. The weight follows the
+distance between the two Gaussians in units of their spread (Ashman's D) and
+is one half at D = 1.25. It avoids a jump between samples with and without a
+clear positive population.</li>
 <li><b>kde_min</b> and <b>bimodal</b>: threshold at the lowest density
 between two peaks. <b>otsu</b>: the split that best separates two
 classes.</li>
@@ -92,20 +119,23 @@ tree.</li>
 raw intensity units. 2 is stricter, 0.5 more lenient, 1 leaves it as
 calculated.</li>
 <li><b>Boundary</b> (straight or sloped): a straight threshold is one value
-for every event. A sloped boundary is a tail curve along the other channel
-of the plot. The events below the algorithm's straight threshold are the
-negatives. Their lower edge (the <b>tail fraction</b> quantile, whatever the
-algorithm, so the Tail fraction box is shown beside a sloped boundary) is
-traced in slices across
-their main body on the other channel (2% to 98% of them), smoothed,
-extended a little past each end and held flat beyond, then mirrored about
-the negatives' peak onto the positive side (with <i>mixture</i> the line is
-then shifted so that, at the negatives' middle on the other channel, it
-passes through the straight mixture threshold). So the boundary opens wherever
-the negatives spread, as in the trumpet that spillover spread draws (CD4 T
-cells spreading wider on the CD8 axis the brighter their CD4), and sits just
-above them, where a straight threshold between the populations is too high
-for the negatives and too low for the positives. <b>Factor</b> nudges the
+for every event. A sloped boundary is a line along the other channel of the
+plot that follows the upper edge of the negatives. The negatives' main body on
+the other channel (2% to 98% of them) is cut into slices. In each slice the
+peak and the width of the lower half, which positive cells do not reach, show
+where the negatives end; the <b>tail fraction</b> sets how far out, whatever
+the algorithm, so its box is shown beside a sloped boundary. The edges are
+smoothed and joined into a line that never falls towards higher values of the
+other marker, because spillover only adds signal; it is extended a little past
+each end and flat beyond. The negatives are then found again below the line and
+the line drawn again, so positive cells at one end do not lift it. With
+<i>mixture</i>, <i>blend</i>, <i>robust_tail</i> and <i>positive_tail</i> the
+line passes through the algorithm's straight threshold at the negatives' middle
+on the other channel. So the boundary opens wherever the negatives spread, as
+in the trumpet that spillover spread draws (CD4 T cells spreading wider on the
+CD8 axis the brighter their CD4). It suits plots where the other marker widens
+the negatives. Where many cells carry both markers, the line can climb with
+them; use a straight threshold there. <b>Factor</b> nudges the
 whole line up or down. <b>Negatives</b> <i>Rare population</i> is for
 positives too few to form a population of their own (antigen-specific T
 cells, say): in each slice every population with a density peak counts as
@@ -117,8 +147,28 @@ top of the traced range the boundary closes off horizontally, so nothing
 above it counts as positive, as when a gate is drawn under the stream. A stream
 of spillover leaning beside the main population (Spike PE against bright
 CD57 SBUV540) then stays on the negative side and the boundary follows it
-diagonally. Negatives, main body, slices and events per slice are under
-Advanced parameters.</li>
+diagonally. <i>Each side of the other marker</i> calculates one threshold on
+the cells negative and one on the cells positive for the other channel's
+marker and joins them by a line that never falls (FOXP3 against CD127: the
+gate's algorithm on the CD127 negative cells, the robust tail of the CD127
+positive ones). <i>Each side, where both show the negatives</i> does the same,
+but keeps a straight threshold where the cells positive for the other marker
+do not show the negatives, as with two markers of the same cells (CD19 and
+CD20). It also covers a marker most cells of the population carry (CD127 on
+CD4 T cells): the few negatives there do not show where they end, so the
+threshold is worked out on the clean cells at the top of the hierarchy and
+followed down towards the negatives left at each step. It is used only where
+it does not cut through a population of its own. Negatives, main body, slices
+and events per slice are under Advanced parameters.</li>
+<li><b>Calculated on</b> (Advanced parameters of a 2dsep gate): calculates
+one threshold only on the cells on one side of the other, for example CCR7 on
+the CD45RA negative T cells.</li>
+<li><b>Threshold shift</b> (Advanced parameters): a fixed amount added to the
+calculated threshold. Models trained with <i>backgating</i> in the AutoGating
+R package carry the moves it made here.</li>
+<li><b>Borrow below</b> (Run page): a tail threshold of a recalculated gate is
+calculated on a larger population above when its own has fewer events than
+this. Off unless you set it.</li>
 <li><b>Same-named gates</b>: gates imported under one name (for example
 <i>TIGIT+</i> drawn on many subsets). They are kept on one algorithm
 unless you set them differently.</li>

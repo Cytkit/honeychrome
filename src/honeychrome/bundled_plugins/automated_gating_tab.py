@@ -451,6 +451,7 @@ class GatingRunState:
     modes: dict = field(default_factory=dict)
     drift_limit: float = ag_core.DEFAULT_DRIFT_LIMIT
     drift_action: str = 'flag'
+    borrow_below: int = 0
 
     run_samples: list = field(default_factory=list)
     validation_samples: list = field(default_factory=list)
@@ -579,7 +580,7 @@ _VIEW_FIELDS = ('model_path', 'model_sha', 'results_model_sha', 'marker_channels
                 'run_transforms')
 
 _PERSISTED_FIELDS = (
-    'modes', 'drift_limit', 'drift_action', 'run_samples', 'validation_samples', 'include_controls',
+    'modes', 'drift_limit', 'drift_action', 'borrow_below', 'run_samples', 'validation_samples', 'include_controls',
     'display_events', 'group_names', 'group_patterns', 'group_colors', 'sample_groups', 'covariates',
     'numeric_covariates', 'pairing', 'pairing_mode', 'adjust_covariates', 'contrast_mode', 'reference_group', 'pval_threshold',
     'fc_threshold', 'marker_threshold', 'use_treat', 'fdr_scope', 'run_freq', 'run_counts',
@@ -616,6 +617,8 @@ def run_fingerprint(state: 'GatingRunState', model_sha: str) -> str:
                'markers': state.marker_channels,
                'transforms': {ch: {k: v for k, v in (p or {}).items() if k != 'limits'}
                               for ch, p in (state.transform_params or {}).items()}}
+    if state.borrow_below:
+        payload['borrow_below'] = state.borrow_below
     return hashlib.sha256(json.dumps(ag_core.to_jsonable(payload), sort_keys=True)
                           .encode('utf-8')).hexdigest()
 
@@ -893,7 +896,8 @@ class _GatingWorker(QThread):
 
     def __init__(self, experiment_dir, keys, snapshot, gate_defs, reference, modes,
                  drift_limit, drift_action, channels, transforms, marker_channels,
-                 display_events, display_dir=None, fingerprint: str = '', parent=None):
+                 display_events, display_dir=None, fingerprint: str = '',
+                 borrow_below: int = 0, parent=None):
         super().__init__(parent)
         self._display_dir = display_dir
         self._fingerprint = fingerprint
@@ -905,6 +909,7 @@ class _GatingWorker(QThread):
         self._modes = modes
         self._drift_limit = float(drift_limit)
         self._drift_action = drift_action
+        self._borrow_below = int(borrow_below)
         self._channels = channels
         self._transforms = transforms
         self._markers = marker_channels
@@ -956,6 +961,7 @@ class _GatingWorker(QThread):
                     modes=self._modes, drift_limit=self._drift_limit,
                     drift_action=self._drift_action, axis_limits=limits,
                     stop_check=self._stopping, transforms=self._transforms,
+                    borrow_below=self._borrow_below,
                 )
             except ag_core.GatingStopped:
                 break
@@ -1230,6 +1236,21 @@ class RunTab(QWidget):
         self.cb_drift_action.currentIndexChanged.connect(
             lambda _i: setattr(self.state, 'drift_action', self.cb_drift_action.currentData()))
         opts.addWidget(self.cb_drift_action)
+        opts.addWidget(QLabel("  Borrow below:"))
+        self.sb_borrow = block_wheel(QSpinBox())
+        self.sb_borrow.setRange(0, 1_000_000)
+        self.sb_borrow.setSingleStep(500)
+        self.sb_borrow.setSpecialValueText("off")
+        self.sb_borrow.setSuffix(" events")
+        self.sb_borrow.setToolTip(
+            "For recalculated gates with a tail or robust_tail threshold: when the population a "
+            "gate is drawn on has fewer events than this in a sample, calculate the threshold on "
+            "the nearest population above it with at least 10,000 events, since a handful of "
+            "events cannot show where the negatives end. While on, a robust_tail threshold is "
+            "also calculated above when most of the population is positive. Off by default; "
+            "AutoGating in R uses 1,000.")
+        self.sb_borrow.valueChanged.connect(lambda v: setattr(self.state, 'borrow_below', int(v)))
+        opts.addWidget(self.sb_borrow)
         opts.addWidget(QLabel("  Set all:"))
         for mode in (ag_core.MODE_FIXED, ag_core.MODE_RECALCULATE):
             b = QPushButton(MODE_LABELS[mode])
@@ -1271,6 +1292,9 @@ class RunTab(QWidget):
         self.sb_drift.blockSignals(True)
         self.sb_drift.setValue(float(self.state.drift_limit))
         self.sb_drift.blockSignals(False)
+        self.sb_borrow.blockSignals(True)
+        self.sb_borrow.setValue(int(self.state.borrow_below or 0))
+        self.sb_borrow.blockSignals(False)
         idx = self.cb_drift_action.findData(self.state.drift_action)
         self.cb_drift_action.blockSignals(True)
         self.cb_drift_action.setCurrentIndex(max(idx, 0))
@@ -1592,7 +1616,8 @@ class RunTab(QWidget):
             deepcopy(st.gate_defs()), deepcopy(st.reference_boundaries()), dict(st.modes),
             st.drift_limit, st.drift_action, channels, deepcopy(transforms),
             list(st.marker_channels), st.display_events,
-            display_dir=self._display_dir(), fingerprint=fingerprint, parent=self,
+            display_dir=self._display_dir(), fingerprint=fingerprint,
+            borrow_below=st.borrow_below, parent=self,
         )
         # Slots ignore a worker that has been abandoned (see abandon_run).
         worker.progress.connect(lambda msg, w=worker: w is self._worker and self._on_progress(msg))
@@ -5842,6 +5867,8 @@ class ResultsTab(QWidget):
         lines += [
             f"Drift limit: {st.drift_limit} (transformed units); when exceeded: "
             f"{DRIFT_ACTIONS.get(st.drift_action)}",
+            "Tail thresholds of recalculated gates borrowed from a larger population below: "
+            + (f"{st.borrow_below} events" if st.borrow_below else "off"),
             f"Time QC available: {ag_builder.time_qc_available()}",
             "",
             "Samples (AF profiles; events in file; events gated; group; flags):",
@@ -6448,7 +6475,8 @@ class PluginWidget(QWidget):
         st = self.state
         return {'mode_per_gate': {g['gate_name']: st.modes.get(g['gate_name'], ag_core.MODE_FIXED)
                                   for g in self.builder.state.gate_definitions},
-                'drift_limit': float(st.drift_limit), 'drift_action': st.drift_action}
+                'drift_limit': float(st.drift_limit), 'drift_action': st.drift_action,
+                **({'borrow_below': int(st.borrow_below)} if st.borrow_below else {})}
 
     def _on_model_trained(self):
         """Training finished (it runs in the background) or a boundary was
@@ -6473,6 +6501,8 @@ class PluginWidget(QWidget):
             st.drift_limit = float(app['drift_limit'])
         if app.get('drift_action') in DRIFT_ACTIONS:
             st.drift_action = app['drift_action']
+        borrow = app.get('borrow_below')
+        st.borrow_below = int(borrow) if isinstance(borrow, (int, float)) and borrow > 0 else 0
         self._save_run_state()
 
     def _sync_applied_model(self, signature: str | None = None):

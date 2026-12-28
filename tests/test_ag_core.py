@@ -1206,16 +1206,20 @@ def test_sloped_1dsep_follows_the_leaning_negatives():
 
 
 @pytest.mark.numpy_only
-def test_sloped_boundary_mirrors_the_traced_lower_edge():
+def test_sloped_boundary_follows_the_upper_edge_of_the_negatives():
     # Negatives centred at 0.3 whose spread grows along the other channel:
-    # the boundary is the mirror image of their lower edge about the peak.
+    # the boundary is their upper edge, estimated from the lower half.
     rng = np.random.default_rng(3)
     c = rng.uniform(0.0, 1.0, 40000)
     sd = 0.02 + 0.06 * c
     v = 0.3 + rng.normal(0.0, 1.0, 40000) * sd
+    # The other marker narrowing the negatives leaves the line flat.
+    fallen = np.asarray(ag.fit_sloped_threshold(v, 1.0 - c, 'tail', {})[0])
+    assert np.all(np.diff(fallen[:, 1]) >= 0)
     knots, note = ag.fit_sloped_threshold(v, c, 'tail', {'tail_fraction': 1e-3})
     assert note == ''
     knots = np.asarray(knots)
+    assert np.all(np.diff(knots[:, 1]) >= 0)
     z = 3.09  # the tail fraction (0.001) quantile of a normal population
     inner = (knots[:, 0] > 0.1) & (knots[:, 0] < 0.9)
     expected = 0.3 + z * (0.02 + 0.06 * knots[inner, 0])

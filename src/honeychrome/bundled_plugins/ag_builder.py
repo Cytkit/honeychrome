@@ -78,6 +78,7 @@ if _PLUGIN_DIR not in sys.path:
 
 import ag_core  # noqa: E402
 import ag_flowjo  # noqa: E402
+import ag_landmarks  # noqa: E402
 import ag_results  # noqa: E402
 import ag_review  # noqa: E402
 from ag_core import (  # noqa: E402
@@ -189,6 +190,41 @@ def _channel_to_antigen(controller, channel: str) -> str:
     """The antigen of *channel* from the spectral model, or the channel name
     itself when it has none, so the caller always has something printable."""
     return _antigen_map(controller).get(channel) or channel
+
+
+# Text of each choice of ag_core's mixture cuts and of the events a sloped
+# threshold takes as negative.
+MIXTURE_CUT_CHOICES = (('outer', 'lowest | highest'), ('lower', 'lowest two'),
+                       ('upper', 'highest two'), (ag_core.MIXTURE_CUT_SEPARATE, 'dim | bright'))
+MIXTURE_CUT_TOOLTIP = (
+    "Which two Gaussian components, ordered by mean, cross at the threshold; the first three "
+    "differ only with three or more components. 'dim | bright' uses two: it cuts between dim and "
+    "bright cells where they are clearly separate, and otherwise at the lower edge of the gate's "
+    "other cells (CD45 of tissue macrophages, say).")
+SLOPE_NEGATIVES_CHOICES = (
+    (ag_core.SLOPE_NEGATIVES_MAIN, 'Main population'),
+    (ag_core.SLOPE_NEGATIVES_RARE, 'Rare population'),
+    (ag_core.SLOPE_NEGATIVES_SPLIT, 'Each side of the other marker'),
+    (ag_core.SLOPE_NEGATIVES_AUTO, 'Each side, where both show the negatives'))
+
+
+def _set_landmarks(gate_def: dict, controller, species: str | None = None) -> bool:
+    """Give a scatter gate placed from landmark cells the panel's landmark
+    markers (ag_landmarks.choose_landmarks), for *species* or the one the
+    panel's markers suggest; without *species*, markers already set stay.
+    False when the panel lacks them."""
+    if gate_def.get('algorithm') not in ('landmarks', 'lymphocytes'):
+        return True
+    gp = gate_def.setdefault('gate_param', {})
+    if gp.get('landmarks') and species is None:
+        return True
+    labels = {ch: _channel_to_antigen(controller, ch) for ch in _experiment_channels(controller)}
+    found = ag_landmarks.choose_landmarks(labels, species)
+    if found:
+        gp['landmarks'] = found
+    elif not gp.get('landmarks'):
+        gp.pop('landmarks', None)
+    return bool(found)
 
 
 def _experiment_channels(controller) -> list[str]:
@@ -615,7 +651,23 @@ class GateParamDialog(QDialog):
         Which events a sloped threshold traces as negative: ``main``, the
         population below the straight threshold (default), or ``rare``,
         every population with a density peak, for positives too rare to
-        form a population of their own (see ag_core.SLOPE_NEGATIVES_RARE).
+        form a population of their own (see ag_core.SLOPE_NEGATIVES_RARE);
+        ``split`` or ``auto``, a threshold for each side of the other
+        marker, joined (see ag_core.fit_split_threshold).
+    threshold_shift_x, threshold_shift_y
+        Added to the calculated threshold on the display scale (AutoGating's
+        backgating sets it).
+    within_x, within_y
+        2dsep: calculate this axis's threshold on the events on one side of
+        the other axis's threshold only ('+' or '-').
+    lower_on_positive, negatives_may_lack
+        1dsep: a lower threshold for the cells positive for the view
+        channel (ag_core.stepped_threshold), and a lower one when hardly any
+        cell is negative (ag_core.threshold_without_negatives).
+
+    The quantile trim and calculation window are stored only when they were
+    set before or are changed here, so they otherwise follow the defaults of
+    the algorithm and boundary chosen.
     """
 
     def __init__(self, gate_def: dict, parent=None):
@@ -628,6 +680,7 @@ class GateParamDialog(QDialog):
         self.setModal(True)
 
         params = gate_def.setdefault('gate_param', {})
+        self._shown_defaults: dict = {}
         outer = QVBoxLayout(self)
 
         if self._is_2dsep:
@@ -644,6 +697,36 @@ class GateParamDialog(QDialog):
     # UI builders
     # ------------------------------------------------------------------
 
+    def _show_default(self, spin, params: dict, key: str, default: float):
+        """Show *key*'s stored value, or its *default*."""
+        spin.setValue(float(params.get(key, default)))
+        if key not in params:
+            self._shown_defaults[key] = spin.value()
+
+    def _store(self, params: dict, key: str, spin):
+        """Store *spin*'s value unless it still shows the default."""
+        if self._shown_defaults.get(key) != spin.value():
+            params[key] = float(spin.value())
+
+    def _shift_spin(self, params: dict, axis: str):
+        spin = block_wheel(QDoubleSpinBox())
+        spin.setRange(-1.0, 1.0)
+        spin.setDecimals(4)
+        spin.setSingleStep(0.005)
+        spin.setValue(ag_core.threshold_shift(params, axis))
+        spin.setToolTip(
+            "Added to the calculated threshold, in units of the transformed axis (which spans "
+            "about 0 to 1), whenever the gate is calculated. Models trained with backgating in "
+            "the AutoGating R package store the moves it made here. 0: no shift.")
+        return spin
+
+    @staticmethod
+    def _set_or_drop(params: dict, key: str, value):
+        if value:
+            params[key] = value
+        else:
+            params.pop(key, None)
+
     def _build_standard_ui(self, params: dict, outer: QVBoxLayout):
         """Single-axis form for non-2dsep gates (unchanged layout)."""
         form = QFormLayout()
@@ -653,7 +736,8 @@ class GateParamDialog(QDialog):
         self.sb_quantile_trim.setRange(0.0, 0.1)
         self.sb_quantile_trim.setDecimals(4)
         self.sb_quantile_trim.setSingleStep(0.0005)
-        self.sb_quantile_trim.setValue(float(params.get('quantile_trim', 0.001)))
+        self._show_default(self.sb_quantile_trim, params, 'quantile_trim',
+                           ag_core.trim_quantile(params))
         self.sb_quantile_trim.setToolTip(
             "Symmetric tail trim applied before boundary calculation."
         )
@@ -666,12 +750,12 @@ class GateParamDialog(QDialog):
         algo = self.gate_def.get('algorithm')
         if algo == 'cells':
             algo = ag_core.debris_algorithm(params)
-        self.sb_axis_lo.setValue(float(params.get('axis_lo', ag_core.default_axis_lo(algo))))
+        self._show_default(self.sb_axis_lo, params, 'axis_lo', ag_core.default_axis_lo(algo))
         self.sb_axis_lo.setToolTip(
             "Crops the data fed into the threshold calculation to this "
             "fraction of the axis's own min-max range (not a percentile). "
-            "Matches R's region.min. Default 0 for 'tail' (it measures the "
-            "low side of the negative population), else 0.01."
+            "Matches R's region.min. Default 0 for 'tail', 'robust_tail' and "
+            "'blend' (they measure the low side of the negative population), else 0.01."
         )
         form.addRow("Axis lo (calc crop)", self.sb_axis_lo)
 
@@ -679,7 +763,7 @@ class GateParamDialog(QDialog):
         self.sb_axis_hi.setRange(0.0, 1.0)
         self.sb_axis_hi.setDecimals(3)
         self.sb_axis_hi.setSingleStep(0.01)
-        self.sb_axis_hi.setValue(float(params.get('axis_hi', 0.99)))
+        self._show_default(self.sb_axis_hi, params, 'axis_hi', 0.99)
         self.sb_axis_hi.setToolTip(
             "Crops the data fed into the threshold calculation to this "
             "fraction of the axis's own min-max range (not a percentile). "
@@ -691,7 +775,7 @@ class GateParamDialog(QDialog):
         self.sb_tail_fraction.setValue(float(params.get('tail_fraction',
                                                         ag_core.DEFAULT_TAIL_FRACTION)))
         self.sb_tail_fraction.setToolTip(
-            "Tail probability for the 'tail' algorithm. Smaller = stricter. "
+            "Tail probability for the tail algorithms and 'blend'. Smaller = stricter. "
             "The arrows step by factors of ten; type any other value."
         )
         form.addRow("Tail fraction", self.sb_tail_fraction)
@@ -755,6 +839,28 @@ class GateParamDialog(QDialog):
             and bool(self.gate_def.get('gate_marker_y'))
         if self._has_slope:
             self._add_slope_rows(params, form.addRow)
+        self._is_1dsep = self.gate_def.get('gate_type') == '1dsep'
+        if self._is_1dsep:
+            self.sb_shift = self._shift_spin(params, 'x')
+            form.addRow("Threshold shift", self.sb_shift)
+            self.chk_negatives_may_lack = QCheckBox("Hardly any cell may be negative")
+            self.chk_negatives_may_lack.setChecked(bool(params.get('negatives_may_lack')))
+            self.chk_negatives_may_lack.setToolTip(
+                "For a marker that nearly all cells may carry (CD45 on spleen or blood cells). "
+                "Negative cells lie around zero; when no population does, the threshold is set "
+                "halfway between zero and the positive cells instead of through them.")
+            form.addRow("", self.chk_negatives_may_lack)
+            view = self.gate_def.get('gate_marker_y')
+            self.chk_lower = QCheckBox(f"Lower for cells positive for {view}")
+            self.chk_lower.setEnabled(bool(view))
+            self.chk_lower.setChecked(bool(view) and bool(params.get('lower_on_positive')))
+            self.chk_lower.setToolTip(
+                "Straight threshold: for the cells positive for the view parameter, lower it to "
+                "the lower edge of those cells. Keeps dim cells that this marker shows (tissue "
+                "macrophages: little CD45, positive for CD11b) without letting other dim cells "
+                "in.")
+            if view:
+                form.addRow("", self.chk_lower)
 
         outer.addLayout(form)
 
@@ -762,19 +868,26 @@ class GateParamDialog(QDialog):
         """Negatives, main body, slices and events per slice of a sloped
         threshold."""
         self.cb_slope_negatives = block_wheel(QComboBox())
-        for value, text in ((ag_core.SLOPE_NEGATIVES_MAIN, 'Main population'),
-                            (ag_core.SLOPE_NEGATIVES_RARE, 'Rare population')):
+        for value, text in SLOPE_NEGATIVES_CHOICES:
             self.cb_slope_negatives.addItem(text, value)
         current = params.get('slope_negatives', ag_core.DEFAULT_SLOPE_NEGATIVES)
         self.cb_slope_negatives.setCurrentIndex(max(self.cb_slope_negatives.findData(current), 0))
         self.cb_slope_negatives.setToolTip(
             "Sloped threshold: which events are traced as negative.\n"
             "Main population: the population below the straight threshold; for positives "
-            "that form a population of their own (CD4 against CD8).\n"
+            "that form a population of their own (CD4 against CD8). The line only rises towards "
+            "higher values of the other channel.\n"
             "Rare population: for positives too few to form a population (antigen-specific "
             "cells, say). In each slice every population with a density peak counts as "
             "negative, and the one furthest up this channel is traced, so a spillover stream "
-            "leaning beside the main population stays on the negative side.")
+            "leaning beside the main population stays on the negative side.\n"
+            "Each side of the other marker: one threshold for the cells negative and one for the "
+            "cells positive for the other channel's marker, joined by a line (FOXP3 against "
+            "CD127).\n"
+            "Each side, where both show the negatives: the same, but the threshold stays straight "
+            "where the cells positive for the other marker do not show the negatives (CD19 and "
+            "CD20 on the same cells). Where most cells carry the marker, the threshold is taken "
+            "from the populations above, which have more negatives.")
         add_row("Sloped: negatives", self.cb_slope_negatives)
         self.sb_slope_body = block_wheel(QDoubleSpinBox())
         self.sb_slope_body.setRange(0.0, 0.2)
@@ -782,7 +895,7 @@ class GateParamDialog(QDialog):
         self.sb_slope_body.setSingleStep(0.005)
         self.sb_slope_body.setValue(float(params.get('slope_body', ag_core.DEFAULT_SLOPE_BODY)))
         self.sb_slope_body.setToolTip(
-            "Sloped threshold: the lower edge is traced over the negatives' main body on the "
+            "Sloped threshold: the edge is traced over the negatives' main body on the "
             "other channel, from this quantile to 1 minus it (0.02: 2% to 98%).")
         add_row("Sloped: main body", self.sb_slope_body)
         self.sb_slope_slices = block_wheel(QSpinBox())
@@ -876,7 +989,8 @@ class GateParamDialog(QDialog):
         self.sb_quantile_trim.setRange(0.0, 0.1)
         self.sb_quantile_trim.setDecimals(4)
         self.sb_quantile_trim.setSingleStep(0.0005)
-        self.sb_quantile_trim.setValue(float(params.get('quantile_trim', 0.001)))
+        self._show_default(self.sb_quantile_trim, params, 'quantile_trim',
+                           ag_core.trim_quantile(params))
         self.sb_quantile_trim.setToolTip("Applied to both axes before threshold calculation.")
         grid.addWidget(self.sb_quantile_trim, 4, 1, 1, 2)  # span both columns
 
@@ -890,11 +1004,12 @@ class GateParamDialog(QDialog):
             sb.setDecimals(3)
             sb.setSingleStep(0.01)
             axis_algo = params.get(f'algorithm_{axis}') or default_algo
-            sb.setValue(float(params.get(key, ag_core.default_axis_lo(axis_algo))))
+            self._show_default(sb, params, key,
+                               ag_core.axis_window(gate_def, axis, axis_algo)[0])
             sb.setToolTip(
                 "Crops the data fed into the threshold calculation to "
                 "this fraction of the axis's own min-max range. Default 0 for "
-                "'tail', else 0.01."
+                "'tail', 'robust_tail' and 'blend', else 0.01."
             )
         grid.addWidget(self.sb_axis_lo_x, 5, 1)
         grid.addWidget(self.sb_axis_lo_y, 5, 2)
@@ -902,12 +1017,12 @@ class GateParamDialog(QDialog):
         grid.addWidget(QLabel("Axis hi (calc crop)"), 6, 0)
         self.sb_axis_hi_x = block_wheel(QDoubleSpinBox())
         self.sb_axis_hi_y = block_wheel(QDoubleSpinBox())
-        for sb, key in ((self.sb_axis_hi_x, 'axis_hi_x'),
-                        (self.sb_axis_hi_y, 'axis_hi_y')):
+        for sb, key, axis in ((self.sb_axis_hi_x, 'axis_hi_x', 'x'),
+                              (self.sb_axis_hi_y, 'axis_hi_y', 'y')):
             sb.setRange(0.0, 1.0)
             sb.setDecimals(3)
             sb.setSingleStep(0.01)
-            sb.setValue(float(params.get(key, 0.99)))
+            self._show_default(sb, params, key, ag_core.axis_window(gate_def, axis, None)[1])
             sb.setToolTip(
                 "Crops the data fed into the threshold calculation to "
                 "this fraction of the axis's own min-max range. Default 0.99."
@@ -926,25 +1041,53 @@ class GateParamDialog(QDialog):
 
         self._add_slope_rows(params, add_row)
 
+        grid.addWidget(QLabel("Threshold shift"), 13, 0)
+        self.sb_shift_x = self._shift_spin(params, 'x')
+        self.sb_shift_y = self._shift_spin(params, 'y')
+        grid.addWidget(self.sb_shift_x, 13, 1)
+        grid.addWidget(self.sb_shift_y, 13, 2)
+        grid.addWidget(QLabel("Calculated on"), 14, 0)
+        self.cb_within_x = self._within_combo(params.get('within_x'), ch_y)
+        self.cb_within_y = self._within_combo(params.get('within_y'), ch_x)
+        self.cb_within_x.activated.connect(
+            lambda _i: self.cb_within_x.currentData() and self.cb_within_y.setCurrentIndex(0))
+        self.cb_within_y.activated.connect(
+            lambda _i: self.cb_within_y.currentData() and self.cb_within_x.setCurrentIndex(0))
+        grid.addWidget(self.cb_within_x, 14, 1)
+        grid.addWidget(self.cb_within_y, 14, 2)
+
         outer.addLayout(grid)
+
+    @staticmethod
+    def _within_combo(current, other: str) -> QComboBox:
+        """Events an axis's threshold is calculated on: all, or one side of
+        the *other* channel's threshold."""
+        cb = block_wheel(QComboBox())
+        for value, text in (('', 'all cells'), ('-', f'{other} negative cells'),
+                            ('+', f'{other} positive cells')):
+            cb.addItem(text, value)
+        cb.setCurrentIndex(max(cb.findData(current or ''), 0))
+        cb.setToolTip(
+            f"Cells this threshold is calculated on. On one side of {other} only, the threshold "
+            f"of {other} is calculated first (CCR7 on the CD45RA negative T cells, say, where its "
+            "two populations are clearest). It can be set for one of the two axes.")
+        return cb
 
     @staticmethod
     def _cut_combo(current: str) -> QComboBox:
         """Which two mixture components, ordered by mean, cross at the
-        threshold (only matters with three or more)."""
+        threshold."""
         cb = QComboBox()
-        for value, text in (('outer', 'lowest | highest'), ('lower', 'lowest two'),
-                            ('upper', 'highest two')):
+        for value, text in MIXTURE_CUT_CHOICES:
             cb.addItem(text, value)
         cb.setCurrentIndex(max(cb.findData(current), 0))
-        cb.setToolTip("Which two Gaussian components, ordered by mean, cross at the threshold "
-                      "of the 'mixture' algorithm. Matters with three or more components.")
+        cb.setToolTip(MIXTURE_CUT_TOOLTIP)
         block_wheel(cb)
         return cb
 
     def accept(self):
         params = self.gate_def.setdefault('gate_param', {})
-        params['quantile_trim'] = float(self.sb_quantile_trim.value())
+        self._store(params, 'quantile_trim', self.sb_quantile_trim)
         if self._is_2dsep:
             params['algorithm_x']          = self.cb_algo_x.currentText()
             params['algorithm_y']          = self.cb_algo_y.currentText()
@@ -954,16 +1097,20 @@ class GateParamDialog(QDialog):
             params['mixture_components_y'] = int(self.sb_mix_y.value())
             params['mixture_cut_x']        = self.cb_cut_x.currentData()
             params['mixture_cut_y']        = self.cb_cut_y.currentData()
-            params['axis_lo_x']            = float(self.sb_axis_lo_x.value())
-            params['axis_hi_x']            = float(self.sb_axis_hi_x.value())
-            params['axis_lo_y']            = float(self.sb_axis_lo_y.value())
-            params['axis_hi_y']            = float(self.sb_axis_hi_y.value())
+            self._store(params, 'axis_lo_x', self.sb_axis_lo_x)
+            self._store(params, 'axis_hi_x', self.sb_axis_hi_x)
+            self._store(params, 'axis_lo_y', self.sb_axis_lo_y)
+            self._store(params, 'axis_hi_y', self.sb_axis_hi_y)
             params.pop('threshold_factor', None)
             _set_threshold_factor(params, 'threshold_factor_x', self.sb_factor_x.value())
             _set_threshold_factor(params, 'threshold_factor_y', self.sb_factor_y.value())
+            self._set_or_drop(params, 'threshold_shift_x', float(self.sb_shift_x.value()))
+            self._set_or_drop(params, 'threshold_shift_y', float(self.sb_shift_y.value()))
+            self._set_or_drop(params, 'within_x', self.cb_within_x.currentData())
+            self._set_or_drop(params, 'within_y', self.cb_within_y.currentData())
         else:
-            params['axis_lo']            = float(self.sb_axis_lo.value())
-            params['axis_hi']            = float(self.sb_axis_hi.value())
+            self._store(params, 'axis_lo', self.sb_axis_lo)
+            self._store(params, 'axis_hi', self.sb_axis_hi)
             params['tail_fraction']      = float(self.sb_tail_fraction.value())
             params['mixture_components'] = int(self.sb_mixture_components.value())
             params['mixture_cut']        = self.cb_mixture_cut.currentData()
@@ -973,6 +1120,11 @@ class GateParamDialog(QDialog):
                 params['debris_algorithm'] = self.cb_debris_algorithm.currentText()
                 for axis, sb in self.sb_edge.items():
                     params[f'edge_density_{axis}'] = float(sb.value())
+            if self._is_1dsep:
+                self._set_or_drop(params, 'threshold_shift_x', float(self.sb_shift.value()))
+                self._set_or_drop(params, 'negatives_may_lack',
+                                  self.chk_negatives_may_lack.isChecked())
+                self._set_or_drop(params, 'lower_on_positive', self.chk_lower.isChecked())
         if self._has_slope:
             params['slope_negatives'] = self.cb_slope_negatives.currentData()
             params['slope_body'] = float(self.sb_slope_body.value())
@@ -1737,6 +1889,7 @@ class GateEditDialog(QDialog):
         # filled later by `GateParamDialog` and the train worker).
         self.gate_def.setdefault('gate_param', {})
         self.gate_def.setdefault('stats_parent', {})
+        _set_landmarks(self.gate_def, self.controller)
 
         super().accept()
 
@@ -4727,7 +4880,8 @@ class HierarchyTab(QWidget):
         drew = False
         for pop_name, pop_data in entry.items():
             boundary = pop_data.get('boundary')
-            if not boundary:
+            if not boundary or (pop_data.get('region') == ag_core.REGION_OUTSIDE
+                                and len(entry) > 1):
                 continue
             coords = np.asarray(boundary)
             if coords.ndim != 2 or coords.shape[1] != 2 or len(coords) < 2:
@@ -6207,7 +6361,8 @@ class _ReviewPlot(QWidget):
                     else:
                         inside = False
                 elif coords.ndim == 2 and coords.shape[0] >= 3:
-                    inside = bool(MplPath(coords).contains_point((x, y)))
+                    inside = (bool(MplPath(coords).contains_point((x, y)))
+                              != (entry.get('region') == ag_core.REGION_OUTSIDE))
                 else:
                     inside = False
                 if inside:
@@ -6241,6 +6396,9 @@ class _ReviewPlot(QWidget):
         coords = np.asarray(entry.get('boundary') or [], dtype=float)
         if coords.ndim != 2 or coords.shape[0] < 2:
             return None
+        if entry.get('region') == ag_core.REGION_OUTSIDE:
+            (x_lo, x_hi), (y_lo, y_hi) = self.vb.viewRange()
+            return float(x_lo + 0.85 * (x_hi - x_lo)), float(y_lo + 0.92 * (y_hi - y_lo))
         x = float(np.mean(coords[:, 0]))
         if len(self.channels) == 1:
             return x, self._y_top()
@@ -6379,7 +6537,7 @@ class _ReviewPlot(QWidget):
         coords = np.asarray(entry.get('boundary') or [], dtype=float)
         if coords.ndim != 2 or coords.shape[1] != 2 or len(coords) < 3:
             return
-        if not movable:
+        if not movable or entry.get('region') == ag_core.REGION_OUTSIDE:
             closed = coords if np.allclose(coords[0], coords[-1]) else np.vstack([coords, coords[:1]])
             self._add(pg.PlotDataItem(closed[:, 0], closed[:, 1], pen=self._pen(colour)))
             return
@@ -7697,7 +7855,7 @@ class ReviewTab(QWidget):
             combo.currentTextChanged.connect(
                 lambda algo, n=name, a=axis: self._on_axis_algorithm(n, a, algo))
             row.addWidget(combo)
-            if current == 'tail' or (ag_core.boundary_shape(pd, axis) in ag_core.SLOPED_SHAPES
+            if current in ag_core.TAIL_ALGORITHMS or (ag_core.boundary_shape(pd, axis) in ag_core.SLOPED_SHAPES
                                      and current != ag_core.ALGORITHM_REPLICATE):
                 self._add_tail_fraction(row, pd, axis)
             if current == 'mixture':
@@ -7707,6 +7865,9 @@ class ReviewTab(QWidget):
             if current == 'not_debris':
                 self._add_threshold_factor(row, pd, axis)
                 self._add_debris_fsc_weight(row, pd)
+                self._add_debris_majority(row, pd)
+            if current in ('landmarks', 'lymphocytes'):
+                self._add_landmark_controls(row, pd, current)
             if current == 'cells':
                 self._add_debris_controls(row, pd)
                 row.addStretch()
@@ -7845,12 +8006,14 @@ class ReviewTab(QWidget):
             "and one for the cells, cut where they are equally dense. kde_min / bimodal: the "
             "density valley between the two highest peaks. otsu: the split that best separates "
             "two classes. tail: the upper edge of the tallest peak in the lower half of the "
-            "range, so only when that is the debris peak.")
+            "range, so only when that is the debris peak. robust_tail: the same, less moved by "
+            "outliers. blend: between the two, nearer the mixture the better its populations "
+            "separate.")
         combo.currentTextChanged.connect(
             lambda a, n=g['gate_name']: self._on_debris_algorithm(n, a))
         row.addWidget(QLabel(f"Debris cut {self._axis_label(ch)}:"))
         row.addWidget(combo)
-        if algo == 'tail':
+        if algo in ag_core.TAIL_ALGORITHMS:
             self._add_tail_fraction(row, g, axis)
         if algo == 'mixture':
             self._add_mixture_controls(row, g, axis)
@@ -7896,6 +8059,78 @@ class ReviewTab(QWidget):
             gp.pop('debris_fsc_weight', None)
         else:
             gp['debris_fsc_weight'] = float(value)
+        self._after_config_change(g)
+
+    def _add_debris_majority(self, row, g: dict):
+        """Whether the corner population of a 'not_debris' gate is the large
+        majority of the events."""
+        box = QCheckBox("Mostly debris")
+        box.setChecked(bool((g.get('gate_param') or {}).get('debris_majority')))
+        box.setToolTip(
+            "For samples in which the corner population (debris, erythrocytes) is the large "
+            "majority and the cells are a small population above it. The gate then keeps the "
+            "populations clearly above the largest one, and fails when there are none.")
+        box.toggled.connect(
+            lambda on, n=g['gate_name']: self._on_scatter_param(n, 'debris_majority', on))
+        row.addWidget(box)
+
+    def _add_landmark_controls(self, row, g: dict, algorithm: str):
+        """Species, markers and sample type of a scatter gate placed from
+        cells found by their markers."""
+        gp = g.get('gate_param') or {}
+        landmarks = gp.get('landmarks')
+        species = block_wheel(QComboBox())
+        for value, text in ((ag_landmarks.HUMAN, 'Human'), (ag_landmarks.MOUSE, 'Mouse')):
+            species.addItem(text, value)
+        labels = {ch: self._axis_label(ch) for ch in _experiment_channels(self.controller)}
+        current = (ag_landmarks.landmarks_species(landmarks) if landmarks
+                   else ag_landmarks.guess_species(labels))
+        species.setCurrentIndex(max(species.findData(current), 0))
+        species.setToolTip(
+            "Human: CD3, CD4, CD14, CD16 and CD56, of which CD3 and CD14 are needed. Mouse: a "
+            "marker of lymphocytes (CD4, else CD3, CD19, B220 or CD8) and one of myeloid cells "
+            "(CD11b, else Gr-1, Ly6G, Ly6C or F4/80). Viability and CD45 are used where they are "
+            "stained.")
+        species.activated.connect(
+            lambda _i, n=g['gate_name'], c=species: self._on_landmark_species(n, c.currentData()))
+        row.addWidget(species)
+        if landmarks:
+            text = QLabel(f"<small>{ag_landmarks.describe_landmarks(landmarks)}</small>")
+            text.setToolTip("Markers the cells are found by, before the gate is drawn round them.")
+        else:
+            text = QLabel("<span style='color:#c00000'>The panel lacks the markers needed; "
+                          + ("a rectangle is" if algorithm == 'landmarks' else "all events are")
+                          + " used</span>")
+        row.addWidget(text)
+        if landmarks and algorithm == 'landmarks' and current == ag_landmarks.HUMAN:
+            blood = QCheckBox("Whole blood")
+            blood.setChecked(gp.get('sample') == ag_landmarks.WHOLE_BLOOD)
+            blood.setToolTip(
+                "Take the granulocytes of whole blood in: CD16+ cells are kept even when smaller "
+                "than T cells, and cells high on side scatter without a marker get an outline of "
+                "their own.")
+            blood.toggled.connect(
+                lambda on, n=g['gate_name']: self._on_scatter_param(
+                    n, 'sample', ag_landmarks.WHOLE_BLOOD if on else None))
+            row.addWidget(blood)
+
+    def _on_landmark_species(self, gate_name: str, species: str):
+        g = self.state.gate_by_name(gate_name)
+        if g is None:
+            return
+        if not _set_landmarks(g, self.controller, species):
+            g.setdefault('gate_param', {}).pop('landmarks', None)
+        self._after_config_change(g)
+
+    def _on_scatter_param(self, gate_name: str, key: str, value):
+        g = self.state.gate_by_name(gate_name)
+        if g is None:
+            return
+        gp = g.setdefault('gate_param', {})
+        if value:
+            gp[key] = value
+        else:
+            gp.pop(key, None)
         self._after_config_change(g)
 
     def _add_edge_density(self, row, g: dict):
@@ -7960,7 +8195,7 @@ class ReviewTab(QWidget):
             algo.currentTextChanged.connect(
                 lambda a, n=name, ax=axis: self._on_source_algorithm(n, ax, a))
             row.addWidget(algo)
-            if (current.get('algorithm') or 'tail') == 'tail':
+            if (current.get('algorithm') or 'tail') in ag_core.TAIL_ALGORITHMS:
                 self._add_tail_fraction(row, g, axis)
             self._add_threshold_factor(row, g, axis)
 
@@ -7978,13 +8213,11 @@ class ReviewTab(QWidget):
                         "which two cross at the threshold (e.g. a dim and a bright positive "
                         "population above the negative one).")
         cut = block_wheel(QComboBox())
-        for value, text in (('outer', 'lowest | highest'), ('lower', 'lowest two'),
-                            ('upper', 'highest two')):
+        for value, text in MIXTURE_CUT_CHOICES:
             cut.addItem(text, value)
         cut.setCurrentIndex(max(cut.findData(gp.get(f'mixture_cut{suffix}',
                                                      gp.get('mixture_cut', 'outer'))), 0))
-        cut.setEnabled(spin.value() > 2)
-        cut.setToolTip("Which two components, ordered by mean, cross at the threshold.")
+        cut.setToolTip(MIXTURE_CUT_TOOLTIP)
         name = g['gate_name']
         spin.valueChanged.connect(
             lambda v, n=name, k=f'mixture_components{suffix}': self._on_mixture_param(n, k, int(v)))
@@ -8019,10 +8252,10 @@ class ReviewTab(QWidget):
         spin = block_wheel(DecadeSpinBox())
         spin.setKeyboardTracking(False)
         spin.setValue(float(gp.get(key, gp.get('tail_fraction', ag_core.DEFAULT_TAIL_FRACTION))))
-        spin.setToolTip("Tail fraction: the negative population's events below the mode are "
-                        "mirrored about it, and the threshold is placed where this fraction of "
-                        "that symmetric population lies above it (0.0001 = 0.01%). Smaller is "
-                        "stricter. A sloped boundary traces this quantile of the negatives in "
+        spin.setToolTip("Tail fraction: the share of the negative population left above the "
+                        "threshold (0.0001 = 0.01%), taking that population as symmetric about "
+                        "its peak; for positive_tail, the share of the positive population left "
+                        "below it. Smaller is stricter. A sloped boundary traces this quantile of the negatives in "
                         "each slice, whatever the algorithm. The arrows step by factors of ten; "
                         "type any other value.")
         spin.valueChanged.connect(lambda v, n=g['gate_name'], k=key: self._on_tail_fraction(n, k, v))
@@ -8075,14 +8308,14 @@ class ReviewTab(QWidget):
             combo.addItem(text, value)
         combo.setCurrentIndex(max(combo.findData(ag_core.boundary_shape(g, axis)), 0))
         combo.setToolTip(
-            f"Straight: one threshold for every event. Sloped: a tail curve along "
-            f"{self._axis_label(other)}. The events below the algorithm's straight threshold are "
-            f"the negatives; their lower edge (the tail fraction quantile) is traced across their "
-            f"main body on {self._axis_label(other)}, smoothed, extended a little past each end "
-            "and held flat beyond, then mirrored about the negatives' peak onto the positive "
-            "side. The boundary follows the negatives where spillover spread widens them (the "
-            "trumpet) or they drift. Factor nudges the whole line. Negatives, main body, slices "
-            "and events per slice are under Advanced parameters.")
+            f"Straight: one threshold for every event. Sloped: a line along "
+            f"{self._axis_label(other)} that follows the upper edge of the negatives, estimated in "
+            "slices from the peak and lower half of each (the tail fraction sets how far out). It "
+            "opens where spillover spread widens the negatives (the trumpet) and never falls "
+            f"towards higher {self._axis_label(other)}. Except with tail, otsu, bimodal and "
+            "kde_min it passes through the algorithm's straight threshold. Factor nudges the whole "
+            "line. Negatives, main body, slices and events per slice are under Advanced "
+            "parameters.")
         combo.currentIndexChanged.connect(
             lambda _i, n=g['gate_name'], k=ag_core.boundary_shape_key(g, axis), c=combo:
             self._on_boundary_shape(n, k, c.currentData()))
@@ -8455,6 +8688,9 @@ class ReviewTab(QWidget):
                 g['algorithm'] = algorithm
             if two_d:
                 gp['algorithm_x'] = algorithm
+            if algorithm in ('landmarks', 'lymphocytes'):
+                chosen = {'algorithm': algorithm, 'gate_param': gp}
+                _set_landmarks(chosen, self.controller)
         else:
             gp['algorithm_y'] = algorithm
         if algorithm == ag_core.ALGORITHM_REPLICATE and not isinstance(gp.get(f'replicate_{axis}'), dict):

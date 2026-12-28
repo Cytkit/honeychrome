@@ -347,7 +347,8 @@ def with_thresholds(gate_def: dict, tx: float, ty: float | None,
 
 
 def with_polygon(gate_def: dict, pop: str, polygon) -> dict:
-    """Template entries with *pop*'s polygon replaced (closed)."""
+    """Template entries with *pop*'s polygon replaced (closed), also for the
+    populations that hold the events outside it."""
     entries = deepcopy(gate_def.get('template') or {})
     pts = [[float(x), float(y)] for x, y in polygon]
     if pts and pts[0] != pts[-1]:
@@ -356,6 +357,9 @@ def with_polygon(gate_def: dict, pop: str, polygon) -> dict:
                                      'region': ag_core.REGION_INSIDE})
     entry['boundary'] = pts
     entry.pop('range', None)
+    for other in entries.values():
+        if other.get('region') == ag_core.REGION_OUTSIDE:
+            other['boundary'] = deepcopy(pts)
     return _labelled(gate_def, entries)
 
 
@@ -724,10 +728,12 @@ def without_axis(gate_def: dict, axis: str) -> dict:
     gp = out.get('gate_param') or {}
     new_gp = {k: v for k, v in gp.items()
               if not (k.endswith('_x') or k.endswith('_y')) and k != 'algorithm'}
-    for key in ('tail_fraction', 'mixture_components', 'axis_lo', 'axis_hi',
+    for key in ('tail_fraction', 'mixture_components', 'mixture_cut', 'axis_lo', 'axis_hi',
                 'threshold_factor', 'boundary_shape'):
         if f'{key}_{keep}' in gp:
             new_gp[key] = gp[f'{key}_{keep}']
+    if ag_core.threshold_shift(gp, keep):
+        new_gp['threshold_shift_x'] = ag_core.threshold_shift(gp, keep)
     if isinstance(gp.get(f'replicate_{keep}'), dict):
         new_gp['replicate_x'] = deepcopy(gp[f'replicate_{keep}'])
     out['gate_param'] = new_gp
@@ -1467,7 +1473,7 @@ def split_2dsep(gate_defs: list[dict], gate_name: str, steps: list[dict],
     params = deepcopy(g.get('gate_param') or {})
 
     def param_for(axis: str) -> dict:
-        p = {'quantile_trim': params.get('quantile_trim', 0.001),
+        p = {'quantile_trim': ag_core.trim_quantile(params),
              'tail_fraction': float(params.get(f'tail_fraction_{axis}',
                                                params.get('tail_fraction',
                                                           ag_core.DEFAULT_TAIL_FRACTION))),
@@ -1480,6 +1486,12 @@ def split_2dsep(gate_defs: list[dict], gate_name: str, steps: list[dict],
         factor = ag_core.threshold_factor(params, f'_{axis}')
         if factor != ag_core.DEFAULT_THRESHOLD_FACTOR:
             p['threshold_factor'] = factor
+        cut = params.get(f'mixture_cut_{axis}', params.get('mixture_cut'))
+        if cut:
+            p['mixture_cut'] = cut
+        shift = ag_core.threshold_shift(params, axis)
+        if shift:
+            p['threshold_shift_x'] = shift
         if params.get(f'boundary_shape_{axis}'):
             p['boundary_shape'] = params[f'boundary_shape_{axis}']
         for key in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_negatives'):
@@ -1679,7 +1691,8 @@ SYNC_PARAM_KEYS = (
     'mixture_cut', 'mixture_cut_x', 'mixture_cut_y',
     'threshold_factor', 'threshold_factor_x', 'threshold_factor_y',
     'boundary_shape', 'boundary_shape_x', 'boundary_shape_y', 'slope_slices', 'slope_min_events',
-    'slope_body', 'slope_negatives', 'debris_fsc_weight', 'debris_gap',
+    'slope_body', 'slope_negatives', 'debris_fsc_weight', 'debris_gap', 'debris_majority',
+    'landmarks', 'sample', 'within_x', 'within_y', 'lower_on_positive', 'negatives_may_lack',
 )
 
 

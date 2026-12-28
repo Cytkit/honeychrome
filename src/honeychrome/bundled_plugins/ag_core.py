@@ -134,21 +134,28 @@ ALGORITHM_REPLICATE = 'replicate'
 ALGORITHMS_BY_GATE_TYPE: dict[str, list[str]] = {
     'singlets':  ['singlets', 'singlets_mixture', ALGORITHM_IMPORTED],
     '1dsep':     ['mixture', 'tail', ALGORITHM_REPLICATE, 'otsu', 'bimodal', 'kde_min',
-                  ALGORITHM_IMPORTED],
+                  'blend', 'robust_tail', 'positive_tail', ALGORITHM_IMPORTED],
     '2dsep':     ['mixture', 'tail', ALGORITHM_REPLICATE, 'otsu', 'bimodal', 'kde_min',
-                  ALGORITHM_IMPORTED],
-    'free':      ['cells', 'not_debris', 'all', ALGORITHM_IMPORTED],
+                  'blend', 'robust_tail', 'positive_tail', ALGORITHM_IMPORTED],
+    'free':      ['cells', 'landmarks', 'lymphocytes', 'not_debris', 'all', ALGORITHM_IMPORTED],
     'replicate': ['replicate'],
 }
 # Algorithms that calculate a threshold from data (replicate sources use one),
 # in order of preference.
-THRESHOLD_ALGORITHMS = ('mixture', 'tail', 'otsu', 'bimodal', 'kde_min')
+THRESHOLD_ALGORITHMS = ('mixture', 'tail', 'otsu', 'bimodal', 'kde_min', 'blend',
+                        'robust_tail', 'positive_tail')
+# Algorithms that place the threshold at a tail fraction (gate_param
+# 'tail_fraction') of a population.
+TAIL_ALGORITHMS = frozenset({'tail', 'robust_tail', 'positive_tail', 'blend'})
 
 # Colour (RGB) of each algorithm: its name in algorithm pickers and its
 # threshold or boundary on review plots.
 ALGORITHM_COLOURS: dict[str, tuple] = {
     'mixture':           (142, 68, 173),
     'tail':              (220, 110, 0),
+    'blend':             (100, 80, 200),
+    'robust_tail':       (190, 60, 30),
+    'positive_tail':     (90, 130, 20),
     ALGORITHM_REPLICATE: (30, 100, 220),
     'otsu':              (0, 140, 140),
     'bimodal':           (200, 40, 120),
@@ -166,11 +173,12 @@ def algorithm_colour(algorithm: str | None) -> tuple:
 def default_axis_lo(algorithm: str | None) -> float:
     """Default lower crop (``axis_lo``) of a threshold calculation.
 
-    ``tail`` mirrors the events below the negative population's mode, so
-    cropping the bottom of the axis would trim the very events it measures;
-    it starts uncropped. Other algorithms crop the lowest 1% of the range.
+    ``tail``, ``robust_tail`` and ``blend`` measure the events below the
+    negative population's mode, so cropping the bottom of the axis would
+    trim the very events they need; they start uncropped. Other algorithms
+    crop the lowest 1% of the range.
     """
-    return 0.0 if algorithm == 'tail' else 0.01
+    return 0.0 if algorithm in ('tail', 'robust_tail', 'blend') else 0.01
 
 MODEL_FORMAT_VERSION = 2
 DEFAULT_TAIL_FRACTION = 0.0001
@@ -216,6 +224,30 @@ KDE_MIN_FALLBACK_TAIL = 0.01
 # none in that window, the highest density is the negatives' peak.
 TAIL_PEAK_WINDOW = 0.5
 TAIL_PEAK_MIN = 0.05
+# blend: the weight of the mixture threshold is a logistic curve of the
+# separation of its two components (Ashman's D), one half at
+# BLEND_SEPARATION and rising over a width of BLEND_WIDTH; 0 when a
+# component holds less than BLEND_MIN_WEIGHT of the events.
+BLEND_SEPARATION = 1.25
+BLEND_WIDTH = 0.25
+BLEND_MIN_WEIGHT = 0.05
+# Dim cells beside bright ones (gate_param 'mixture_cut' MIXTURE_CUT_SEPARATE
+# and 'lower_on_positive'; e.g. tissue macrophages, which carry less CD45
+# than other leukocytes). Distances between two mixture components are in
+# mean standard deviations: at least DIM_MARKER_SEPARATION for the marker
+# that shows the dim cells, DIM_SEPARATION between dim and bright cells, with
+# at least DIM_MIN_WEIGHT of the cells in each. The lower threshold lies
+# DIM_SPREADS spreads below the lowest density peak (of at least DIM_PEAK of
+# the highest) of at least DIM_MIN_EVENTS marked cells; without separate
+# populations, DIM_BELOW of the other cells lie below the threshold.
+MIXTURE_CUT_SEPARATE = 'separate'
+DIM_MARKER_SEPARATION = 3.0
+DIM_SEPARATION = 2.5
+DIM_MIN_EVENTS = 50
+DIM_MIN_WEIGHT = 0.02
+DIM_PEAK = 0.1
+DIM_SPREADS = 3.0
+DIM_BELOW = 0.02
 MODE_FIXED = 'fixed'
 MODE_RECALCULATE = 'recalculate'
 APPLICATION_MODES = (MODE_FIXED, MODE_RECALCULATE)
@@ -227,21 +259,20 @@ KDE_EXACT_MAX_EVENTS = 20_000
 
 # Shape of a threshold (gate_param 'boundary_shape' of a 1dsep gate,
 # 'boundary_shape_x' / 'boundary_shape_y' of a 2dsep gate): one value
-# ('straight'), or a tail curve along the other plot channel ('sloped'): the
-# negative population's lower edge traced along the other channel, smoothed
-# and mirrored onto the positive side. See fit_sloped_threshold.
+# ('straight'), or a line along the other plot channel ('sloped') that follows
+# the upper edge of the negative population. See fit_sloped_threshold.
 BOUNDARY_STRAIGHT = 'straight'
 BOUNDARY_SLOPED = 'sloped'
 BOUNDARY_SHAPES = (BOUNDARY_STRAIGHT, BOUNDARY_SLOPED)
 SLOPED_SHAPES = frozenset({BOUNDARY_SLOPED})
-# The lower edge is traced over the main body of the negative population on
+# The edge is traced over the main body of the negative population on
 # the other channel, between its quantiles DEFAULT_SLOPE_BODY and
 # 1 − DEFAULT_SLOPE_BODY (gate_param 'slope_body'), in DEFAULT_SLOPE_SLICES
 # slices of equal width ('slope_slices'), each with at least
 # DEFAULT_SLOPE_MIN_EVENTS negative events ('slope_min_events'); at least
-# SLOPE_MIN_SLICES slices are needed. The edge is the tail fraction quantile
-# of each slice's negatives (gate_param 'tail_fraction', per axis on a 2dsep
-# gate; default DEFAULT_TAIL_FRACTION), whatever the gate's algorithm.
+# SLOPE_MIN_SLICES slices are needed. How far from their peak the negatives end
+# follows from the tail fraction (gate_param 'tail_fraction', per axis on a
+# 2dsep gate; default DEFAULT_TAIL_FRACTION), whatever the gate's algorithm.
 DEFAULT_SLOPE_BODY = 0.02
 DEFAULT_SLOPE_SLICES = 20
 DEFAULT_SLOPE_MIN_EVENTS = 50
@@ -270,11 +301,29 @@ SLOPE_EXTEND = 0.05
 # line beside the stream's brightest, most variable end.
 SLOPE_NEGATIVES_MAIN = 'main'
 SLOPE_NEGATIVES_RARE = 'rare'
-SLOPE_NEGATIVES = (SLOPE_NEGATIVES_MAIN, SLOPE_NEGATIVES_RARE)
+# SLOPE_NEGATIVES_SPLIT sets a threshold on the cells negative and on the cells
+# positive for the other channel's marker and joins the two
+# (fit_split_threshold); SLOPE_NEGATIVES_AUTO does the same where both sides
+# show the negatives, and keeps a straight threshold elsewhere.
+SLOPE_NEGATIVES_SPLIT = 'split'
+SLOPE_NEGATIVES_AUTO = 'auto'
+SLOPE_NEGATIVES = (SLOPE_NEGATIVES_MAIN, SLOPE_NEGATIVES_RARE, SLOPE_NEGATIVES_SPLIT,
+                   SLOPE_NEGATIVES_AUTO)
 DEFAULT_SLOPE_NEGATIVES = SLOPE_NEGATIVES_MAIN
 SLOPE_RARE_PEAK = 0.05
 SLOPE_CLOSE_MARGIN = 0.05
 SLOPE_RARE_SKEW = 2.0
+# With SLOPE_NEGATIVES_AUTO the two thresholds lie between SLOPE_FALL times
+# the negatives' spread below and SLOPE_AUTO_RISE times above the straight
+# threshold, and the negatives' peak above the split within SLOPE_AUTO_SHIFT
+# times it of the peak of all negatives.
+SLOPE_FALL = 1.0
+SLOPE_AUTO_RISE = 1.5
+SLOPE_AUTO_SHIFT = 1.0
+# Events the densest point of a side is found on, and knots of the bend above
+# the upper point of a split boundary.
+SLOPE_DENSITY_EVENTS = 20_000
+SLOPE_EASE_POINTS = 12
 # Points along a sloped threshold when it is drawn or exported.
 CURVE_POINTS = 64
 # Exported polygons of sloped thresholds reach this many axis spans past the
@@ -284,6 +333,7 @@ EXPORT_SPAN_MARGIN = 100.0
 REGION_BELOW = 'below'
 REGION_ABOVE = 'above'
 REGION_INSIDE = 'inside'
+REGION_OUTSIDE = 'outside'          # polygon gates: the events the polygon leaves out
 QUADRANT_REGIONS = ('x-y-', 'x+y-', 'x-y+', 'x+y+')
 REGION_JOIN = '|'
 
@@ -1038,12 +1088,15 @@ def _kde_grid(x: np.ndarray, n_grid: int = 512):
     return grid, kde(grid)
 
 
-def _binned_kde(x: np.ndarray, grid: np.ndarray, max_refine: int = 2048):
+def _binned_kde(x: np.ndarray, grid: np.ndarray, max_refine: int = 2048,
+                bandwidth: float | None = None):
     """Binned Gaussian kernel density of *x* at the evenly spaced *grid*
-    (see _kde_grid); None when the bandwidth is too small for the range."""
+    (see _kde_grid), with Scott's bandwidth unless *bandwidth* is given; None
+    when the bandwidth is too small for the range."""
     n = len(x)
     lo, hi = float(grid[0]), float(grid[-1])
-    bandwidth = float(np.std(x, ddof=1)) * n ** -0.2
+    if bandwidth is None:
+        bandwidth = float(np.std(x, ddof=1)) * n ** -0.2
     if not bandwidth > 0 or hi <= lo:
         return None
     n_grid = len(grid)
@@ -1113,6 +1166,88 @@ def threshold_tail(x: np.ndarray, tail_fraction: float = DEFAULT_TAIL_FRACTION) 
         return float(np.quantile(x, 1 - tail_fraction))
     q = min(max(2.0 * float(tail_fraction), 0.0), 1.0)
     return float(2.0 * mode - np.quantile(lower, q))
+
+
+def negative_spread(x: np.ndarray, peak: float) -> float:
+    """Standard deviation of the negative population from the events below
+    its *peak* alone, taking it as symmetric.
+
+    The 2% to 50% quantiles of the events' distances from the peak are
+    regressed through the origin on those of a half-normal distribution (an
+    M-estimate with Tukey's bisquare weights, so points off the line count
+    little or not at all). Neither a few outliers far below the negatives
+    nor a departure from the normal shape in part of the range decides the
+    result. With fewer than 20 events it is the median distance over its
+    normal value. NaN without events below the peak."""
+    from scipy.stats import norm
+    x = np.asarray(x, dtype=float)
+    distance = peak - x[x <= peak]
+    if not len(distance):
+        return float('nan')
+    if len(distance) < 20:
+        return float(np.median(distance) / norm.ppf(0.75))
+    p = 0.02 + 0.04 * np.arange(13)
+    normal = norm.ppf(1.0 - p / 2.0)
+    observed = np.quantile(distance, 1.0 - p)
+    slope = float(normal @ observed / (normal @ normal))
+    residual = observed - slope * normal
+    for _ in range(50):
+        scale = float(np.median(np.abs(residual))) / 0.6745
+        if not scale > 0:
+            break
+        weight = (1.0 - np.minimum(np.abs(residual / scale) / 4.685, 1.0) ** 2) ** 2
+        slope = float((weight * normal) @ observed / ((weight * normal) @ normal))
+        previous, residual = residual, observed - slope * normal
+        if np.sum((previous - residual) ** 2) <= 1e-8 * max(np.sum(previous ** 2), 1e-20):
+            break
+    return slope if np.isfinite(slope) and slope > 0 else float(np.median(observed / normal))
+
+
+def threshold_robust_tail(x: np.ndarray, tail_fraction: float = DEFAULT_TAIL_FRACTION) -> float:
+    """Upper tail of the negative population, assuming it is symmetric and
+    normal: peak + z(1 − *tail_fraction*) × spread, with the spread from the
+    whole of the population's lower side (negative_spread).
+    ``threshold_tail`` mirrors the lowest events instead, so a few outliers
+    below the negatives move it."""
+    from scipy.stats import norm
+    x = np.asarray(x, dtype=float)
+    peak = negative_peak(x)
+    if len(x) < MIN_EVENTS or int(np.sum(x <= peak)) < 5:
+        return threshold_tail(x, tail_fraction)
+    f = min(max(float(tail_fraction), 1e-12), 0.5)
+    return float(peak + norm.ppf(1.0 - f) * negative_spread(x, peak))
+
+
+def threshold_positive_tail(x: np.ndarray, tail_fraction: float = DEFAULT_TAIL_FRACTION) -> float:
+    """Lower edge of the positive population, for a marker nearly all events
+    carry: ``threshold_robust_tail`` turned round, leaving *tail_fraction* of
+    the positive population below the threshold."""
+    x = np.asarray(x, dtype=float)
+    return -threshold_robust_tail(-x, tail_fraction) if len(x) else 0.0
+
+
+def mixture_weight(x: np.ndarray, seed: int = 0) -> float:
+    """Weight, 0 to 1, of the 2-component mixture threshold in a ``blend``:
+    a logistic curve of the components' separation (see BLEND_SEPARATION)."""
+    means, weights, stds = _fitted_mixture(np.asarray(x, dtype=float), 2, seed)
+    if float(weights.min()) < BLEND_MIN_WEIGHT:
+        return 0.0
+    separation = np.sqrt(2.0) * abs(means[0] - means[1]) / np.sqrt(np.sum(stds ** 2))
+    return float(1.0 / (1.0 + np.exp(-(separation - BLEND_SEPARATION) / BLEND_WIDTH)))
+
+
+def threshold_blend(x: np.ndarray, tail_fraction: float = DEFAULT_TAIL_FRACTION) -> float:
+    """Weighted mean of the 2-component ``mixture`` and ``robust_tail``
+    thresholds, nearer to the mixture the better its two components
+    separate (mixture_weight). Two clear populations are divided by the
+    mixture and a rare or absent positive population by the tail, without a
+    jump between the two."""
+    x = np.asarray(x, dtype=float)
+    tail = threshold_robust_tail(x, tail_fraction)
+    if len(x) < 20:
+        return tail
+    w = mixture_weight(x)
+    return tail if w == 0 else float(w * threshold_mixture(x) + (1.0 - w) * tail)
 
 
 def threshold_kde_min(x: np.ndarray) -> float:
@@ -1203,6 +1338,82 @@ def threshold_mixture(x: np.ndarray, n_components: int = 2, seed: int = 0,
         return float((mu1 + mu2) / 2.0)
 
 
+def component_separation(x: np.ndarray) -> float:
+    """Distance between the means of a 2-component mixture on *x*, in mean
+    standard deviations; 0 when a component holds less than DIM_MIN_WEIGHT
+    of the events."""
+    means, weights, stds = _fitted_mixture(np.asarray(x, dtype=float), 2, 0)
+    if float(weights.min()) < DIM_MIN_WEIGHT:
+        return 0.0
+    return float(abs(means[0] - means[1]) / np.mean(stds))
+
+
+def threshold_separate(x: np.ndarray, other: np.ndarray | None = None) -> float:
+    """Threshold between dim and bright cells of *x* (CD45 of the CD11b+
+    cells): the mixture's crossover when the two are separate populations
+    (DIM_SEPARATION). Otherwise all of *x* may be dim or none, and the
+    threshold is the lower edge of the *other* cells of the gate, or of *x*
+    when those are too few."""
+    x = np.asarray(x, dtype=float)
+    if len(x) < 20:
+        return threshold_mixture(x)
+    if component_separation(x) >= DIM_SEPARATION:
+        return threshold_mixture(x)
+    enough = other is not None and len(other) >= MIN_EVENTS
+    return threshold_positive_tail(other if enough else x, DIM_BELOW)
+
+
+def threshold_without_negatives(x: np.ndarray, threshold: float, zero: float) -> float:
+    """*threshold*, lowered when hardly any cell is negative.
+
+    Negative cells lie around *zero* (raw 0 on the display scale). When the
+    lower of two mixture components is centred nearer to the upper one than
+    to zero, both are positive (CD45 on spleen cells) and a threshold
+    between them would divide the positive cells. It is then set halfway
+    between zero and the upper component, or, when the lowest of three
+    components does lie at zero, between the lowest two."""
+    x = np.asarray(x, dtype=float)
+    if len(x) < 20:
+        return float(threshold)
+    means = _fitted_mixture(x, 2, 0)[0]
+    halfway = (zero + float(means.max())) / 2.0
+    if float(means.min()) <= halfway:
+        return float(threshold)
+    if float(_fitted_mixture(x, 3, 0)[0].min()) < (zero + halfway) / 2.0:
+        halfway = threshold_mixture(x, 3, cut='lower')
+    return float(min(threshold, halfway))
+
+
+def stepped_threshold(x: np.ndarray, marker: np.ndarray, threshold: float,
+                      floor: float) -> np.ndarray | None:
+    """Knots (rows of marker, threshold) of a threshold on *x* that steps down
+    for the cells positive for *marker* (CD45, lower on CD11b+ tissue
+    macrophages): the lower edge of those cells' dimmest population, not
+    below *floor*. None when the marker does not separate two populations
+    or its positive cells do not reach below *threshold*."""
+    from scipy.signal import find_peaks
+    x, marker = np.asarray(x, dtype=float), np.asarray(marker, dtype=float)
+    stained = marker[x > threshold]
+    if len(stained) < 20 or component_separation(stained) < DIM_MARKER_SEPARATION:
+        return None
+    at = threshold_mixture(stained)
+    v = x[(marker > at) & (x > floor)]
+    if len(v) < DIM_MIN_EVENTS or not float(np.ptp(v)) > 0:
+        return None
+    grid, density = _kde_grid(v)
+    peaks, _ = find_peaks(density)
+    peaks = peaks[density[peaks] > DIM_PEAK * float(density.max())]
+    peak = float(grid[int(peaks[0]) if len(peaks) else int(np.argmax(density))])
+    below = v[v < peak]
+    if not len(below):
+        return None
+    lower = max(floor, peak - DIM_SPREADS * float(np.sqrt(np.mean((below - peak) ** 2))))
+    if not np.isfinite(lower) or lower >= threshold:
+        return None
+    step = 1e-3 * float(np.ptp(marker))
+    return np.array([[at - step, threshold], [at, lower]], dtype=float)
+
+
 def threshold_otsu(x: np.ndarray, n_bins: int = 256) -> float:
     """Otsu (1979): the histogram split that maximises between-class
     variance.
@@ -1238,7 +1449,16 @@ def compute_threshold(x: np.ndarray, algorithm: str, params: dict | None = None)
     if algorithm == 'kde_min':
         return threshold_kde_min(x)
     if algorithm == 'mixture':
-        return threshold_mixture(x, n_components=nc, cut=str(params.get('mixture_cut', 'outer')))
+        cut = str(params.get('mixture_cut', 'outer'))
+        if cut == MIXTURE_CUT_SEPARATE:
+            return threshold_separate(x, params.get('other_cells'))
+        return threshold_mixture(x, n_components=nc, cut=cut)
+    if algorithm == 'robust_tail':
+        return threshold_robust_tail(x, tail_fraction=tf)
+    if algorithm == 'positive_tail':
+        return threshold_positive_tail(x, tail_fraction=tf)
+    if algorithm == 'blend':
+        return threshold_blend(x, tail_fraction=tf)
     if algorithm == 'otsu':
         return threshold_otsu(x)
     if algorithm == 'bimodal':
@@ -1255,6 +1475,42 @@ def threshold_factor(gate_param: dict | None, suffix: str = '') -> float:
                             gp.get('threshold_factor', DEFAULT_THRESHOLD_FACTOR)))
     except (TypeError, ValueError):
         return DEFAULT_THRESHOLD_FACTOR
+
+
+def threshold_shift(gate_param: dict | None, axis: str) -> float:
+    """Shift of one axis's threshold on the display scale
+    (``threshold_shift_x`` / ``threshold_shift_y``), added whenever the
+    threshold is calculated. AutoGating's backgating writes it."""
+    try:
+        v = float((gate_param or {}).get(f'threshold_shift_{axis}') or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if np.isfinite(v) else 0.0
+
+
+def trim_quantile(gate_param: dict | None) -> float:
+    """Share of events trimmed from each end of a channel before a threshold
+    is calculated (``quantile_trim``): 0.001 by default, and 0 for a split
+    boundary, whose rare positive cells can be a good part of the brightest
+    0.1%."""
+    gp = gate_param or {}
+    default = 0.0 if gp.get('slope_negatives') == SLOPE_NEGATIVES_SPLIT else 0.001
+    return float(gp.get('quantile_trim', default))
+
+
+def axis_window(gate_def: dict, axis: str, algorithm: str | None) -> tuple[float, float]:
+    """Default (axis_lo, axis_hi) of one threshold: the whole range on a
+    2dsep gate with a split boundary, else default_axis_lo and 0.99."""
+    if gate_def.get('gate_type') == '2dsep' and sloped_axes(gate_def) \
+            and (gate_def.get('gate_param') or {}).get('slope_negatives') == SLOPE_NEGATIVES_SPLIT:
+        return 0.0, 1.0
+    return default_axis_lo(algorithm), 0.99
+
+
+def display_zero(transform) -> float:
+    """Position of raw 0 on the display scale of *transform*."""
+    xf = _xform(transform)
+    return float(np.asarray(xf.apply(np.array([0.0])), dtype=float)[0]) if xf else 0.0
 
 
 def _xform(transform):
@@ -1365,125 +1621,278 @@ def recommend_algorithm(gate_def: dict, data: np.ndarray, channel_index: dict,
 def fit_sloped_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
                          params: dict | None = None, shape: str = BOUNDARY_SLOPED,
                          cond_limits: tuple | None = None) -> tuple[np.ndarray | None, str]:
-    """A tail curve: the positive boundary on *values* along *cond*, the
-    other plot channel, as the mirror image of the negative population's
-    lower edge.
+    """A positive boundary on *values* that follows the negative population
+    along *cond*, the other plot channel.
 
-    The ``tail`` algorithm takes one lower edge of the negative population
-    and mirrors it about the population's peak to place one threshold. A
-    straight threshold from a two-population algorithm sits between the
-    populations, too high for the negatives and too low for the positives.
-    Here the lower edge is traced along the other channel instead, so the
-    boundary opens wherever the negatives spread, as in the trumpet that
-    spillover spread draws (the CD4 T cells spreading wider on the CD8 axis
-    the brighter their CD4), and drifts with them.
+    A straight threshold is set by the widest negatives, too high where they
+    are narrow. Spillover spread widens them the brighter the other marker
+    is (the trumpet of CD4 T cells on the CD8 axis), and the boundary opens
+    with them. What it does depends on ``slope_negatives``:
 
-    1. The negative population is the events below the straight threshold
-       of *algorithm*.
-    2. Its main body on the other channel runs between its quantiles
-       ``slope_body`` and 1 − ``slope_body`` (default DEFAULT_SLOPE_BODY,
-       2% to 98%), cut into ``slope_slices`` slices of equal width (default
-       DEFAULT_SLOPE_SLICES). In each slice with at least
-       ``slope_min_events`` negative events (default
-       DEFAULT_SLOPE_MIN_EVENTS) the lower edge is the ``tail_fraction``
-       quantile of the negatives (default DEFAULT_TAIL_FRACTION), the same
-       fraction the ``tail`` algorithm leaves beyond its threshold.
-    3. The traced edge is smoothed by LOWESS (a running local straight-line
-       fit, over SLOPE_SMOOTH_FRACTION of the slices), extended past each
-       end of the main body by SLOPE_EXTEND of its width along its end
-       slope, and held flat beyond that.
-    4. The edge is mirrored about the negatives' density peak:
-       boundary = 2 × peak − edge.
-    5. With *algorithm* ``mixture`` the mirrored edge is shifted so that,
-       at the negatives' median on the other channel, it equals the
-       straight mixture threshold: the line keeps the traced shape but runs
-       through the mixture's cut instead of just above the negatives.
+    SLOPE_NEGATIVES_MAIN (default), for positives that form a population of
+    their own: the upper edge of the negatives is estimated in slices along
+    the other channel from the peak and lower half of each slice, and joined
+    into a line that never falls towards higher values of the other marker,
+    since spillover only adds signal. With ``mixture``, ``blend``,
+    ``robust_tail`` and ``positive_tail`` the line is shifted through the
+    algorithm's straight threshold at the negatives' median on the other
+    channel. See ag_thresholds_above.traced_threshold.
 
-    With ``slope_negatives`` SLOPE_NEGATIVES_RARE (for positives too rare
-    to form a population of their own, such as antigen-specific T cells
-    beside a stream of spillover from a bright marker on the other channel)
-    steps 1 and 4 change: the main body and slices are taken over all
-    events, and in each slice the negatives are the population of the
-    highest density peak furthest up the separation channel (peaks below
-    SLOPE_RARE_PEAK of the slice's highest are ignored). Its lower edge is
-    the 2 × ``tail_fraction`` quantile of its events between the density
-    valley on its left and its peak (the lower half of a population, so the
-    same edge as ``tail_fraction`` of the whole), mirrored about that
-    slice's own peak. Where the population trails further up than down (as
-    a spillover stream does, wider on its bright side), its own upper edge
-    is used instead: the 1 − 2 × ``tail_fraction`` quantile of its events
-    between its peak and the first density dip above it. That line is then
-    smoothed and extended as in step 3.
+    SLOPE_NEGATIVES_RARE, for positives too rare to form a population of
+    their own, such as antigen-specific T cells beside a stream of spillover
+    from a bright marker on the other channel:
+
+    1. The main body of all events on the other channel, between their
+       quantiles ``slope_body`` and 1 − ``slope_body`` (default
+       DEFAULT_SLOPE_BODY), is cut into ``slope_slices`` slices of equal
+       width (default DEFAULT_SLOPE_SLICES), each with at least
+       ``slope_min_events`` events (default DEFAULT_SLOPE_MIN_EVENTS).
+    2. In each slice the negatives are the population of the highest density
+       peak furthest up the separation channel (peaks below SLOPE_RARE_PEAK
+       of the slice's highest are ignored). Its lower edge is the
+       2 × ``tail_fraction`` quantile of its events between the density
+       valley on its left and its peak (the lower half of a population, so
+       the same edge as ``tail_fraction`` of the whole), mirrored about that
+       peak. Where the population trails further up than down (as a
+       spillover stream does, wider on its bright side), its own upper edge
+       is used instead: the 1 − 2 × ``tail_fraction`` quantile of its events
+       between its peak and the first density dip above it.
+    3. The line is smoothed by LOWESS (a running local straight-line fit,
+       over SLOPE_SMOOTH_FRACTION of the slices), extended past each end of
+       the main body by SLOPE_EXTEND of its width along its end slope, and
+       held flat beyond that.
+
+    With SLOPE_NEGATIVES_SPLIT or SLOPE_NEGATIVES_AUTO the boundary comes
+    from fit_split_threshold.
 
     *shape* and *cond_limits* are accepted for the caller's convenience;
     the boundary is flat beyond its knots whatever the display limits. The
     gate's threshold factor then nudges the whole line (scale_knots).
 
-    Returns (knots, note): knots [[c, t], ...] as for entry_curve, or None
+    Returns (knots, note): knots (rows of c, t) as for entry_curve, or None
     with a note saying why, in which case the straight threshold is used.
     """
-    from statsmodels.nonparametric.smoothers_lowess import lowess
     params = params or {}
     v = np.asarray(values, dtype=float)
     c = np.asarray(cond, dtype=float)
     ok = np.isfinite(v) & np.isfinite(c)
     v, c = v[ok], c[ok]
+    if params.get('slope_negatives') in (SLOPE_NEGATIVES_SPLIT, SLOPE_NEGATIVES_AUTO):
+        return fit_split_threshold(v, c, algorithm, params)
     min_events = max(int(params.get('slope_min_events', DEFAULT_SLOPE_MIN_EVENTS)), MIN_EVENTS)
-    short = (f"{len(v)} events are too few for a sloped threshold (at least "
-             f"{SLOPE_MIN_SLICES * min_events} negative events needed); a straight threshold "
-             "was used")
     if len(v) < SLOPE_MIN_SLICES * min_events:
-        return None, short
-    rare = params.get('slope_negatives', DEFAULT_SLOPE_NEGATIVES) == SLOPE_NEGATIVES_RARE
-    if rare:
-        vn, cn = v, c
-    else:
-        calc = crop_to_region(v, float(params.get('axis_lo', default_axis_lo(algorithm))),
-                              float(params.get('axis_hi', 0.99)))
-        t0 = float(compute_threshold(calc if len(calc) >= MIN_EVENTS else v, algorithm, params))
-        neg = v < t0
-        vn, cn = v[neg], c[neg]
-        if len(vn) < SLOPE_MIN_SLICES * min_events:
-            return None, short
+        return None, (f"{len(v)} events are too few for a sloped threshold (at least "
+                      f"{SLOPE_MIN_SLICES * min_events} negative events needed); a straight "
+                      "threshold was used")
+    if params.get('slope_negatives', DEFAULT_SLOPE_NEGATIVES) == SLOPE_NEGATIVES_RARE:
+        return _rare_boundary(v, c, params, min_events)
+    import ag_thresholds_above
+    knots = ag_thresholds_above.traced_threshold(v, c, algorithm, {
+        'tail_fraction': DEFAULT_TAIL_FRACTION, 'axis_lo': default_axis_lo(algorithm),
+        'axis_hi': 0.99, **params})
+    if knots is None:
+        return None, (f"fewer than {SLOPE_MIN_SLICES} slices along the other channel hold "
+                      f"{min_events} negative events; a straight threshold was used")
+    return knots, ''
+
+
+def _rare_boundary(v: np.ndarray, c: np.ndarray, params: dict,
+                   min_events: int) -> tuple[np.ndarray | None, str]:
+    """(knots, note) of the SLOPE_NEGATIVES_RARE boundary, see
+    fit_sloped_threshold."""
+    from statsmodels.nonparametric.smoothers_lowess import lowess
     body = min(max(float(params.get('slope_body', DEFAULT_SLOPE_BODY)), 0.0), 0.45)
-    lo, hi = (float(x) for x in np.quantile(cn, [body, 1.0 - body]))
+    lo, hi = (float(x) for x in np.quantile(c, [body, 1.0 - body]))
     if not hi > lo:
         return None, ("the negative population does not spread along the other channel; "
                       "a straight threshold was used")
     q = min(max(float(params.get('tail_fraction', DEFAULT_TAIL_FRACTION)), 0.0), 0.5)
     k = max(int(params.get('slope_slices', DEFAULT_SLOPE_SLICES)), SLOPE_MIN_SLICES)
     edges = np.linspace(lo, hi, k + 1)
-    centres, lower = [], []
+    centres, bounds = [], []
     for j in range(k):
-        s = (cn >= edges[j]) & ((cn < edges[j + 1]) if j < k - 1 else (cn <= edges[j + 1]))
-        if int(s.sum()) < min_events:
-            continue
-        if rare:
-            mirrored = _rare_slice_boundary(vn[s], q)
-            if mirrored is None:
-                continue
-            centres.append(float(np.median(cn[s])))
-            lower.append(mirrored)
-            continue
-        centres.append(float(np.median(cn[s])))
-        lower.append(float(np.quantile(vn[s], q)))
+        s = (c >= edges[j]) & ((c < edges[j + 1]) if j < k - 1 else (c <= edges[j + 1]))
+        bound = _rare_slice_boundary(v[s], q) if int(s.sum()) >= min_events else None
+        if bound is not None:
+            centres.append(float(np.median(c[s])))
+            bounds.append(bound)
     if len(centres) < SLOPE_MIN_SLICES:
         return None, (f"only {len(centres)} slices of the negative population hold "
                       f"{min_events} events (at least {SLOPE_MIN_SLICES} needed); a straight "
                       "threshold was used")
-    cs, ls = np.asarray(centres), np.asarray(lower)
-    smooth = lowess(ls, cs, frac=SLOPE_SMOOTH_FRACTION, return_sorted=False)
+    cs = np.asarray(centres)
+    smooth = lowess(np.asarray(bounds), cs, frac=SLOPE_SMOOTH_FRACTION, return_sorted=False)
     m = min(3, len(cs))
     slope_lo = float(np.polyfit(cs[:m], smooth[:m], 1)[0])
     slope_hi = float(np.polyfit(cs[-m:], smooth[-m:], 1)[0])
     reach = SLOPE_EXTEND * (hi - lo)
-    c_ext = np.concatenate([[cs[0] - reach], cs, [cs[-1] + reach]])
-    l_ext = np.concatenate([[smooth[0] - slope_lo * reach], smooth,
-                            [smooth[-1] + slope_hi * reach]])
-    boundary = l_ext if rare else 2.0 * kde_mode(vn) - l_ext
-    if not rare and algorithm == 'mixture':
-        boundary = boundary + t0 - float(np.interp(float(np.median(cn)), c_ext, boundary))
-    return np.asarray(clean_knots(np.column_stack([c_ext, boundary])), dtype=float), ''
+    knots = np.column_stack([
+        np.concatenate([[cs[0] - reach], cs, [cs[-1] + reach]]),
+        np.concatenate([[smooth[0] - slope_lo * reach], smooth, [smooth[-1] + slope_hi * reach]])])
+    return np.asarray(clean_knots(knots), dtype=float), ''
+
+
+def fit_split_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
+                        params: dict | None = None) -> tuple[np.ndarray | None, str]:
+    """A boundary on *values* (FOXP3) from the cells negative and the cells
+    positive for the other plot channel's marker *cond* (CD127), joined into
+    one line that never falls towards higher values of the other marker.
+
+    1. A 2-component mixture on *cond* splits the cells.
+    2. The threshold of the cells below the split comes from *algorithm*,
+       that of the cells above it from their robust tail, where that is
+       higher. Most cells below the split can be positive (their density
+       peak lies above the robust tail of the others), as for naive B cells;
+       the few negatives are then hidden and the threshold lies between the
+       negative peak above the split and that positive peak, equally many
+       spreads from both.
+    3. Each threshold is placed where its cells are densest on *cond*, and
+       the two points are joined by a straight line.
+    4. Below the lower point the line falls to the robust tail of the cells
+       below the split one level up in the hierarchy (``slope_above``, an
+       n × 2 array of both channels), which it reaches at the other
+       channel's zero (``slope_zero``), and is flat below that. It is flat
+       from the lower point on when that tail is not lower, when the cells
+       below the split are themselves at zero, or when either is not known.
+    5. Above the upper point the slope eases off to flat, within one spread
+       of the negatives (negative_spread).
+
+    With SLOPE_NEGATIVES_AUTO there is no boundary, so the threshold stays
+    straight, when it would have to fall, or when the cells above the split
+    do not show the negatives (two markers of the same cells, such as CD19
+    and CD20): their density peak is above the straight threshold or more
+    than SLOPE_AUTO_SHIFT spreads from the peak of all negatives, or one of
+    the two points lies more than SLOPE_FALL spreads below or
+    SLOPE_AUTO_RISE above the straight threshold.
+
+    Returns (knots, note) as fit_sloped_threshold."""
+    params = params or {}
+    min_events = max(int(params.get('slope_min_events', DEFAULT_SLOPE_MIN_EVENTS)), MIN_EVENTS)
+    split = threshold_mixture(cond) if len(cond) else float('nan')
+    low = cond < split
+    n_low, n_high = int(low.sum()), int(len(cond) - low.sum())
+    if min(n_low, n_high) < min_events:
+        return None, (f"{n_low} and {n_high} events on the two sides of the other marker are too "
+                      f"few for a sloped threshold (at least {min_events} each); a straight "
+                      "threshold was used")
+    tf = float(params.get('tail_fraction', DEFAULT_TAIL_FRACTION))
+
+    def straight_threshold(x, lo, hi):
+        window = crop_to_region(x, lo, hi)
+        return compute_threshold(window if len(window) >= MIN_EVENTS else x, algorithm, params)
+
+    t_low = straight_threshold(values[low], float(params.get('axis_lo', 0.0)),
+                               float(params.get('axis_hi', 1.0)))
+    t_high = threshold_robust_tail(values[~low], tf)
+    negatives, positives = kde_mode(values[~low]), kde_mode(values[low])
+    if positives > t_high:
+        below = negative_spread(values[~low], negatives)
+        above = negative_spread(-values[low], -positives)
+        t_low = min(t_high, negatives + (positives - negatives) * below / (below + above))
+    rises = t_high >= t_low
+    t_high = max(t_high, t_low)
+    if params.get('slope_negatives') == SLOPE_NEGATIVES_AUTO:
+        straight = straight_threshold(values,
+                                      float(params.get('axis_lo', default_axis_lo(algorithm))),
+                                      float(params.get('axis_hi', 0.99)))
+        dim = values[values < straight]
+        shown = False
+        if len(dim) >= 20:
+            middle = kde_mode(dim)
+            spread = negative_spread(dim, middle)
+            shown = (negatives < straight
+                     and abs(negatives - middle) <= SLOPE_AUTO_SHIFT * spread
+                     and t_low >= straight - SLOPE_FALL * spread
+                     and t_high <= straight + SLOPE_AUTO_RISE * spread)
+        if not shown:
+            return None, ("the cells positive for the other marker do not show the negatives; "
+                          "a straight threshold was used")
+        if not rises:
+            return None, ("the negatives reach no higher where the other marker is positive; "
+                          "a straight threshold was used")
+    c_low, c_high = densest_value(cond[low]), densest_value(cond[~low])
+    knots = [[c_low, t_low], [c_high, t_high]]
+    zero, above = params.get('slope_zero'), params.get('slope_above')
+    if zero is not None and above is not None \
+            and c_low - float(zero) > negative_spread(cond[low], c_low):
+        above = np.asarray(above, dtype=float)
+        tail = above[np.all(np.isfinite(above), axis=1) & (above[:, 1] < split), 0]
+        if len(tail) >= min_events:
+            knots.insert(0, [float(zero), min(threshold_robust_tail(tail, tf), t_low)])
+    slope = (t_high - t_low) / (c_high - c_low) if c_high > c_low else 0.0
+    rise = negative_spread(values, kde_mode(values))
+    if slope > 0 and np.isfinite(rise) and rise > 0:
+        # Over four times the distance in which the slope alone would rise by
+        # one spread, the line comes within 2% of its final height.
+        along = np.linspace(0.0, 4.0, SLOPE_EASE_POINTS + 1)[1:]
+        knots.extend(np.column_stack([c_high + along * rise / slope,
+                                      t_high + rise * (1.0 - np.exp(-along))]).tolist())
+    return np.asarray(clean_knots(knots), dtype=float), ''
+
+
+def densest_value(x: np.ndarray) -> float:
+    """Position of the highest point of the density of *x*, with the
+    bandwidth of Sheather and Jones (1991), which resolves the peak of a
+    skewed or many-peaked distribution better than Scott's, on at most
+    SLOPE_DENSITY_EVENTS evenly spaced order statistics."""
+    x = np.asarray(x, dtype=float)
+    lo, hi = float(x.min()), float(x.max())
+    if lo == hi:
+        return lo
+    if len(x) > SLOPE_DENSITY_EVENTS:
+        x = np.sort(x)[np.round(np.linspace(0, len(x) - 1, SLOPE_DENSITY_EVENTS)).astype(int)]
+    grid = np.linspace(lo, hi, 1024)
+    density = _binned_kde(x, grid, bandwidth=sheather_jones_bandwidth(x))
+    return float(grid[int(np.argmax(density))]) if density is not None else kde_mode(x)
+
+
+def sheather_jones_bandwidth(x: np.ndarray, n_bins: int = 1000) -> float:
+    """Kernel bandwidth by the solve-the-equation method of Sheather and
+    Jones (1991), on pairwise distances binned to *n_bins*; the rule of
+    thumb 0.9 × min(SD, IQR / 1.34) × n^(−1/5) when it has no solution."""
+    from scipy.optimize import brentq
+    x = np.asarray(x, dtype=float)
+    n = len(x)
+    sd = float(np.std(x, ddof=1))
+    iqr = float(np.subtract(*np.quantile(x, [0.75, 0.25])))
+    rule_of_thumb = 0.9 * (min(sd, iqr / 1.34) or sd) * n ** -0.2
+    scale = min(sd, iqr / 1.349)
+    if not scale > 0:
+        return rule_of_thumb
+    width = 1.01 * float(np.ptp(x)) / n_bins
+    counts = np.bincount(np.floor((x - x.min()) / width).astype(int), minlength=n_bins).astype(float)
+    pairs = np.correlate(counts, counts, mode='full')[n_bins - 1:]
+    pairs[0] = float(np.sum(counts * (counts - 1.0)) / 2.0)
+    distance = np.arange(n_bins) * width
+
+    def fourth(h):
+        d = (distance / h) ** 2
+        total = np.sum(pairs * np.exp(-d / 2.0) * (d * d - 6.0 * d + 3.0))
+        return (2.0 * total + 3.0 * n) / (n * (n - 1.0) * h ** 5 * np.sqrt(2.0 * np.pi))
+
+    def sixth(h):
+        d = (distance / h) ** 2
+        total = np.sum(pairs * np.exp(-d / 2.0) * (d ** 3 - 15.0 * d * d + 45.0 * d - 15.0))
+        return (2.0 * total - 15.0 * n) / (n * (n - 1.0) * h ** 7 * np.sqrt(2.0 * np.pi))
+
+    curvature = -sixth(1.23 * scale * n ** (-1.0 / 9.0))
+    if not np.isfinite(curvature) or curvature <= 0:
+        return rule_of_thumb
+    ratio = 1.357 * (fourth(1.24 * scale * n ** (-1.0 / 7.0)) / curvature) ** (1.0 / 7.0)
+
+    def equation(h):
+        return (1.0 / (2.0 * np.sqrt(np.pi) * n * fourth(ratio * h ** (5.0 / 7.0)))) ** 0.2 - h
+
+    upper = 1.144 * scale * n ** -0.2
+    lower = 0.1 * upper
+    for k in range(99):
+        if equation(lower) * equation(upper) <= 0:
+            return float(brentq(equation, lower, upper, xtol=1e-3 * lower))
+        if k % 2:
+            lower /= 1.2
+        else:
+            upper *= 1.2
+    return rule_of_thumb
 
 
 def _rare_slice_boundary(x: np.ndarray, q: float) -> float | None:
@@ -1636,11 +2045,32 @@ def effective_gate_def(gate_def: dict, by_name: dict[str, dict]) -> dict:
     return merged
 
 
+def steps_with_view(gate_def: dict) -> bool:
+    """Whether a 1dsep gate's threshold is lower for the cells positive for
+    its view channel (gate_param ``lower_on_positive``, see
+    stepped_threshold)."""
+    return (gate_def.get('gate_type') == '1dsep' and bool(gate_def.get('gate_marker_y'))
+            and gate_def.get('algorithm') != ALGORITHM_IMPORTED
+            and bool((gate_def.get('gate_param') or {}).get('lower_on_positive')))
+
+
+def landmark_channels_of(gate_def: dict) -> list[str]:
+    """Channels of a scatter gate's landmark markers (gate_param
+    ``landmarks``, see ag_landmarks), when its algorithm uses them."""
+    if gate_def.get('algorithm') not in ('landmarks', 'lymphocytes'):
+        return []
+    out = []
+    for value in ((gate_def.get('gate_param') or {}).get('landmarks') or {}).values():
+        out.extend(value.values() if isinstance(value, dict) else [value])
+    return [c for c in out if c]
+
+
 def gate_channels(gate_def: dict) -> list[str]:
     """Channels a gate reads (y only for 2D gate types and a 1dsep gate
-    whose threshold slopes with its view channel)."""
+    whose threshold slopes or steps with its view channel)."""
     chans = [gate_def.get('gate_marker_x')]
-    two_d = gate_def.get('gate_type') in ('2dsep', 'singlets', 'free') or bool(sloped_axes(gate_def))
+    two_d = (gate_def.get('gate_type') in ('2dsep', 'singlets', 'free')
+             or bool(sloped_axes(gate_def)) or steps_with_view(gate_def))
     if two_d and gate_def.get('gate_marker_y'):
         chans.append(gate_def.get('gate_marker_y'))
     return [c for c in chans if c]
@@ -1696,9 +2126,11 @@ def boundary_plot_channels(gate_def: dict, boundary: dict | None) -> tuple:
 
 def referenced_channels(gate_def: dict) -> list[str]:
     """Every channel a gate reads or is drawn on, including a 1dsep view
-    channel and the channels of an imported shape."""
+    channel, the channels of an imported shape and a scatter gate's landmark
+    markers."""
     out = list(gate_channels(gate_def))
-    for ch in (gate_def.get('gate_marker_y'),) + shape_channels(gate_def):
+    for ch in ((gate_def.get('gate_marker_y'),) + shape_channels(gate_def)
+               + tuple(landmark_channels_of(gate_def))):
         if ch and ch not in out:
             out.append(ch)
     return out
@@ -1971,6 +2403,12 @@ class GateCalculator:
         is closed off above its top knot (see close_knots)."""
         channel = axis_channel(gate_def, axis)
         limits = self._limits(condition_channel(gate_def, axis), cond)
+        if params.get('slope_negatives') in (SLOPE_NEGATIVES_SPLIT, SLOPE_NEGATIVES_AUTO):
+            params = dict(params)
+            scale = self.transforms.get(condition_channel(gate_def, axis))
+            if scale is not None:
+                params['slope_zero'] = display_zero(scale)
+            params['slope_above'] = (gate_def.get('gate_param') or {}).get(f'slope_above_{axis}')
         knots, note = fit_sloped_threshold(values, cond, algorithm, params,
                                            boundary_shape(gate_def, axis), limits)
         if knots is None:
@@ -1986,9 +2424,25 @@ class GateCalculator:
                                 hi - lo)
         return knots
 
+    def _shifted_boundaries(self, gate_def: dict, tx: float, ty: float | None,
+                            x_values, y_values, curves: dict | None = None) -> dict:
+        """threshold_boundaries of calculated thresholds, with the gate's
+        threshold shifts added (see threshold_shift)."""
+        gp = gate_def.get('gate_param')
+        shift = {a: threshold_shift(gp, a) for a in ('x', 'y')}
+        moved = {a: np.asarray(k, dtype=float) + np.array([0.0, shift[a]])
+                 for a, k in (curves or {}).items()}
+        return self.threshold_boundaries(gate_def, float(tx) + shift['x'],
+                                         None if ty is None else float(ty) + shift['y'],
+                                         x_values, y_values, curves=moved)
+
     def _calc_1dsep(self, data, gate_def, channel_index) -> dict:
+        """One threshold: straight, sloped along the view channel, or lower
+        for the cells positive for the view channel (``lower_on_positive``,
+        see stepped_threshold). ``negatives_may_lack`` lowers it when hardly
+        any cell is negative (threshold_without_negatives)."""
         gp = gate_def.get('gate_param', {}) or {}
-        q = float(gp.get('quantile_trim', 0.001))
+        q = trim_quantile(gp)
         ch = gate_def['gate_marker_x']
         full = data[:, channel_index[ch]]
         view_ch = gate_def.get('gate_marker_y')
@@ -1996,12 +2450,11 @@ class GateCalculator:
         fixed_curve = gp.get('fixed_curve_x')
         if fixed_curve and view is not None:
             knots = np.asarray(fixed_curve, dtype=float)
-            return self.threshold_boundaries(gate_def, float(knots[0, 1]), None, full, view,
-                                             curves={'x': knots})
+            return self._shifted_boundaries(gate_def, knots[0, 1], None, full, view, {'x': knots})
         fixed = gp.get('fixed_threshold_x')
         if fixed is not None:
             # A replicated threshold needs no events of this population.
-            return self.threshold_boundaries(gate_def, float(fixed), None, full, None)
+            return self._shifted_boundaries(gate_def, fixed, None, full, None)
         if gate_def.get('algorithm') == ALGORITHM_REPLICATE:
             return {}
         algo = gate_def.get('algorithm', 'tail')
@@ -2010,8 +2463,8 @@ class GateCalculator:
             if len(pair) >= MIN_EVENTS:
                 knots = self.sloped_knots(gate_def, 'x', pair[:, 0], pair[:, 1], algo, gp, '')
                 if knots is not None:
-                    return self.threshold_boundaries(gate_def, float(knots[0, 1]), None, full,
-                                                     view, curves={'x': knots})
+                    return self._shifted_boundaries(gate_def, knots[0, 1], None, full, view,
+                                                    {'x': knots})
         col = trim_quantiles(full, q)
         if len(col) < MIN_EVENTS:
             return {}
@@ -2019,15 +2472,28 @@ class GateCalculator:
                               float(gp.get('axis_hi', 0.99)))
         if len(calc) < MIN_EVENTS:
             calc = col
-        t = self._scaled(compute_threshold(calc, algo, gp), gp, '', ch)
-        return self.threshold_boundaries(gate_def, t, None, full, None)
+        t = compute_threshold(calc, algo, gp)
+        scale = self.transforms.get(ch)
+        if gp.get('negatives_may_lack') and scale is not None:
+            t = threshold_without_negatives(calc, t, display_zero(scale))
+        if steps_with_view(gate_def) and view is not None:
+            pair = trim_quantiles(np.column_stack([full, view]), q)
+            knots = stepped_threshold(pair[:, 0], pair[:, 1], t, display_zero(scale))
+            if knots is not None:
+                knots[:, 1] = [self._scaled(v, gp, '', ch) for v in knots[:, 1]]
+                return self._shifted_boundaries(gate_def, knots[0, 1], None, full, view,
+                                                {'x': knots})
+        return self._shifted_boundaries(gate_def, self._scaled(t, gp, '', ch), None, full, None)
 
     def _calc_2dsep(self, data, gate_def, channel_index) -> dict:
+        """Two thresholds, each calculated on all events of the parent. With
+        ``within_x`` or ``within_y`` ('+' or '-') that threshold is
+        calculated only on the events on that side of the other one (CCR7 on
+        the CD45RA- cells); when both are set only ``within_x`` counts."""
         gp = gate_def.get('gate_param', {}) or {}
-        q = float(gp.get('quantile_trim', 0.001))
         ix = channel_index[gate_def['gate_marker_x']]
         iy = channel_index[gate_def['gate_marker_y']]
-        xy = trim_quantiles(data[:, [ix, iy]], q)
+        xy = trim_quantiles(data[:, [ix, iy]], trim_quantile(gp))
         both_fixed = all(gp.get(f'fixed_threshold_{a}') is not None or gp.get(f'fixed_curve_{a}')
                          for a in ('x', 'y'))
         if len(xy) < 20 and not both_fixed:
@@ -2041,40 +2507,54 @@ class GateCalculator:
             p['mixture_components'] = int(gp.get(f'mixture_components_{axis}',
                                                  gp.get('mixture_components', 2)))
             p['mixture_cut'] = gp.get(f'mixture_cut_{axis}', gp.get('mixture_cut', 'outer'))
-            p['axis_lo'] = float(gp.get(f'axis_lo_{axis}', default_axis_lo(algo)))
-            p['axis_hi'] = float(gp.get(f'axis_hi_{axis}', 0.99))
+            lo, hi = axis_window(gate_def, axis, algo)
+            p['axis_lo'] = float(gp.get(f'axis_lo_{axis}', lo))
+            p['axis_hi'] = float(gp.get(f'axis_hi_{axis}', hi))
             return p
 
-        thresholds, curves = [], {}
-        for k, axis in enumerate(('x', 'y')):
+        within = {a: gp.get(f'within_{a}') if gp.get(f'within_{a}') in ('+', '-') else ''
+                  for a in ('x', 'y')}
+        if all(within.values()):
+            within['y'] = ''
+        thresholds, curves = {}, {}
+        for axis in sorted(('x', 'y'), key=lambda a: bool(within[a])):
+            k = 'xy'.index(axis)
             fixed_curve = gp.get(f'fixed_curve_{axis}')
             if fixed_curve:
                 curves[axis] = np.asarray(fixed_curve, dtype=float)
-                thresholds.append(float(curves[axis][0, 1]))
+                thresholds[axis] = float(curves[axis][0, 1])
                 continue
             fixed = gp.get(f'fixed_threshold_{axis}')
             if fixed is not None:
-                thresholds.append(float(fixed))
+                thresholds[axis] = float(fixed)
                 continue
-            col = xy[:, k]
             algo = gp.get(f'algorithm_{axis}') or default_algo
             if algo == ALGORITHM_REPLICATE:
                 return {}
             params = axis_params(axis, algo)
+            used = xy
+            if within[axis]:
+                other = 'y' if axis == 'x' else 'x'
+                limit = threshold_function(curves.get(other), thresholds[other])
+                side = (xy[:, 1 - k] >= limit(xy[:, k])) == (within[axis] == '+')
+                if int(side.sum()) >= MIN_EVENTS:
+                    used = xy[side]
+                params['other_cells'] = xy[~side, k]
+            col = used[:, k]
             if boundary_shape(gate_def, axis) in SLOPED_SHAPES:
-                knots = self.sloped_knots(gate_def, axis, col, xy[:, 1 - k], algo, params,
+                knots = self.sloped_knots(gate_def, axis, col, used[:, 1 - k], algo, params,
                                            f'_{axis}')
                 if knots is not None:
                     curves[axis] = knots
-                    thresholds.append(float(knots[0, 1]))
+                    thresholds[axis] = float(knots[0, 1])
                     continue
             calc = crop_to_region(col, params['axis_lo'], params['axis_hi'])
             if len(calc) < MIN_EVENTS:
                 calc = col
             t = compute_threshold(calc, algo, params)
-            thresholds.append(self._scaled(t, gp, f'_{axis}', axis_channel(gate_def, axis)))
-        return self.threshold_boundaries(gate_def, thresholds[0], thresholds[1],
-                                         data[:, ix], data[:, iy], curves=curves)
+            thresholds[axis] = self._scaled(t, gp, f'_{axis}', axis_channel(gate_def, axis))
+        return self._shifted_boundaries(gate_def, thresholds['x'], thresholds['y'],
+                                        data[:, ix], data[:, iy], curves)
 
     def threshold_boundaries(self, gate_def: dict, tx: float, ty: float | None,
                              x_values: np.ndarray | None = None,
@@ -2129,11 +2609,38 @@ class GateCalculator:
         return out
 
     def _calc_free(self, data, gate_def, channel_index) -> dict:
+        """A polygon gate. The polygon belongs to the gate's first population
+        not defined as REGION_OUTSIDE; populations defined so share the
+        polygon and hold the events it leaves out."""
+        regions = population_regions(gate_def)
+        outside = [p for p, r in regions.items() if r == REGION_OUTSIDE]
+        pop = next((p for p in regions if p not in outside), None if outside else 'in')
+        entry = self._free_polygon(data, gate_def, channel_index, 'in').get('in')
+        if not entry:
+            return {}
+        out = {} if pop is None else {pop: entry}
+        for p in outside:
+            out[p] = {**deepcopy(entry), 'region': REGION_OUTSIDE}
+        return out
+
+    def _free_polygon(self, data, gate_def, channel_index, pop) -> dict:
+        """{*pop*: boundary entry} of a polygon gate's polygon, or {}."""
         gp = gate_def.get('gate_param', {}) or {}
         q = float(gp.get('quantile_trim', 0.001))
         ix = channel_index[gate_def['gate_marker_x']]
-        pop = next(iter(gate_def.get('populations') or {'in': {}}))
         y_ch = gate_def.get('gate_marker_y')
+        if gate_def.get('algorithm') in ('landmarks', 'lymphocytes') and y_ch:
+            import ag_landmarks
+            calc = (ag_landmarks.landmark_gate if gate_def['algorithm'] == 'landmarks'
+                    else ag_landmarks.lymphocyte_gate)
+            polygon, notes = calc(data, gate_def, channel_index, self.transforms)
+            self.notes.extend(notes)
+            if polygon is None and gate_def['algorithm'] == 'landmarks':
+                return self._calc_cells(data, gate_def, channel_index, pop)
+            if polygon is None:
+                return {}
+            return {pop: {'boundary': polygon, 'threshold_x': None, 'threshold_y': None,
+                          'region': REGION_INSIDE}}
         if gate_def.get('algorithm') == 'cells' and y_ch:
             return self._calc_cells(data, gate_def, channel_index, pop)
         if gate_def.get('algorithm') == 'not_debris' and y_ch:
@@ -2225,7 +2732,9 @@ class GateCalculator:
         below a saturated pile). Cells are kept wherever they sit on forward
         scatter, so a population that moves between samples (neutrophils in
         fixed whole blood) is not cut by a forward-scatter threshold. With
-        no debris population the gate is the whole plot.
+        no debris population the gate is the whole plot. ``debris_majority``
+        is for samples in which the corner population is the large majority
+        (see not_debris_cut); without cells above it the gate fails.
 
         The cut is placed with equal weights (w = 1); its pivot is the
         point on that curve at the median log forward-to-side ratio of the
@@ -2254,8 +2763,13 @@ class GateCalculator:
             return {}
         lx, ly = np.log10(xy[on, 0]), np.log10(xy[on, 1])
         s = lx + ly
-        cut = not_debris_cut(s, float(gp.get('debris_gap', DEFAULT_DEBRIS_GAP)))
+        majority = bool(gp.get('debris_majority'))
+        cut = not_debris_cut(s, float(gp.get('debris_gap', DEFAULT_DEBRIS_GAP)),
+                             majority=majority)
         (x0, x1), (y0, y1) = lims
+        if cut is None and majority:
+            self.notes.append("no cells were found above the corner population")
+            return {}
         if cut is None:
             return {pop: {'boundary': _rect(x0, x1, y0, y1), 'threshold_x': None,
                           'threshold_y': None, 'region': REGION_INSIDE}}
@@ -2288,7 +2802,8 @@ class GateCalculator:
                       'region': REGION_INSIDE}}
 
 
-def not_debris_cut(s: np.ndarray, gap: float = DEFAULT_DEBRIS_GAP, seed: int = 0) -> float | None:
+def not_debris_cut(s: np.ndarray, gap: float = DEFAULT_DEBRIS_GAP, seed: int = 0,
+                   majority: bool = False) -> float | None:
     """Cut on *s* = log10(forward scatter) + log10(side scatter) between the
     debris and the cells, or None when there is no debris population.
 
@@ -2300,6 +2815,13 @@ def not_debris_cut(s: np.ndarray, gap: float = DEFAULT_DEBRIS_GAP, seed: int = 0
     below 0.5. On a scatter plot the cut is the curve forward x side =
     constant, which follows the edge of the debris corner, so cells low on
     forward scatter but higher on side scatter stay above it.
+
+    With *majority* the corner population is the large majority of the
+    events (erythrocytes, debris) and the cells a minority above it: the
+    heaviest component is the corner, those whose mean lies at least *gap*
+    above it are cells, and the cut is the lowest point between the means of
+    the other components and the lowest cell mean where the cell
+    components' posterior reaches 0.5. None when there are no such cells.
     """
     from sklearn.mixture import GaussianMixture
     s = np.asarray(s, dtype=float)
@@ -2317,6 +2839,15 @@ def not_debris_cut(s: np.ndarray, gap: float = DEFAULT_DEBRIS_GAP, seed: int = 0
             best = (bic, gm)
     gm = best[1]
     mu, w = gm.means_[:, 0], gm.weights_
+    if majority:
+        cells = mu >= mu[int(np.argmax(w))] + gap
+        if not cells.any():
+            return None
+        grid = np.linspace(float(np.quantile(s, 0.001)), float(np.quantile(s, 0.999)), 512)
+        post = gm.predict_proba(grid.reshape(-1, 1))[:, cells].sum(axis=1)
+        hits = np.flatnonzero((grid > float(mu[~cells].max())) & (grid < float(mu[cells].min()))
+                              & (post >= 0.5))
+        return float(grid[hits[0]]) if len(hits) else None
     order = np.argsort(mu)
     main = max(order[1:], key=lambda j: w[j])
     debris = [j for j in range(len(mu)) if mu[j] <= mu[main] - gap]
@@ -2635,7 +3166,8 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
                        result: 'GatingResult', by_name: dict,
                        transforms: dict | None = None,
                        notes: list | None = None,
-                       axis_limits: dict | None = None) -> tuple[dict, str]:
+                       axis_limits: dict | None = None,
+                       borrow_below: int = 0) -> tuple[dict, str]:
     """Copy of *gate_def* (an effective definition) with the thresholds of
     its replicated axes fixed in ``gate_param['fixed_threshold_x/y']``, and
     the knots of its sloped replicated axes in ``fixed_curve_x/y``.
@@ -2651,7 +3183,18 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
     its straight threshold), and calculates a sloped threshold on a
     reference population against the other channel there (display limits
     *axis_limits*, see GateCalculator).
+
+    Thresholds that the populations above place better are fixed too: see
+    ag_thresholds_above.thresholds_from_above (gates on two markers with
+    SLOPE_NEGATIVES_AUTO) and, with *borrow_below* above 0,
+    ag_thresholds_above.borrow_thresholds.
     """
+    import ag_thresholds_above as above
+    gate_def = above.thresholds_from_above(gate_def, data, channel_index, result, by_name,
+                                           transforms, notes)
+    gate_def = above.borrow_thresholds(gate_def, data, channel_index, result, by_name,
+                                       borrow_below, notes)
+    gate_def = above.with_events_above_parent(gate_def, data, channel_index, result, by_name)
     sources = replicate_sources(gate_def)
     if not sources:
         return gate_def, ''
@@ -2683,7 +3226,7 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
             mask = result.population_mask(*split_population_key(key, result.masks))
             if mask is None or channel not in channel_index:
                 return None, f"reference population {key} is not available"
-            q = float(gp.get('quantile_trim', 0.001))
+            q = trim_quantile(gp)
             suffix = f'_{axis}' if gate_def.get('gate_type') == '2dsep' else ''
             algo = src.get('algorithm') if src.get('algorithm') in THRESHOLD_ALGORITHMS else 'tail'
             params = {'tail_fraction': gp.get(f'tail_fraction{suffix}',
@@ -2802,7 +3345,8 @@ def population_masks(gate_def: dict, boundary: dict, data: np.ndarray,
         if coords.ndim != 2 or coords.shape[0] < 3 or y is None:
             masks[pop] = np.zeros(n, dtype=bool)
             continue
-        masks[pop] = MplPath(coords).contains_points(np.column_stack([x, y]))
+        inside = MplPath(coords).contains_points(np.column_stack([x, y]))
+        masks[pop] = ~inside if regions.get(pop) == REGION_OUTSIDE else inside
     return masks
 
 
@@ -2830,7 +3374,8 @@ def _shape_masks(boundary: dict, data: np.ndarray, channel_index: dict,
             masks[pop] = np.zeros(n, dtype=bool)
             continue
         y = _edge_clamped(data[:, channel_index[chans[1]]], limits.get(chans[1]))
-        masks[pop] = MplPath(coords).contains_points(np.column_stack([x, y]))
+        inside = MplPath(coords).contains_points(np.column_stack([x, y]))
+        masks[pop] = ~inside if entry.get('region') == REGION_OUTSIDE else inside
     return masks
 
 
@@ -2907,7 +3452,7 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                drift_action: str = 'flag',
                axis_limits: dict | None = None,
                stop_check=None, keep_partial: bool = False,
-               transforms: dict | None = None) -> GatingResult:
+               transforms: dict | None = None, borrow_below: int = 0) -> GatingResult:
     """Run a gate hierarchy on one transformed event array.
 
     Without *reference* every gate is calculated from the data (training).
@@ -2922,6 +3467,9 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
     True the run stops by raising GatingStopped, or, with *keep_partial*,
     returns the gates applied so far with ``stopped`` set.
     *transforms* (see GateCalculator) are needed for threshold factors.
+    With *borrow_below*, tail thresholds of a calculated gate whose parent
+    has fewer events than this are calculated on a larger population above
+    it (ag_thresholds_above.borrow_thresholds); 0 always uses the parent.
     """
     data = np.asarray(data)
     n = len(data)
@@ -2968,7 +3516,8 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
             try:
                 resolved, reason = resolve_replicates(eff, data, channel_index, result, by_name,
                                                       transforms=calc.transforms, notes=notes,
-                                                      axis_limits=calc.axis_limits)
+                                                      axis_limits=calc.axis_limits,
+                                                      borrow_below=borrow_below)
                 if resolved is None:
                     status['message'] = reason
                     boundary = {}
@@ -3492,12 +4041,18 @@ def remap_channel_transform(gate_defs: list[dict], trained_boundaries: dict, cha
 
 def rename_channels(gate_defs: list[dict], alignment: dict) -> list[dict]:
     """Copy of *gate_defs* with axis channels, and the channels of imported
-    shapes, renamed via {old: new}."""
+    shapes and landmark markers, renamed via {old: new}."""
     out = deepcopy(gate_defs)
     for g in out:
         for key in ('gate_marker_x', 'gate_marker_y'):
             if g.get(key) in alignment:
                 g[key] = alignment[g[key]]
+        landmarks = (g.get('gate_param') or {}).get('landmarks')
+        if landmarks:
+            g['gate_param']['landmarks'] = {
+                role: ({m: alignment.get(c, c) for m, c in value.items()}
+                       if isinstance(value, dict) else alignment.get(value, value))
+                for role, value in landmarks.items()}
         for key in ('template', 'template_original'):
             if g.get(key):
                 g[key] = rename_boundary_channels({'g': g[key]}, alignment)['g']
@@ -3841,7 +4396,7 @@ def model_to_gating_strategy(gate_defs: list[dict], boundaries: dict, transforma
     region of three quadrants, or of two opposite ones, a polygon gate on
     its outline; a gate with a sloped threshold, a polygon gate reaching far
     past the data, see sloped_export_outlines); polygon gates become polygon
-    gates. Each population is a gate named
+    gates, and a population outside one its complement. Each population is a gate named
     ``{prefix}{gate}/{pop}``, nested under its parent population.
     """
     import flowkit as fk
@@ -3917,6 +4472,13 @@ def model_to_gating_strategy(gate_defs: list[dict], boundaries: dict, transforma
                 if verts[0] == verts[-1]:
                     verts = verts[:-1]
                 gate = fk_gates.PolygonGate(gname, [dim(chans[0]), dim(chans[1])], verts)
+                if regions.get(pop) == REGION_OUTSIDE:
+                    # The complement of the polygon, which is exported beside it.
+                    shape = f'{gname} (excluded)'
+                    gs.add_gate(fk_gates.PolygonGate(shape, gate.dimensions, verts),
+                                gate_path=gate_path)
+                    gate = fk_gates.BooleanGate(gname, 'not', [
+                        {'ref': shape, 'path': gate_path, 'complement': False}])
             gs.add_gate(gate, gate_path=gate_path)
             paths[key] = gate_path
     return gs
