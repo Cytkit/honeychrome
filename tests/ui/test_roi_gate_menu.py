@@ -102,9 +102,8 @@ def test_actions_emit_the_same_bus_signals_as_the_tree(qtbot):
 
     label = _FakeLabel(mode='unmixed', custom=['Lymphocytes'])
     menu = _menu_with(label)
-    menu.actions()[-3].trigger()
-    menu.actions()[-2].trigger()
-    menu.actions()[-1].trigger()
+    for action in menu.actions()[-3:]:
+        action.trigger()
     assert label.bus.revertGateRequested.emitted == [('unmixed', 'Lymphocytes')]
     assert label.bus.adoptGateRequested.emitted == [('unmixed', 'Lymphocytes')]
     assert label.bus.applyGateToGroupRequested.emitted == [('unmixed', 'Lymphocytes')]

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
@@ -68,5 +70,5 @@ def test_read_table_file_strips_headers_and_drops_empty_rows(tmp_path):
 
 
 def test_default_export_path_names_experiment_and_plugin():
-    assert stt.default_export_path('/x/UCL IMMPROVE', 'Automated Gating').endswith(
-        'UCL IMMPROVE/UCL IMMPROVE_automated_gating_sample_table.csv')
+    assert Path(stt.default_export_path('/x/UCL IMMPROVE', 'Automated Gating')) == Path(
+        '/x/UCL IMMPROVE', 'UCL IMMPROVE_automated_gating_sample_table.csv')
