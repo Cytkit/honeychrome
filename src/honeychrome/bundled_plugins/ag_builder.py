@@ -70,6 +70,7 @@ from honeychrome.controller_components.sample_loader import (
     load_unmixed,
     snapshot_unmix_state,
 )
+from honeychrome.view_components.help_notes import set_column_help
 
 # Sibling modules in this directory (not *_tab.py, so not loaded as tabs).
 _PLUGIN_DIR = _os.path.dirname(_os.path.abspath(__file__))
@@ -957,13 +958,21 @@ class GateParamDialog(QDialog):
                         (self.sb_tail_y, 'tail_fraction_y')):
             sb.setValue(float(params.get(key, params.get('tail_fraction',
                                                           ag_core.DEFAULT_TAIL_FRACTION))))
+            sb.setToolTip('The share of the negative population allowed above the threshold on this axis. Smaller puts '
+                          'the threshold further from the negatives. Used by the tail algorithms.')
         grid.addWidget(self.sb_tail_x, 2, 1)
         grid.addWidget(self.sb_tail_y, 2, 2)
 
         # Mixture components
         grid.addWidget(QLabel("Mixture components"), 3, 0)
         self.sb_mix_x = block_wheel(QSpinBox())
+        self.sb_mix_x.setToolTip(
+            'Number of groups of cells expected on this axis, for example 2 for negative and positive. Used by '
+            'the mixture algorithms.')
         self.sb_mix_y = block_wheel(QSpinBox())
+        self.sb_mix_y.setToolTip(
+            'Number of groups of cells expected on this axis, for example 2 for negative and positive. Used by '
+            'the mixture algorithms.')
         for sb, key in ((self.sb_mix_x, 'mixture_components_x'),
                         (self.sb_mix_y, 'mixture_components_y')):
             sb.setRange(2, 6)
@@ -1149,6 +1158,7 @@ class _QuadrantPicker(QWidget):
         self._boxes = {}
         for quadrant, row, col in self._LAYOUT:
             box = QCheckBox(quadrant.upper().replace('-', '\u2212'))
+            box.setToolTip('Tick to include this quadrant of the plot in the population.')
             box.clicked.connect(self._on_clicked)
             grid.addWidget(box, row, col)
             self._boxes[quadrant] = box
@@ -1265,6 +1275,10 @@ class GateEditDialog(QDialog):
 
         # --- Gate type ---
         self.cb_type = block_wheel(QComboBox())
+        self.cb_type.setToolTip(
+            'What kind of gate this is.\nsinglets: a band around single cells on two size channels.\n1dsep: one '
+            'threshold on one marker.\n2dsep: a threshold on each of two markers, giving quadrants.\nfree: a shape '
+            'drawn on two markers.\nreplicate: the thresholds of another gate, used again here.')
         self.cb_type.addItems(list(GATE_TYPES))
         current_type = self.gate_def.get('gate_type', 'free')
         idx = self.cb_type.findText(current_type)
@@ -1283,11 +1297,15 @@ class GateEditDialog(QDialog):
         # gates work), but the user can include all channels via the
         # checkbox below.
         self.cb_include_all_channels = QCheckBox("Show all channels (including scatter)")
+        self.cb_include_all_channels.setToolTip(
+            'List forward and side scatter and the other channels as well as the fluorescence channels.')
         self.cb_include_all_channels.setChecked(True)
         self.cb_include_all_channels.toggled.connect(self._populate_axis_combos)
 
         self.cb_marker_x = block_wheel(QComboBox())
+        self.cb_marker_x.setToolTip('The channel on the x axis of the gate.')
         self.cb_marker_y = block_wheel(QComboBox())
+        self.cb_marker_y.setToolTip('The channel on the y axis of the gate.')
         self._populate_axis_combos()
 
         self.lbl_marker_x = QLabel("X-axis channel")
@@ -1316,6 +1334,8 @@ class GateEditDialog(QDialog):
 
         # --- Parent gate and population ---
         self.cb_parent_gate = block_wheel(QComboBox())
+        self.cb_parent_gate.setToolTip(
+            'The gate above this one in the hierarchy. "(root)" means the gate is drawn on all events.')
         self.cb_parent_gate.addItem("(root)")
         for g in self.state.gate_definitions:
             name = g.get('gate_name')
@@ -1330,17 +1350,22 @@ class GateEditDialog(QDialog):
         form.addRow("Parent gate", self.cb_parent_gate)
 
         self.cb_parent_popul = block_wheel(QComboBox())
+        self.cb_parent_popul.setToolTip('The population of the parent gate that this gate is drawn on.')
         self._populate_parent_popul_combo()
         form.addRow("Parent population", self.cb_parent_popul)
 
         # --- Algorithm ---
         self.cb_algorithm = block_wheel(QComboBox())
+        self.cb_algorithm.setToolTip(
+            'How the boundary is found from the training data. "imported" keeps the boundary as it was drawn. The'
+            ' help of this page describes each one.')
         self._populate_algorithm_combo()
         self.cb_type.currentTextChanged.connect(self._populate_algorithm_combo)
         form.addRow("Algorithm", self.cb_algorithm)
 
         # --- Origin gate (only meaningful for replicate type) ---
         self.cb_origin_gate = block_wheel(QComboBox())
+        self.cb_origin_gate.setToolTip('For a replicate gate: the gate whose thresholds are used.')
         self.cb_origin_gate.addItem("(none)")
         for g in self.state.gate_definitions:
             name = g.get('gate_name')
@@ -1366,6 +1391,13 @@ class GateEditDialog(QDialog):
         self.tbl_populations = QTableWidget(0, 5)
         self.tbl_populations.setHorizontalHeaderLabels(["Name", "Label", "Position",
                                                         "Quadrants", "Side"])
+        set_column_help(self.tbl_populations, {
+            'Name': 'Name of the population. It must be unique within the gate.',
+            'Label': 'Name shown on plots and in results.',
+            'Position': 'Which part of the gate the population is.',
+            'Quadrants': 'For gates with two thresholds: the quadrants that make up the population.',
+            'Side': 'For gates with one threshold: whether the population is above or below it.',
+        })
         self.tbl_populations.horizontalHeader().setStretchLastSection(False)
         self.tbl_populations.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.Stretch
@@ -1386,8 +1418,11 @@ class GateEditDialog(QDialog):
 
         pop_btn_row = QHBoxLayout()
         self.btn_pop_add    = QPushButton("Add row")
+        self.btn_pop_add.setToolTip('Add a population to this gate.')
         self.btn_pop_remove = QPushButton("Remove selected")
+        self.btn_pop_remove.setToolTip('Remove the selected population.')
         self.btn_pop_reset  = QPushButton("Reset to type default")
+        self.btn_pop_reset.setToolTip('Replace the populations with the usual ones for this type of gate.')
         self.btn_pop_add.clicked.connect(self._add_population_row)
         self.btn_pop_remove.clicked.connect(self._remove_selected_population_row)
         self.btn_pop_reset.clicked.connect(self._reset_populations_to_default)
@@ -1677,6 +1712,7 @@ class GateEditDialog(QDialog):
         self.tbl_populations.setItem(row, 0, name_item)
         self.tbl_populations.setItem(row, 1, QTableWidgetItem(str(label)))
         sb = block_wheel(QSpinBox())
+        sb.setToolTip('Which part of the gate the population is.')
         sb.setRange(1, 8)
         sb.setValue(int(pos))
         self.tbl_populations.setCellWidget(row, 2, sb)
@@ -1921,6 +1957,7 @@ class ReuseThresholdDialog(QDialog):
         outer.addWidget(intro)
 
         self.le_filter = QLineEdit()
+        self.le_filter.setToolTip('Show only gates whose name or populations contain this text.')
         self.le_filter.setPlaceholderText("Filter by gate or population")
         self.le_filter.textChanged.connect(self._apply_filter)
         outer.addWidget(self.le_filter)
@@ -1928,6 +1965,12 @@ class ReuseThresholdDialog(QDialog):
         self.tree = QTreeWidget()
         self.tree.setColumnCount(4)
         self.tree.setHeaderLabels(["Gate", "Drawn on", "Copies", "Note"])
+        set_column_help(self.tree, {
+            'Gate': 'Tick the gates that should use this threshold.',
+            'Drawn on': 'The population the gate is drawn on.',
+            'Copies': 'The markers whose threshold it would use.',
+            'Note': 'Anything to know before ticking the gate.',
+        })
         self.tree.setRootIsDecorated(False)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setToolTip("Shift- or Ctrl-click to select several rows; ticking or unticking "
@@ -2040,13 +2083,16 @@ class RenameGatesDialog(QDialog):
 
         form = QFormLayout()
         self.le_find = QLineEdit(self._shared_group())
+        self.le_find.setToolTip('The text to look for in the gate names.')
         self.le_replace = QLineEdit()
+        self.le_replace.setToolTip('The text to put in its place. Leave it empty to remove the text found.')
         form.addRow("Find:", self.le_find)
         form.addRow("Replace with:", self.le_replace)
         outer.addLayout(form)
 
         opts = QHBoxLayout()
         self.cb_case = QCheckBox("Match case")
+        self.cb_case.setToolTip('Ticked: "cd4" does not find "CD4".')
         self.cb_case.setChecked(True)
         self.cb_pops = QCheckBox("Rename populations too")
         self.cb_pops.setChecked(True)
@@ -2066,6 +2112,11 @@ class RenameGatesDialog(QDialog):
         self.tree = QTreeWidget()
         self.tree.setColumnCount(3)
         self.tree.setHeaderLabels(["Gate", "New name", "Populations"])
+        set_column_help(self.tree, {
+            'Gate': 'The name now.',
+            'New name': 'The name after the change.',
+            'Populations': 'The populations that are renamed with it.',
+        })
         self.tree.setRootIsDecorated(False)
         self.tree.setUniformRowHeights(True)
         outer.addWidget(self.tree, 1)
@@ -2174,6 +2225,14 @@ class SplitGateDialog(QDialog):
         outer.addWidget(intro)
         self.tbl = QTableWidget(2, len(self._COLUMNS))
         self.tbl.setHorizontalHeaderLabels(self._COLUMNS)
+        set_column_help(self.tbl, {
+            'Step': 'The order of the two new gates.',
+            'Separation parameter': 'The marker this step sets a threshold on.',
+            'Algorithm': 'How the threshold is found from the training data.',
+            'View parameter': (
+                'The marker on the other axis of the plot, or a histogram. It does not change the gate.'),
+            'Separation drawn on': 'The plot axis that shows the separation parameter.',
+        })
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setSelectionMode(QAbstractItemView.NoSelection)
         self.tbl.horizontalHeader().setStretchLastSection(True)
@@ -2383,6 +2442,13 @@ class UnmixedGatePickerDialog(QDialog):
         self.tree = QTreeWidget()
         self.tree.setColumnCount(len(self._COLUMNS))
         self.tree.setHeaderLabels(self._COLUMNS)
+        set_column_help(self.tree, {
+            'Gate': 'Tick the gates to add to the model.',
+            'Populations': 'The populations the gate gives.',
+            'Parameters': 'The channels the gate is drawn on.',
+            'In model': 'Whether the model already has this gate.',
+            'Attach to': 'The population of the model the gate is drawn on.',
+        })
         for col, width in enumerate((220, 190, 170, 70)):
             self.tree.setColumnWidth(col, width)
         outer.addWidget(self.tree, stretch=1)
@@ -2605,6 +2671,7 @@ class FlowJoImportPanel(QWidget):
 
         form = QFormLayout()
         self.combo_source = block_wheel(QComboBox())
+        self.combo_source.setToolTip('Which gates of the workspace to import: those of a group, or of one sample.')
         form.addRow("Gating source:", self.combo_source)
         body.addLayout(form)
 
@@ -2615,6 +2682,15 @@ class FlowJoImportPanel(QWidget):
 
         self.tbl = QTableWidget(0, len(self._COLUMNS))
         self.tbl.setHorizontalHeaderLabels(self._COLUMNS)
+        set_column_help(self.tbl, {
+            'FlowJo parameter': 'The channel as named in the workspace.',
+            'Label': 'The marker name in the workspace.',
+            'Experiment channel': (
+                'The channel of this experiment it stands for. Choose one, or drop the parameter and the gates '
+                'that use it.'),
+            'Match': 'How the channel was matched: by its name, fluorophore or marker, or chosen by hand.',
+            'Note': 'Anything to check about the match.',
+        })
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setSelectionMode(QAbstractItemView.NoSelection)
         self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
@@ -2641,6 +2717,8 @@ class FlowJoImportPanel(QWidget):
         body.addLayout(opts)
 
         self.txt_notes = QTextEdit()
+        self.txt_notes.setWhatsThis(
+            'What each gate becomes in the model, and any population that cannot be imported and why.')
         self.txt_notes.setReadOnly(True)
         self.txt_notes.setMinimumHeight(260)
         self.txt_notes.setPlaceholderText("Populations that cannot be imported and what each gate converts to are listed here.")
@@ -2650,6 +2728,7 @@ class FlowJoImportPanel(QWidget):
         self.btn_add = QPushButton("Import all — add")
         self.btn_replace = QPushButton("Import all — replace")
         self.btn_cancel = QPushButton("Close")
+        self.btn_cancel.setToolTip('Close without importing.')
         self.btn_add.setToolTip("Add the imported gates to the model's existing gates.")
         self.btn_replace.setToolTip("Replace the model's gates with the imported ones.")
         buttons.addStretch()
@@ -2953,6 +3032,14 @@ class ModelImportPanel(QWidget):
         self.tbl = QTableWidget(0, 4)
         self.tbl.setHorizontalHeaderLabels(
             ["Model channel", "Model antigen", "Experiment channel", "Match"])
+        set_column_help(self.tbl, {
+            'Model channel': 'The channel the model was made with.',
+            'Model antigen': 'The marker on that channel in the model.',
+            'Experiment channel': (
+                'The channel of this experiment that carries the same marker. Choose one where it is missing or '
+                'wrong.'),
+            'Match': 'How the channel was matched.',
+        })
         self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -2970,6 +3057,7 @@ class ModelImportPanel(QWidget):
         self.btn_import.setEnabled(False)
         self.btn_import.clicked.connect(self._import)
         self.btn_close = QPushButton("Close")
+        self.btn_close.setToolTip('Close without loading the model.')
         self.btn_close.clicked.connect(self.closeRequested.emit)
         row.addWidget(self.btn_import)
         row.addWidget(self.btn_close)
@@ -3296,7 +3384,9 @@ class HierarchyTab(QWidget):
         )
         self.btn_refresh  = QPushButton("Refresh from Unmixed Data")
         self.btn_add      = QPushButton("Add gate manually")
+        self.btn_add.setToolTip('Define a new gate: its channels, parent, algorithm and populations.')
         self.btn_advanced = QPushButton("Advanced…")
+        self.btn_advanced.setToolTip('Fine settings of how the boundary of the selected gate is calculated.')
         self.btn_rename   = QPushButton("Rename…")
         self.btn_delete   = QPushButton("Delete")
         self.btn_rename.setToolTip(
@@ -3365,6 +3455,23 @@ class HierarchyTab(QWidget):
         self.tree = QTreeWidget()
         self.tree.setColumnCount(len(self._COLUMN_LABELS))
         self.tree.setHeaderLabels(self._COLUMN_LABELS)
+        set_column_help(self.tree, {
+            '#': 'The order in which the gates are applied.',
+            'Gate name': 'Name of the gate. The colour shows its status.',
+            'Type': (
+                'Kind of gate: singlets, one threshold (1dsep), two thresholds (2dsep), a drawn shape (free) or a'
+                ' copy of another gate (replicate).'),
+            'X axis': 'Channel on the x axis.',
+            'Y axis': 'Channel on the y axis.',
+            'Parent gate': 'The gate above this one.',
+            'Parent population': 'The population this gate is drawn on.',
+            'Algorithm': 'How the boundary is found from the training data.',
+            'Status': (
+                'Unconverted: still the shape as drawn, and applied as it is. Untrained: ready to be trained. '
+                'Trained: its boundary has been calculated.'),
+            'Conversion': (
+                'How a drawn gate was turned into one that can be trained, and anything to check about it.'),
+        })
         self.tree.setRootIsDecorated(False)            # flat list, not nested
         self.tree.setUniformRowHeights(True)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -3478,6 +3585,8 @@ class HierarchyTab(QWidget):
         # Per-gate "Advanced…" shortcut also lives on the right pane.
         right_btn_row = QHBoxLayout()
         self.btn_edit_selected = QPushButton("Edit selected gate…")
+        self.btn_edit_selected.setToolTip(
+            'Change the name, channels, parent, algorithm or populations of the selected gate.')
         self.btn_edit_selected.clicked.connect(self._on_edit_selected_clicked)
         right_btn_row.addWidget(self.btn_edit_selected)
         right_btn_row.addStretch()
@@ -5028,6 +5137,8 @@ class GateDetailWidget(QDialog):
             tx = (entry.get('threshold_x') if entry else None) or 0.0
             lbl = QLabel("Threshold:")
             self._sb_threshold = block_wheel(QDoubleSpinBox())
+            self._sb_threshold.setToolTip(
+                'Position of the threshold on the transformed axis, which runs from about 0 to 1.')
             self._sb_threshold.setRange(-1e6, 1e6)
             self._sb_threshold.setDecimals(4)
             self._sb_threshold.setSingleStep(0.01)
@@ -6918,6 +7029,7 @@ class ReviewTab(QWidget):
         layout.addWidget(HelpToggleWidget(text=ag_help_texts.BUILDER_REVIEW, scrolling=True))
         row = QHBoxLayout()
         self.combo_pop = block_wheel(QComboBox())
+        self.combo_pop.setToolTip('The population whose gates are shown, from the first gate down to this one.')
         self.combo_pop.setMinimumWidth(220)
         self.lbl_sample = QLabel("")
         self.lbl_sample.setToolTip("The sample the gates are reviewed on: the one selected in "
@@ -9467,6 +9579,17 @@ class ReviewTab(QWidget):
         self.templatesChanged.emit()
 
 
+_SUMMARY_COLUMN_HELP = {
+    'Gate name': 'Name of the gate.',
+    'Type': 'Kind of gate: singlets, one threshold (1dsep), two thresholds (2dsep), a drawn shape (free) or a copy of '
+            'another gate (replicate).',
+    'Algorithm': 'How the boundary was found from the training data.',
+    'Populations': 'The populations the gate gives.',
+    'Status': 'Trained: its boundary has been calculated and is saved with the model. Untrained: it cannot be applied '
+              'to samples yet.',
+}
+
+
 class ExportTab(QWidget):
     """Export tab.
 
@@ -9521,6 +9644,7 @@ class ExportTab(QWidget):
 
         self._summary_headers = ["Gate name", "Type", "Algorithm", "Populations", "Status"]
         self.summary_table = CopyableTableWidget([], self._summary_headers)
+        set_column_help(self.summary_table, _SUMMARY_COLUMN_HELP)
         # Wrap in a container widget so we can swap the table on refresh.
         self._table_container = QWidget()
         self._table_layout = QVBoxLayout(self._table_container)
@@ -9587,6 +9711,7 @@ class ExportTab(QWidget):
 
         # Build a fresh one.
         new_table = CopyableTableWidget(rows, self._summary_headers)
+        set_column_help(new_table, _SUMMARY_COLUMN_HELP)
         self._table_layout.addWidget(new_table)
         self.summary_table = new_table
 

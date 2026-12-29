@@ -89,6 +89,7 @@ class CytometryGridWidget(QScrollArea):
 
         # Add close button
         close_btn = QPushButton("Pop back in")
+        close_btn.setToolTip('Close this window and put the plot back among the others.')
         close_btn.clicked.connect(dialog.accept)
         layout.addWidget(close_btn)
 

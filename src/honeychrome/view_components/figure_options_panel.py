@@ -80,11 +80,13 @@ class FigureOptionsPanel(QWidget):
 
         layout.addWidget(QLabel("Title:"))
         self.cb_title = QComboBox()
+        self.cb_title.setToolTip('Show the title as drawn, hide it, or use a title of your own.')
         for label, value in _TITLE_MODES:
             self.cb_title.addItem(label, value)
         self.cb_title.currentIndexChanged.connect(self._changed)
         layout.addWidget(self.cb_title)
         self.ed_title = QLineEdit()
+        self.ed_title.setToolTip('Your own title, used when the choice above is set to your own text.')
         self.ed_title.setPlaceholderText("Title text")
         self.ed_title.editingFinished.connect(self._changed)
         layout.addWidget(self.ed_title)
@@ -95,6 +97,7 @@ class FigureOptionsPanel(QWidget):
         self.sizes: dict[str, QDoubleSpinBox] = {}
         for name, label in _SIZES:
             spin = QDoubleSpinBox()
+            spin.setToolTip('Size of this text in points. "As drawn" keeps the size the figure was made with.')
             spin.setRange(0.0, 40.0)
             spin.setSingleStep(0.5)
             spin.setDecimals(1)
@@ -107,6 +110,7 @@ class FigureOptionsPanel(QWidget):
 
         layout.addWidget(QLabel("Background:"))
         self.cb_background = QComboBox()
+        self.cb_background.setToolTip('Background of the figure, on screen and when it is saved.')
         for label, value in _BACKGROUNDS:
             self.cb_background.addItem(label, value)
         self.cb_background.currentIndexChanged.connect(self._changed)
@@ -130,6 +134,7 @@ class FigureOptionsPanel(QWidget):
                 row.setContentsMargins(0, 0, 0, 0)
                 for end in ('min', 'max'):
                     edit = QLineEdit()
+                    edit.setToolTip('One end of the axis range. Leave it blank to keep it as drawn.')
                     edit.setPlaceholderText(end)
                     edit.setValidator(validator)
                     edit.editingFinished.connect(self._changed)

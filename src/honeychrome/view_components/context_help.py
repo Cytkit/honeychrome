@@ -15,7 +15,8 @@ right-click menus on the press and Windows on the release.
 
 The help text is taken from what the app already has: the tooltip of the item
 or of what contains it, the nearest "Show Help" text, and the matching page of
-the online documentation.
+the online documentation. help_notes.py says how to add text where a tooltip or
+a "Show Help" button does not fit.
 """
 import re
 from html import escape
@@ -31,6 +32,7 @@ from shiboken6 import isValid
 
 from honeychrome.controller_components.user_report import CHANGE_REQUEST, PROBLEM, recent_warnings, scrub_paths
 from honeychrome.settings import experiments_folder
+from honeychrome.view_components.help_notes import column_help, page_help
 from honeychrome.view_components.help_toggle_widget import HelpToggleWidget
 from honeychrome.view_components.report_dialog import ReportDialog
 from honeychrome.view_components.side_tab_widget import SideTabWidget
@@ -53,6 +55,15 @@ DOC_PAGES = {
     'Spectral Correction': 'unmixing/spectral-correction/',
     'Simple Stats': 'statistics/simple-stats/',
     'Cytkit Hardware': 'instrument/acquisition/',
+    'Sample panel': 'instrument/acquisition/',
+}
+
+# buttons shared by many dialogs
+_STANDARD_BUTTONS = {
+    QDialogButtonBox.StandardButton.Ok: 'Apply the choices made here and close the window.',
+    QDialogButtonBox.StandardButton.Cancel: 'Close the window without applying any change.',
+    QDialogButtonBox.StandardButton.Close: 'Close the window.',
+    QDialogButtonBox.StandardButton.RestoreDefaults: 'Put every setting in this window back to its original value.',
 }
 
 _KINDS = ((QHeaderView, 'table heading'), (QAbstractItemView, 'table or list'), (QGraphicsView, 'plot'),
@@ -86,7 +97,7 @@ def _layout_holding(layout, widget):
 def _label_beside(widget) -> str:
     """The text of the label that names *widget*: its form row's, or the one just before it."""
     parent = widget.parentWidget()
-    layout = _layout_holding(parent.layout(), widget) if parent is not None else None
+    layout = _layout_holding(QWidget.layout(parent), widget) if parent is not None else None
     if layout is None:
         return ''
     if isinstance(layout, QFormLayout):
@@ -95,6 +106,23 @@ def _label_beside(widget) -> str:
         index = layout.indexOf(widget)
         label = layout.itemAt(index - 1).widget() if index > 0 else None
     return _plain(label.text()) if isinstance(label, QLabel) else ''
+
+
+def _control_beside(label):
+    """The control that *label* names: its form row's, or the one just after it."""
+    if label.buddy() is not None:
+        return label.buddy()
+    parent = label.parentWidget()
+    layout = _layout_holding(QWidget.layout(parent), label) if parent is not None else None
+    if layout is None:
+        return None
+    if isinstance(layout, QFormLayout):
+        row, role = layout.getWidgetPosition(label)
+        item = layout.itemAt(row, QFormLayout.ItemRole.FieldRole) if role == QFormLayout.ItemRole.LabelRole else None
+    else:
+        item = layout.itemAt(layout.indexOf(label) + 1)
+    control = item.widget() if item is not None else None
+    return None if isinstance(control, QLabel) else control
 
 
 def _owner(widget):
@@ -152,26 +180,54 @@ def page_names(widget) -> list:
     return [name for name in reversed(names) if name]
 
 
+def _own_help(widget) -> str:
+    """The text given to *widget* itself."""
+    text = widget.toolTip() or widget.whatsThis()
+    if not text and isinstance(widget, QAbstractButton) and isinstance(widget.parentWidget(), QDialogButtonBox):
+        text = _STANDARD_BUTTONS.get(widget.parentWidget().standardButton(widget), '')
+    return text
+
+
+def _help_at(view, viewport_point: QPoint) -> str:
+    """The text of the heading, cell, column or tab of *view* at this point."""
+    tip = None
+    if isinstance(view, QTabBar):
+        tip = view.tabToolTip(view.tabAt(viewport_point))
+    elif isinstance(view, QHeaderView):
+        if view.model() is not None:
+            section = view.logicalIndexAt(viewport_point)
+            tip = view.model().headerData(section, view.orientation(), Qt.ItemDataRole.ToolTipRole)
+            table = view.parentWidget()
+            if not tip and view.orientation() == Qt.Orientation.Horizontal and isinstance(table, QAbstractItemView):
+                tip = column_help(table, section)
+    elif isinstance(view, QAbstractItemView):
+        index = view.indexAt(viewport_point)
+        tip = index.data(Qt.ItemDataRole.ToolTipRole) or column_help(view, index.column())
+    return str(tip) if tip else ''
+
+
 def tooltip_of(widget, global_pos: QPoint | None = None) -> str:
-    """The tooltip the user would see at this point: the item's own, or that of what contains it."""
+    """The text for the item at this point: its own, or that of what contains it."""
     if global_pos is not None:
-        view = _owner(widget)
-        point = widget.mapFromGlobal(global_pos)
-        tip = None
-        if isinstance(view, QHeaderView) and view.model() is not None:
-            tip = view.model().headerData(view.logicalIndexAt(point), view.orientation(),
-                                          Qt.ItemDataRole.ToolTipRole)
-        elif isinstance(view, QAbstractItemView):
-            tip = view.indexAt(point).data(Qt.ItemDataRole.ToolTipRole)
-        elif isinstance(view, QTabBar):
-            tip = view.tabToolTip(view.tabAt(point))
+        tip = _help_at(_owner(widget), widget.mapFromGlobal(global_pos))
         if tip:
-            return str(tip)
+            return tip
+    if isinstance(widget, QLabel) and not _own_help(widget):
+        control = _control_beside(widget)
+        if control is not None and _own_help(control):
+            return _own_help(control)
+    cell = child = None
     while widget is not None:
-        if widget.toolTip():
-            return widget.toolTip()
+        if cell is not None and isinstance(widget, QAbstractItemView) and child is widget.viewport():
+            # a control inside a cell: its column's text
+            tip = column_help(widget, widget.indexAt(cell.geometry().center()).column())
+            if tip:
+                return tip
+        if _own_help(widget):
+            return _own_help(widget)
         if widget.isWindow():
             break
+        cell, child = child, widget
         widget = widget.parentWidget()
     return ''
 
@@ -186,20 +242,44 @@ def _is_on_open_page(widget, ancestor) -> bool:
     return True
 
 
-def page_help_of(widget) -> str:
-    """The text behind the nearest "Show Help" button on the page *widget* is on.
+def _help_within(page) -> str:
+    """The help text of *page*, or of the page open inside it."""
+    if page_help(page):
+        return page_help(page)
+    candidates = [page] if isinstance(page, HelpToggleWidget) else page.findChildren(HelpToggleWidget)
+    for candidate in candidates:
+        if candidate.help_label.text() and _is_on_open_page(candidate, page):
+            return candidate.help_label.text()
+    return ''
 
-    The button itself may be hidden, as it is in focus mode or before a page has data."""
+
+def page_help_of(widget) -> str:
+    """The help text of the page *widget* is on: the nearest there is.
+
+    A "Show Help" button may itself be hidden, as it is in focus mode or before a page has data."""
     ancestor = widget
     while ancestor is not None:
-        candidates = [ancestor] if isinstance(ancestor, HelpToggleWidget) else ancestor.findChildren(HelpToggleWidget)
-        for candidate in candidates:
-            if candidate.help_label.text() and _is_on_open_page(candidate, ancestor):
-                return candidate.help_label.text()
-        if ancestor.isWindow():
-            break
+        text = _help_within(ancestor)
+        if text or ancestor.isWindow():
+            return text
         ancestor = ancestor.parentWidget()
     return ''
+
+
+def page_opened_by(widget, global_pos: QPoint | None):
+    """(page, its name) for a right-click on the tab or side-list entry that opens it, else (None, '')."""
+    if global_pos is None:
+        return None, ''
+    view = _owner(widget)
+    point = widget.mapFromGlobal(global_pos)
+    tabs = view.parentWidget()
+    if isinstance(view, QTabBar) and isinstance(tabs, QTabWidget) and view.tabAt(point) >= 0:
+        index = view.tabAt(point)
+    elif isinstance(tabs, SideTabWidget) and isinstance(view, QAbstractItemView) and view.indexAt(point).isValid():
+        index = view.indexAt(point).row()
+    else:
+        return None, ''
+    return tabs.widget(index), _plain(tabs.tabText(index))
 
 
 def docs_url_for(pages: list) -> str:
@@ -216,9 +296,10 @@ class ClickContext:
     def __init__(self, widget: QWidget, global_pos: QPoint | None = None):
         self.widget = widget
         self.global_pos = global_pos
-        self.window = widget.window()
+        self.window = QWidget.window(widget)
         self.name = item_name(widget, global_pos)
         self.pages = page_names(widget)
+        self.opens, self.opens_name = page_opened_by(widget, global_pos)
 
     @property
     def where(self) -> str:
@@ -243,13 +324,18 @@ class HelpDialog(QDialog):
         if tip:
             sections.append(tip if Qt.mightBeRichText(tip)
                             else f'<p>{escape(tip)}</p>'.replace('\n', '<br>'))
-        page_help = page_help_of(context.widget)
-        if page_help:
-            page = f': {escape(context.pages[-1])}' if context.pages else ''
-            sections.append(f'<h2>About this page{page}</h2>{page_help}')
-        if not tip and not page_help:
+        if context.opens is not None:
+            pages = context.pages + [context.opens_name]
+            about = _help_within(context.opens)
+        else:
+            pages = context.pages
+            about = page_help_of(context.widget)
+        if about:
+            page = f': {escape(pages[-1])}' if pages else ''
+            sections.append(f'<h2>About this page{page}</h2>{about}')
+        if not tip and not about:
             sections.append('<p>There is no built-in help for this yet. The online documentation may cover it.</p>')
-        sections.append(f'<p><a href="{docs_url_for(context.pages)}">Open the online documentation</a></p>')
+        sections.append(f'<p><a href="{docs_url_for(pages)}">Open the online documentation</a></p>')
 
         layout = QVBoxLayout(self)
         self.browser = QTextBrowser()

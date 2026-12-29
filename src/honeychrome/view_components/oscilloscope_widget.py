@@ -6,7 +6,9 @@ import pyqtgraph as pg
 
 from honeychrome.settings import n_time_points_in_event, adc_rate, instrument_settings, peak_detection_channel, threshold
 from honeychrome.settings import analyser_target_repeat_time, scatter_line_colours, spectral_array_colors, adc_channels, scatter_channels, fluorescence_channels
+from honeychrome.view_components.help_texts import oscilloscope_help_text
 from honeychrome.view_components.profiles_viewer import FlowLayout, LegendEntry
+from honeychrome.view_components.help_notes import set_page_help
 
 import logging
 logger = logging.getLogger(__name__)
@@ -30,10 +32,13 @@ class OscilloscopeWidget(QWidget):
 
         self.setGeometry(10, 10, 800, 700)
         self.setWindowTitle("Oscilloscope Viewer")
+        set_page_help(self, oscilloscope_help_text)
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(0, 0, 0, 0)
 
         self.subtract_baselines_cb = QCheckBox("Subtract Baselines")
+        self.subtract_baselines_cb.setToolTip(
+            'Take the resting level of each channel away from its trace, so that every trace starts at zero.')
         self.subtract_baselines_cb.setChecked(True)
         self.subtract_baselines = True
 
@@ -50,6 +55,9 @@ class OscilloscopeWidget(QWidget):
 
         # ---- Plot widgets ----
         self.plot_widget1 = pg.PlotWidget()
+        self.plot_widget1.setWhatsThis(
+            'The latest signals captured as particles crossed the laser: intensity (µV) against time (µs), one '
+            'trace per channel.')
         self.plot_widget1.setLabel('left', 'Intensity [uv]')
         self.plot_widget1.setLabel('bottom', 'Time', units='us')
         self.plot_widget1.showGrid(x=True, y=True, alpha=0.3)
@@ -57,6 +65,9 @@ class OscilloscopeWidget(QWidget):
         self.plot_widget1.setDownsampling(auto=True, mode='peak')
 
         self.plot_widget2 = pg.PlotWidget()
+        self.plot_widget2.setWhatsThis(
+            'The latest signals captured as particles crossed the laser: intensity (µV) against time (µs), one '
+            'trace per channel.')
         self.plot_widget2.setLabel('left', 'Intensity [uv]')
         self.plot_widget2.setLabel('bottom', 'Time', units='us')
         self.plot_widget2.showGrid(x=True, y=True, alpha=0.3)

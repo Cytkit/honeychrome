@@ -27,9 +27,13 @@ class GainsWidget(QWidget):
         presets_layout.addWidget(title)
 
         immuno_btn = QPushButton("Default AB")
+        immuno_btn.setToolTip('Set every fluorescence channel to the default gain for antibody-stained samples.')
         immuno_btn.clicked.connect(lambda: self.apply_preset("Immuno"))
 
         xfp_btn = QPushButton("Default xFP")
+        xfp_btn.setToolTip(
+            'Set every fluorescence channel to the default gain for fluorescent proteins, which is lower than the'
+            ' one for antibodies.')
         xfp_btn.clicked.connect(lambda: self.apply_preset("xFP"))
         presets_layout.addStretch()
         presets_layout.addWidget(immuno_btn)
@@ -41,6 +45,7 @@ class GainsWidget(QWidget):
         main_layout.addWidget(all_channel_widget)
 
         show_individual_btn = QPushButton("Individual Channels ▼")
+        show_individual_btn.setToolTip('Show or hide a gain slider for each fluorescence channel.')
         main_layout.addWidget(show_individual_btn)
         # Create bands stacked vertically
         self.indiv_widget = QGroupBox()
@@ -65,6 +70,11 @@ class GainsWidget(QWidget):
 
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+
+        channel_widget.setToolTip(
+            'Gain (detector bias) of this channel, 0 to 255. A higher gain gives a brighter signal; lower it if bright '
+            'events go off scale.' if ch_name != 'All Channels' else
+            'Set the gain (detector bias) of every fluorescence channel at once, 0 to 255.')
 
         # Channel label
         ch_label = QLabel(ch_name)

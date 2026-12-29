@@ -34,9 +34,12 @@ from honeychrome.view_components.acquisition_widget import AcquisitionWidget
 from honeychrome.view_components.gains_widget import GainsWidget
 from honeychrome.view_components.icon_loader import icon
 from honeychrome.view_components.sample_widget import SampleWidget
-from honeychrome.view_components.help_texts import process_help_text
+from honeychrome.view_components.help_texts import (acquisition_help_text, gains_help_text, process_help_text,
+                                                    raw_data_help_text, sample_panel_help_text,
+                                                    unmixed_data_help_text)
 from honeychrome.view_components.autospectral_tab import AutoSpectralTab, TAB_NAME as AUTOSPECTRAL_TAB_NAME
 from honeychrome.view_components import focus_mode
+from honeychrome.view_components.help_notes import set_page_help
 
 base_directory = Path.home() / experiments_folder
 
@@ -286,6 +289,10 @@ class MainWindow(QMainWindow):
         self.raw_splitter.setStretchFactor(1, 0)
         self.raw_layout.addWidget(self.raw_splitter)
         self.tabs.addTab(self.raw_tab, "Raw Data")
+        set_page_help(self.raw_tab, raw_data_help_text)
+        set_page_help(self.sample_tree, sample_panel_help_text)
+        set_page_help(self.acquisition_widget, acquisition_help_text)
+        set_page_help(self.gains_widget, gains_help_text)
 
         # --- Process ---
         self.process_tab = QWidget()
@@ -397,6 +404,7 @@ class MainWindow(QMainWindow):
         self.unmixed_splitter.setStretchFactor(1, 0)
         self.unmixed_layout.addWidget(self.unmixed_splitter)
         self.tabs.addTab(self.unmixed_tab, "Unmixed Data")
+        set_page_help(self.unmixed_tab, unmixed_data_help_text)
 
         # --- Statistics ---
         self.statistics_tab = QWidget()

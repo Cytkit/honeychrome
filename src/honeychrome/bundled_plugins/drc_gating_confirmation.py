@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
 from honeychrome.controller_components.job_gate import acquire_job
 from honeychrome.view_components.differential_plots import significance_column
 from honeychrome.view_components.help_toggle_widget import HelpToggleWidget
+from honeychrome.view_components.help_notes import set_column_help
 
 import drc_gate_finder as gf
 import drc_gating_plots as gp
@@ -353,6 +354,7 @@ class _ChannelDialog(QDialog):
         lay.addWidget(QLabel('Untick markers the gates should not use (for example markers '
                              'a sorter does not have).'))
         self.list = QListWidget()
+        self.list.setWhatsThis('Tick the markers the gates may use.')
         for ch in channels:
             item = QListWidgetItem(labels.get(ch, ch))
             item.setData(Qt.UserRole, ch)
@@ -449,6 +451,7 @@ class GatingConfirmationTab(QWidget):
         top = QHBoxLayout()
         top.addWidget(QLabel('<b>Clustering run:</b>'))
         self.run_combo = block_wheel(QComboBox())
+        self.run_combo.setToolTip('The clustering whose clusters are checked.')
         self.run_combo.currentIndexChanged.connect(lambda _i: self._on_run_changed())
         top.addWidget(self.run_combo, stretch=1)
         outer.addLayout(top)
@@ -494,11 +497,14 @@ class GatingConfirmationTab(QWidget):
                                    'when the targets still hold, as a person would draw it.')
         options.addWidget(self.snap_check)
         self.channels_btn = QPushButton('Markers…')
+        self.channels_btn.setToolTip(
+            'Choose which markers the gates may use, for example only those a sorter can measure.')
         self.channels_btn.clicked.connect(self._choose_channels)
         options.addWidget(self.channels_btn)
         self.lbl_channels = QLabel('')
         options.addWidget(self.lbl_channels)
         self.defaults_btn = QPushButton('Restore defaults')
+        self.defaults_btn.setToolTip('Put all settings above back to their original values.')
         self.defaults_btn.clicked.connect(lambda: self._apply_settings(DEFAULT_SETTINGS, save=True))
         options.addWidget(self.defaults_btn)
         options.addStretch(1)
@@ -529,6 +535,18 @@ class GatingConfirmationTab(QWidget):
         ll.addLayout(frow)
         self.table = _table(['Cluster', '% of cells', 'FDR', 'Verdict', 'Recall', 'Purity',
                              'Markers'])
+        set_column_help(self.table, {
+            'Cluster': 'The cluster.',
+            '% of cells': "The cluster's share of all clustered cells.",
+            'FDR': 'The lowest false discovery rate of this cluster in the statistics, if they have been run.',
+            'Verdict': (
+                'Confirmed: ordinary gates find the cluster. Not gateable: the cluster is distinct when all '
+                'markers are combined, but ordinary gates do not reach the targets. Continuum: it is not distinct'
+                ' even then, as it runs into its neighbours. Not confirmed: the targets were not met.'),
+            'Recall': "Share of the cluster's cells that are inside the gate.",
+            'Purity': 'Share of the cells inside the gate that belong to the cluster.',
+            'Markers': 'The markers the gates use. + means above the threshold and − below.',
+        })
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -545,6 +563,7 @@ class GatingConfirmationTab(QWidget):
         self.find_all_btn.clicked.connect(self._find_shown)
         brow.addWidget(self.find_all_btn)
         self.stop_btn = QPushButton('Stop')
+        self.stop_btn.setToolTip('Stop the search. Results already found are kept.')
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop)
         brow.addWidget(self.stop_btn)
@@ -625,11 +644,39 @@ class GatingConfirmationTab(QWidget):
         self.detail_tabs = QTabWidget()
         self.steps_table = _table(['Step', 'Marker', 'Gate (run scale)', 'Gate (raw intensity)',
                                    'Recall', 'Purity'])
+        set_column_help(self.steps_table, {
+            'Step': 'The order in which the gates are drawn.',
+            'Marker': 'The marker this step gates on.',
+            'Gate (run scale)': 'The threshold on the transformed scale the clustering used.',
+            'Gate (raw intensity)': 'The threshold as a fluorescence intensity.',
+            'Recall': "Share of the cluster's cells that are inside the gate. Measured after this step.",
+            'Purity': 'Share of the cells inside the gate that belong to the cluster. Measured after this step.',
+        })
         self.samples_table = _table(['Sample', 'Cluster events', 'Recall', 'Purity'])
+        set_column_help(self.samples_table, {
+            'Sample': 'The sample.',
+            'Cluster events': 'Number of cells of the cluster in this sample.',
+            'Recall': "Share of the cluster's cells that are inside the gate.",
+            'Purity': 'Share of the cells inside the gate that belong to the cluster.',
+        })
         self.samples_table.setSortingEnabled(True)
         self.impurity_table = _table(['Cluster', 'Share of the gate'])
+        set_column_help(self.impurity_table, {
+            'Cluster': 'Another cluster with cells inside the gate.',
+            'Share of the gate': 'Its share of the cells inside the gate.',
+        })
         self.path_table = _table(['Markers', 'Recall', 'Purity'])
+        set_column_help(self.path_table, {
+            'Markers': 'The markers the gates use. + means above the threshold and − below.',
+            'Recall': "Share of the cluster's cells that are inside the gate.",
+            'Purity': 'Share of the cells inside the gate that belong to the cluster.',
+        })
         self.tradeoff_table = _table(['Balance (beta)', 'Markers', 'Recall', 'Purity'])
+        set_column_help(self.tradeoff_table, {
+            'Markers': 'The markers the gates use. + means above the threshold and − below.',
+            'Recall': "Share of the cluster's cells that are inside the gate.",
+            'Purity': 'Share of the cells inside the gate that belong to the cluster.',
+        })
         self.tradeoff_table.horizontalHeaderItem(0).setToolTip(TRADEOFF_HELP)
         for t in (self.steps_table, self.samples_table, self.impurity_table,
                   self.path_table, self.tradeoff_table):

@@ -230,6 +230,7 @@ class SpectralVariantsPage(QWidget):
 
     def _build_advanced_settings(self, parent_layout):
         self._adv_toggle = QCheckBox('Show Advanced Settings')
+        self._adv_toggle.setToolTip('Show settings that rarely need changing.')
         saved = self._qsettings.value(SHOW_ADVANCED_SETTING, 'false') == 'true'
         self._adv_toggle.setChecked(saved)
         parent_layout.addWidget(self._adv_toggle)
@@ -244,6 +245,9 @@ class SpectralVariantsPage(QWidget):
         comparison_grp = QGroupBox('Comparison')
         comparison_form = QFormLayout(comparison_grp)
         self._comparison_max_events_spin = _spin(QSpinBox())
+        self._comparison_max_events_spin.setToolTip(
+            'Most events of the current sample unmixed for the comparison plots. More events make the plots '
+            'fuller, and slower to update.')
         self._comparison_max_events_spin.setRange(1_000, 2_000_000)
         self._comparison_max_events_spin.setSingleStep(5_000)
         self._comparison_max_events_spin.setValue(30_000)
@@ -291,6 +295,7 @@ class SpectralVariantsPage(QWidget):
         row = QHBoxLayout()
         row.addWidget(QLabel('Fluorophore:'))
         self._plot_combo = _spin(QComboBox())
+        self._plot_combo.setToolTip('The fluorophore whose learnt variation is plotted.')
         self._plot_combo.setMinimumWidth(220)
         self._plot_combo.currentTextChanged.connect(self._draw_selected_term)
         row.addWidget(self._plot_combo)
@@ -307,6 +312,9 @@ class SpectralVariantsPage(QWidget):
 
         # two panels as AutoSpectral's spectral.mismatch.plot(): spectrum above, per-detector SDs below
         self._term_plot = pg.GraphicsLayoutWidget()
+        self._term_plot.setWhatsThis(
+            'Top: the spectrum of the chosen fluorophore. Bottom: how much it varies from cell to cell in each '
+            'detector.')
         self._term_plot.setMinimumHeight(560)
         self._term_plot.setMaximumHeight(640)
         self._term_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -337,6 +345,7 @@ class SpectralVariantsPage(QWidget):
 
         row = QHBoxLayout()
         self._cmp_run_btn = QPushButton('Update Plots')
+        self._cmp_run_btn.setToolTip('Unmix the current sample with and without the spectral variants and draw both.')
         self._cmp_run_btn.clicked.connect(self._run_comparison)
         row.addWidget(self._cmp_run_btn)
         self._cmp_status = QLabel('')

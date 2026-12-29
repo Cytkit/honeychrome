@@ -95,6 +95,7 @@ class _Placeholder(QWidget):
         layout.addWidget(note)
         row = QHBoxLayout()
         show_button = QPushButton("Show window")
+        show_button.setToolTip('Bring the window with these figures to the front.')
         show_button.clicked.connect(dock.show_window)
         dock_button = QPushButton(DOCK_TEXT)
         dock_button.setToolTip(_DOCK_TIP)

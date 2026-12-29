@@ -41,6 +41,7 @@ class SideTabWidget(QWidget):
         self._nav.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         self._nav.setStyleSheet("QListWidget::item { padding: 8px 14px 8px 8px; }")
 
+        self._nav.setWhatsThis('The pages of this tab. Click one to open it.')
         self._stack = QStackedWidget()
 
         divider = QFrame()

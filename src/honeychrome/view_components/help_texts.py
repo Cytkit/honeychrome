@@ -274,3 +274,89 @@ simple_stats_help_text = '''
 <p>(Note: if you are looking for high-dimensional statistical analysis, enable the Honeycluster plugin in Edit > App Configuration!)</p>
 <br/>
 '''
+
+plots_and_gates_help_text = '''
+<h4>Plots</h4>
+<ul>
+<li>Press <b>+</b> in the toolbar to add a plot. Click a plot to select it; the toolbar then has buttons to move or delete it and to draw gates.</li>
+<li>Click an <b>axis title</b> to choose its channel and the <b>plot title</b> to choose the source gate, the population the plot shows. Choose <i>Count</i> on the y axis for a 1D histogram, and <i>All Fluorescence</i> on the x axis for a ribbon plot of every channel.</li>
+<li>Right-click an <b>axis</b> for a linear, log or logicle scale. Drag the top of an axis to change its range. On a logicle axis, drag near the bottom to change the width of the linear region around zero, for example when a negative population is squashed or split in two.</li>
+<li>Double-click a plot to open it in a large window of its own.</li>
+<li>Right-click a plot to fit or reset its axes, delete its gates, export it or copy it.</li>
+</ul>
+<h4>Gates</h4>
+<ul>
+<li>Select a 2D plot to draw a rectangle, polygon, ellipse or quadrant gate, or a 1D histogram to draw a range gate.</li>
+<li>Drag a gate to move it, or its corners to change its shape. On a polygon, click a highlighted line to add a corner and right-click a highlighted corner to remove it.</li>
+<li>Drag the label to move it and double-click it to rename the gate.</li>
+<li>Right-click a gate to plot its population, delete it, or customise it for this sample.</li>
+<li>All samples share the same gates, so a change applies to every sample unless you customise the gate for one of them.</li>
+</ul>
+<h4>Gating hierarchy</h4>
+<p>The table beside the plots lists the gates with their statistics for the selected sample. Show or hide it with the button in the toolbar. Right-click it to copy the statistics.</p>
+'''
+
+raw_data_help_text = '''
+<h3>Raw Data shows the signal of each detector, before unmixing.</h3>
+<p>Select a sample in the sample panel to see it here. Use this tab to check the data and to set the gates of the single stained controls: scatter gates for cells and singlets, and the positive and negative gates that the spectral model uses. Analyse your samples in the Unmixed Data tab.</p>
+''' + plots_and_gates_help_text
+
+unmixed_data_help_text = '''
+<h3>Unmixed Data shows the amount of each fluorophore, after unmixing.</h3>
+<p>Select a sample in the sample panel to see it here. This is where to gate and analyse your samples. It needs a spectral model: set one up in the Spectral Process tab first.</p>
+''' + plots_and_gates_help_text
+
+sample_panel_help_text = '''
+<h3>The sample panel lists the samples of the experiment.</h3>
+<ul>
+<li>Click a sample to show it in every tab.</li>
+<li>Samples are kept in folders. Folders can be used as groups in statistical comparisons. To make or move folders, open the sample directory with the button above the list, then press Refresh.</li>
+<li>The droplet beside a sample shows what it is: green for beads, blue for unstained cells, split for unstained beads and empty for a sample without events yet.</li>
+<li>Right-click a sample to rename, move or delete it, to make a report, or to mark it as unstained or as beads. Mark your unstained samples: the spectral model and the autofluorescence tools list only those that are marked.</li>
+<li>The buttons above the list add samples, make a report of the selected sample and export the unmixed samples as FCS files.</li>
+</ul>
+'''
+
+acquisition_help_text = '''
+<h3>The acquisition panel runs the cytometer.</h3>
+<ol>
+<li><b>Initialise</b> switches on the laser and the sheath flow. Pressing it again puts the instrument on standby, which also happens by itself after 10 minutes without use.</li>
+<li>Select or add the sample to record in the sample panel, and set the sample flow rate.</li>
+<li><b>Start Acquisition</b> primes the sample line, brings the sample up to speed, lets the flow settle and then records.</li>
+<li><b>Stop Acquisition</b> ends the recording and runs the pump backwards for a moment to clear the line. <b>Restart Acquisition</b> discards the events recorded so far and begins again.</li>
+<li><b>Flush</b> washes the sample line and <b>Backflush</b> clears it by pumping backwards. Use them between samples or when the line is blocked.</li>
+</ol>
+<p>Speeds and times for priming, flushing and settling are in the Cytkit Hardware tab.</p>
+'''
+
+gains_help_text = '''
+<h3>The gains panel sets how sensitive each fluorescence detector is.</h3>
+<p>A higher gain (detector bias) makes every signal brighter, including the background. Set the gains so that dim stains stand clear of zero and the brightest events stay on scale. Keep the same gains for the controls and the samples: the spectral model is only right for the gains it was measured with.</p>
+<p>Start from <b>Default AB</b> for antibody staining or <b>Default xFP</b> for fluorescent proteins, then adjust all channels together or open <b>Individual Channels</b>. The gains do not affect forward and side scatter.</p>
+'''
+
+oscilloscope_help_text = '''
+<h3>The oscilloscope shows the raw signals as particles cross the laser.</h3>
+<p>Each trace is one channel: the signal in microvolts against time in microseconds. Use it to check that the laser and flow are aligned, that particles are being detected, and that the threshold is right.</p>
+<ul>
+<li>A good particle signal is one smooth, single peak that appears in all channels at the same time.</li>
+<li>Traces with no peak mean that the threshold is so low that it is set off by noise. Raise it in Instrument Configuration.</li>
+<li>Two peaks in one trace mean that two particles passed close together. Lower the sample flow rate or dilute the sample.</li>
+<li><b>Subtract Baselines</b> takes the resting level of each channel away, so that all traces start at zero.</li>
+</ul>
+'''
+
+app_configuration_help_text = '''
+<h3>These settings apply to Honeychrome as a whole, for every experiment.</h3>
+<p>They cover how plots look and how they are exported, how controls are gated and cleaned automatically, what goes in the sample report, which plugins are switched on, and what is sent to the developers. Right-click a setting to read what it does. Settings of one experiment are in Experiment Settings.</p>
+'''
+
+instrument_configuration_help_text = '''
+<h3>These settings tell Honeychrome how to detect particles on your cytometer.</h3>
+<p>The instrument watches the peak detection channel and records a particle each time its signal rises above the threshold. If too much debris or noise is recorded, raise the threshold; if small particles are missed, lower it. The volume calibration turns pump steps into microlitres. More settings are in the Cytkit Hardware tab.</p>
+'''
+
+experiment_settings_help_text = '''
+<h3>These settings belong to the open experiment.</h3>
+<p>Set the folders where its FCS files are. Click a folder box to choose a folder. A folder outside the experiment is not copied: Honeychrome makes a link to it, so keep the original folder where it is.</p>
+'''

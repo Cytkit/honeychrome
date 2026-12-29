@@ -134,10 +134,12 @@ class SplashScreen(QDialog):
         layout.addWidget(QLabel("Select an option to start:"))
 
         self.btn_new = QPushButton("New Experiment")
+        self.btn_new.setToolTip('Start an empty experiment. You will be asked where to save it.')
         self.btn_new.clicked.connect(self.view.new_experiment)
         layout.addWidget(self.btn_new)
 
         self.btn_open = QPushButton("Open Experiment")
+        self.btn_open.setToolTip('Open an experiment you saved before.')
         self.btn_open.clicked.connect(self.view.open_experiment)
         layout.addWidget(self.btn_open)
 
@@ -180,6 +182,9 @@ class SplashScreen(QDialog):
 
             frame_layout.addWidget(QLabel('Honeychrome does not collect personal identifiable information'))
             self.send_debug_data = QCheckBox("Send debug data to improve Honeychrome")
+            self.send_debug_data.setToolTip(
+                'Send error reports to the developers when something goes wrong. No personal information is '
+                'collected.')
             self.send_debug_data_label = QLabel('<a href="https://honeychrome.cytkit.com/docs/send_debug_data">What data is collected?</a>')
 
             self.send_debug_data_label.setTextInteractionFlags(Qt.TextBrowserInteraction)

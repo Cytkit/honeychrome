@@ -32,6 +32,7 @@ class LabelEditDialog(QDialog):
         layout = QVBoxLayout(self)
 
         self.line_edit = QLineEdit(self)
+        self.line_edit.setToolTip('The new name of the gate.')
         self.line_edit.setText(text)
         self.line_edit.selectAll()   # auto-select text
         self.line_edit.setFocus()    # auto-focus

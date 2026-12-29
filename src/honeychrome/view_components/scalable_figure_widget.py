@@ -235,6 +235,7 @@ class ScalableFigureWidget(QWidget):
             pop_out_button.clicked.connect(lambda _checked=False: pop_out())
             controls.addWidget(pop_out_button)
         export_button = QPushButton("Export Graphic")
+        export_button.setToolTip('Save this figure as an image file.')
         export_button.clicked.connect(self.export_graphic)
         controls.addWidget(export_button)
         self._controls = controls

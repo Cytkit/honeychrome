@@ -51,6 +51,7 @@ import ag_fsea_library as fl
 import ag_help_texts
 from ag_widgets import add_concertina_page, block_wheel, make_concertina
 from honeychrome.view_components.focus_mode import mark_focus_chrome
+from honeychrome.view_components.help_notes import set_column_help
 
 log = ag_core.get_logger(__name__)
 
@@ -59,6 +60,12 @@ FEATURE_TYPE_LABELS = {
     'subset': "Subsets (population within its parent)",
     'abundance': "Abundance (population within the anchor)",
     'marker': "Marker medians (phenotype populations)",
+}
+_FEATURE_TYPE_HELP = {
+    'positivity': 'Use the share of a population that is positive for a marker, from gates such as PD-1+ on CD8 T cells.',
+    'subset': 'Use the share each population makes up of its parent.',
+    'abundance': 'Use the share each population makes up of the anchor population, such as all live cells.',
+    'marker': 'Use the brightness of the markers in each population.',
 }
 READOUT_LABELS = {'positivity': 'Fraction positive, else median',
                   'median': 'Median, else fraction positive'}
@@ -233,14 +240,18 @@ class EnrichmentTab(QWidget):
         self.lbl_library.setWordWrap(True)
         row.addWidget(self.lbl_library, stretch=1)
         b_browse = QPushButton("Choose library…")
+        b_browse.setToolTip(
+            'Use a library of immune states from your own CSV file, with the same columns as the bundled one.')
         b_browse.clicked.connect(self._on_choose_library)
         b_bundled = QPushButton("Use the bundled library")
+        b_bundled.setToolTip('Go back to the library that comes with Honeychrome.')
         b_bundled.clicked.connect(self._on_bundled_library)
         row.addWidget(b_browse)
         row.addWidget(b_bundled)
         layout.addLayout(row)
         form = QFormLayout()
         self.cb_species = block_wheel(QComboBox())
+        self.cb_species.setToolTip('Use the immune states of this species.')
         for sp in fl.SPECIES:
             self.cb_species.addItem(sp, sp)
         self.cb_species.currentIndexChanged.connect(self._on_species_changed)
@@ -253,6 +264,12 @@ class EnrichmentTab(QWidget):
         self.tbl_states = QTableWidget(0, 4)
         self.tbl_states.setHorizontalHeaderLabels(["Immune state", "Rows", "Description",
                                                    "Citations"])
+        set_column_help(self.tbl_states, {
+            'Immune state': 'Name of the state, such as exhaustion.',
+            'Rows': 'Number of features that define the state.',
+            'Description': 'What the state is.',
+            'Citations': 'The papers the definition comes from.',
+        })
         self.tbl_states.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.tbl_states.horizontalHeader().setStretchLastSection(True)
         self.tbl_states.verticalHeader().setVisible(False)
@@ -271,10 +288,14 @@ class EnrichmentTab(QWidget):
         self.chk_types = {}
         for key, text in FEATURE_TYPE_LABELS.items():
             chk = QCheckBox(text)
+            chk.setToolTip(_FEATURE_TYPE_HELP[key])
             chk.toggled.connect(self._on_feature_types_changed)
             self.chk_types[key] = chk
             form.addRow(chk)
         self.cb_readout = block_wheel(QComboBox())
+        self.cb_readout.setToolTip(
+            'When a state says that a marker goes up or down in a cell type, measure it as the share of positive '
+            'cells or as the median brightness. The other one is used where the first is not available.')
         for key, text in READOUT_LABELS.items():
             self.cb_readout.addItem(text, key)
         self.cb_readout.currentIndexChanged.connect(self._on_readout_changed)
@@ -293,6 +314,12 @@ class EnrichmentTab(QWidget):
         tabs.setMinimumHeight(360)
         self.tbl_cells = QTableWidget(0, 4)
         self.tbl_cells.setHorizontalHeaderLabels(["Population", "Parent", "Cell type", "How"])
+        set_column_help(self.tbl_cells, {
+            'Population': 'A population of your gating.',
+            'Parent': 'The population it is drawn on.',
+            'Cell type': 'The cell type of the library it is taken to be. Change it if it is wrong.',
+            'How': 'How the match was made: by name, by name and parent, or by hand.',
+        })
         self.tbl_cells.verticalHeader().setVisible(False)
         self.tbl_cells.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.tbl_cells.horizontalHeader().setStretchLastSection(True)
@@ -302,6 +329,8 @@ class EnrichmentTab(QWidget):
         frow = QHBoxLayout()
         frow.addWidget(QLabel("Show:"))
         self.cb_match_filter = block_wheel(QComboBox())
+        self.cb_match_filter.setToolTip(
+            'Show every row of the library, or only those that were not found in your data.')
         self.cb_match_filter.addItem("All rows", 'all')
         self.cb_match_filter.addItem("Rows that did not match", 'unmatched')
         self.cb_match_filter.currentIndexChanged.connect(self._fill_matches)
@@ -312,6 +341,16 @@ class EnrichmentTab(QWidget):
         self.tbl_matches.setHorizontalHeaderLabels(
             ["Immune state", "Cell type", "Kind", "Marker", "Direction", "Status", "Feature",
              "Detail"])
+        set_column_help(self.tbl_matches, {
+            'Immune state': 'The state this feature belongs to.',
+            'Cell type': 'The cell type it is measured in.',
+            'Kind': 'Whether it is an amount of cells or a marker.',
+            'Marker': 'The marker, if any.',
+            'Direction': 'UP or DOWN: which way it moves when the state is gained.',
+            'Status': 'Whether the feature was found in your data.',
+            'Feature': 'The feature of your data that was used.',
+            'Detail': 'Why it was not found, or how it was measured.',
+        })
         self.tbl_matches.verticalHeader().setVisible(False)
         self.tbl_matches.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.tbl_matches.horizontalHeader().setStretchLastSection(True)
@@ -320,6 +359,12 @@ class EnrichmentTab(QWidget):
         self.tbl_sets = QTableWidget(0, 4)
         self.tbl_sets.setHorizontalHeaderLabels(["Immune state", "Library rows", "Matched",
                                                  "Note"])
+        set_column_help(self.tbl_sets, {
+            'Immune state': 'Name of the state.',
+            'Library rows': 'Number of features that define it.',
+            'Matched': 'Number of those found in your data.',
+            'Note': 'Whether there are enough to test the state.',
+        })
         self.tbl_sets.verticalHeader().setVisible(False)
         self.tbl_sets.horizontalHeader().setStretchLastSection(True)
         tabs.addTab(self.tbl_sets, "States")
@@ -329,6 +374,9 @@ class EnrichmentTab(QWidget):
         layout = QVBoxLayout(page)
         form = QFormLayout()
         self.cb_metric = block_wheel(QComboBox())
+        self.cb_metric.setToolTip(
+            'How the features are ranked from the most increased to the most decreased: by p-value and direction,'
+            ' or by the moderated t statistic.')
         for key, text in METRIC_LABELS.items():
             self.cb_metric.addItem(text, key)
         self.cb_metric.currentIndexChanged.connect(self._on_run_settings_changed)
@@ -339,6 +387,8 @@ class EnrichmentTab(QWidget):
                                 "reach is about 2 / (permutations + 1).")
         self.sb_perm.valueChanged.connect(self._on_run_settings_changed)
         self.sb_seed = block_wheel(QSpinBox())
+        self.sb_seed.setToolTip(
+            'Number that decides how the group labels are shuffled. The same seed gives the same result.')
         self.sb_seed.setRange(0, 2_147_483_647)
         self.sb_seed.valueChanged.connect(self._on_run_settings_changed)
         self.sb_min_set = block_wheel(QSpinBox())
@@ -397,8 +447,10 @@ class EnrichmentTab(QWidget):
         layout.addWidget(self.lbl_estimate)
         row = QHBoxLayout()
         self.btn_run = QPushButton("Run enrichment")
+        self.btn_run.setToolTip('Test whether the features of each immune state move together between the groups.')
         self.btn_run.clicked.connect(self._on_run)
         self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setToolTip('Stop the run.')
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._on_cancel)
         row.addWidget(self.btn_run)
@@ -472,6 +524,7 @@ class EnrichmentTab(QWidget):
         note.setWordWrap(True)
         layout.addWidget(note)
         b = QPushButton("Write CSV files…")
+        b.setToolTip('Save the results as CSV files, which open in a spreadsheet, in a folder of your choice.')
         b.clicked.connect(self._on_export)
         layout.addWidget(b)
         self.lbl_export = QLabel("")

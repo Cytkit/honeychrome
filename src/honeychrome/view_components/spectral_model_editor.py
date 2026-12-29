@@ -177,6 +177,26 @@ class ListTableModel(QtCore.QAbstractTableModel):
         return None
 
     _COLUMN_TOOLTIPS = {
+        'label': 'Name of the fluorophore, as used for the unmixed channel. Type to change it.',
+        'antigen': 'The marker this fluorophore is on, shown with the label on plots. Type to change it.',
+        'control_type': (
+            'Single Stained Spectral Control: the spectrum comes from a sample of this experiment.\n'
+            'Single Stained Spectral Control from Library: the spectrum comes from the reference library.\n'
+            'Channel Assignment: the label is given to one detector channel, with no spectrum.'
+        ),
+        'particle_type': 'Whether the control sample is cells or beads.',
+        'gate_channel': (
+            'The detector where this fluorophore is brightest. The positive and negative events are chosen on it.'
+        ),
+        'sample_name': 'The single stained sample the spectrum is taken from.',
+        'gate_label': 'The gate that holds the stained (positive) events of the control. Adjust it in the Raw Data tab.',
+        'neg_gate_label': (
+            'The gate that holds the background (negative) events of the control. Adjust it in the Raw Data tab.'
+        ),
+        'use_cleaned': (
+            'Ticked: the spectrum from Clean Controls is used.\n'
+            'Not ticked: the spectrum from the gates is used. Available once the control has been cleaned.'
+        ),
         'universal_negative_name': (
             'The unstained sample used as the negative reference for this control.\n'
             'To add a sample here: right-click any sample in the Sample panel\n'
@@ -374,6 +394,7 @@ class SpectralControlsEditor(QFrame):
         self.model.dataEditedSignal.connect(self._on_update_control)
 
         self.filter_edit = QLineEdit()
+        self.filter_edit.setToolTip('Show only the rows that contain this text.')
         self.filter_edit.setPlaceholderText("Filter table...")
         self.filter_edit.textChanged.connect(self.proxy.setFilterFixedString)
 
@@ -382,10 +403,16 @@ class SpectralControlsEditor(QFrame):
         self.auto_generate_button.setToolTip('Loop through all single stained control samples (cells and beads, prioritising cells); \nautomatically each control with positive/negative gates in the relevant channel. \nAny previous controls will be cleared.')
 
         self.negatives_combo = QComboBox()
+        self.negatives_combo.setToolTip(
+            'Where the negative (background) signal of each control comes from: an unstained sample, or the '
+            'dimmest events of the control itself.')
         self.negatives_combo.addItems(['Using unstained negative', 'Using internal negatives'])
         self.negatives_combo.installEventFilter(WheelBlocker(self.negatives_combo))
         self.negatives_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.fluorescence_channel_filter_combo = QComboBox()
+        self.fluorescence_channel_filter_combo.setToolTip(
+            'Detector channels used for the spectra and the unmixing. Area channels only is usual. All '
+            'fluorescence channels also uses the others in the files, such as height.')
         self.fluorescence_channel_filter_combo.addItems(['Using area channels only', 'Using all fluorescence channels'])
         self.fluorescence_channel_filter_combo.installEventFilter(WheelBlocker(self.fluorescence_channel_filter_combo))
         self.fluorescence_channel_filter_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -434,12 +461,17 @@ class SpectralControlsEditor(QFrame):
         bulk_neg_layout.addWidget(QLabel("Set negative for all:"))
 
         self.bulk_particle_type_combo = QComboBox()
+        self.bulk_particle_type_combo.setToolTip(
+            'Whether to set the negative of the cell controls or of the bead controls.')
         self.bulk_particle_type_combo.addItems(["Cells", "Beads"])
         self.bulk_particle_type_combo.installEventFilter(WheelBlocker(self.bulk_particle_type_combo))
         self.bulk_particle_type_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         bulk_neg_layout.addWidget(self.bulk_particle_type_combo)
 
         self.bulk_negative_combo = QComboBox()
+        self.bulk_negative_combo.setToolTip(
+            'The unstained sample to use as the negative of all these controls. Right-click a sample in the '
+            'sample panel and choose "Mark as Unstained" to list it here.')
         self.bulk_negative_combo.installEventFilter(WheelBlocker(self.bulk_negative_combo))
         self.bulk_negative_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         # A cell unstained picked here is auto-generate's preference; with the Auto
@@ -463,9 +495,13 @@ class SpectralControlsEditor(QFrame):
         self.bulk_particle_type_combo.currentTextChanged.connect(self._refresh_bulk_negative_combo)
 
         self.add_row_btn = QPushButton(icon('plus'), "Add Control")
+        self.add_row_btn.setToolTip('Add an empty row, to define a control by hand.')
         self.select_all_btn = QPushButton("Select All")
+        self.select_all_btn.setToolTip('Select every row, so that the matrices and NxN plots below show every label.')
         self.select_none_btn = QPushButton("Select None")
+        self.select_none_btn.setToolTip('Clear the selection.')
         self.delete_btn = QPushButton("Delete Selected")
+        self.delete_btn.setToolTip('Remove the selected controls from the spectral model. The sample files are kept.')
 
         self.auto_generate_button.clicked.connect(self.auto_generate)
         self._negative_type_timer = QTimer()

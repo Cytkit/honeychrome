@@ -54,6 +54,8 @@ class ReportDialog(QDialog):
         layout.addWidget(QLabel('What went wrong, and what were you doing at the time?' if is_problem
                                 else 'What would you like Honeychrome to do?'))
         self.description = QPlainTextEdit()
+        self.description.setToolTip(
+            'Describe it in your own words. Leave out patient names and other confidential details.')
         self.description.setTabChangesFocus(True)
         self.description.textChanged.connect(self._update_send_button)
         layout.addWidget(self.description, stretch=2)
@@ -63,6 +65,7 @@ class ReportDialog(QDialog):
         self.where.setToolTip('The part of Honeychrome this is about. Edit it if it is wrong or names a sample.')
         form.addRow('Where:', self.where)
         self.email = QLineEdit()
+        self.email.setToolTip('Only used to reply to you. Leave it empty to send the report without a name.')
         self.email.setPlaceholderText('Optional: only if you would like a reply')
         self.email.textChanged.connect(self._update_send_button)
         form.addRow('Your email:', self.email)
@@ -87,6 +90,7 @@ class ReportDialog(QDialog):
 
         layout.addWidget(QLabel('Also sent:'))
         self.details = QPlainTextEdit()
+        self.details.setWhatsThis('Everything that is sent besides your description, so that you can check it first.')
         self.details.setReadOnly(True)
         self.details.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         layout.addWidget(self.details, stretch=1)
@@ -102,8 +106,10 @@ class ReportDialog(QDialog):
         self.copy_button.setToolTip('Copy the text of the report, for example to send it by email')
         self.copy_button.clicked.connect(self._copy)
         self.close_button = QPushButton('Cancel')
+        self.close_button.setToolTip('Close this window without sending anything.')
         self.close_button.clicked.connect(self.close)
         self.send_button = QPushButton('Send')
+        self.send_button.setToolTip('Send the report to the Honeychrome developers.')
         self.send_button.setDefault(True)
         self.send_button.clicked.connect(self._send)
         buttons.addWidget(self.copy_button)

@@ -141,10 +141,17 @@ class StatisticalComparisonWidget(QWidget):
         main_layout.addStretch(100)
 
         self.sample_set_combo = QComboBox()
+        self.sample_set_combo.setToolTip('The samples to compare: a flat list of samples, or folders as groups.')
         self.plot_type_combo = QComboBox()
+        self.plot_type_combo.setToolTip('The kind of chart to draw.')
         self.gate_combo = QComboBox()
+        self.gate_combo.setToolTip('The population (gate) to compare between the samples.')
         self.statistic_combo = QComboBox()
+        self.statistic_combo.setToolTip(
+            'What to measure: the size of the population, as a percentage or a number of events, or the intensity'
+            ' of a marker in it.')
         self.channel_combo = QComboBox()
+        self.channel_combo.setToolTip('The marker whose intensity is measured.')
         self.channel_combo.setMaxVisibleItems(100)
         self.channel_combo.setStyleSheet("""
             QComboBox { 
@@ -153,6 +160,7 @@ class StatisticalComparisonWidget(QWidget):
         """)
 
         self.create_button = QPushButton("Calculate!")
+        self.create_button.setToolTip('Calculate the statistic for every chosen sample and draw the chart.')
 
         # menu_layout = QHBoxLayout(menu)
         menu_layout = FlowLayout(menu)
@@ -402,10 +410,14 @@ class StatisticsPlotWidget(QWidget):
         self.canvas.setFixedSize(800, 600)
 
         self.delete_button = QPushButton('Delete')
+        self.delete_button.setToolTip('Remove this chart.')
         self.delete_button.clicked.connect(self.delete_plot)
         self.export_graphic_button = QPushButton('Export Graphic')
+        self.export_graphic_button.setToolTip('Save this chart as an image file.')
         self.export_graphic_button.clicked.connect(self.export_graphic)
         self.export_csv_button = QPushButton('Export CSV')
+        self.export_csv_button.setToolTip(
+            'Save the numbers behind this chart as a CSV file, which opens in a spreadsheet.')
         self.export_csv_button.clicked.connect(self.export_csv)
         buttons_layout = QVBoxLayout()
         buttons_layout.addWidget(plot_label)

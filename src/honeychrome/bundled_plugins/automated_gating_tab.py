@@ -128,6 +128,7 @@ from ag_widgets import (  # noqa: E402
 from honeychrome.view_components.side_tab_widget import SideTabWidget  # noqa: E402
 from honeychrome.view_components.figure_dock import FigureDock  # noqa: E402
 from honeychrome.view_components.focus_mode import mark_focus_chrome  # noqa: E402
+from honeychrome.view_components.help_notes import set_column_help
 
 log = ag_core.get_logger(__name__)
 
@@ -1088,8 +1089,10 @@ class RunTab(QWidget):
         sel_row = QHBoxLayout()
         sel_row.addWidget(QLabel("<b>Samples</b>"))
         b_all = QPushButton("Select all")
+        b_all.setToolTip('Tick every sample for gating.')
         b_all.clicked.connect(lambda: self._set_all(self.COL_RUN, True))
         b_none = QPushButton("Select none")
+        b_none.setToolTip('Untick every sample.')
         b_none.clicked.connect(lambda: self._set_all(self.COL_RUN, False))
         sel_row.addWidget(b_all)
         sel_row.addWidget(b_none)
@@ -1110,6 +1113,12 @@ class RunTab(QWidget):
 
         self.sample_table = QTableWidget(0, 4)
         self.sample_table.setHorizontalHeaderLabels(["Gate", "Validate", "Sample", "AF profiles"])
+        set_column_help(self.sample_table, {
+            'Gate': 'Tick the samples to gate.',
+            'Validate': 'Tick a few samples to see their gates one by one in the plots.',
+            'Sample': 'The sample.',
+            'AF profiles': 'The autofluorescence profiles the sample is unmixed with.',
+        })
         hh = self.sample_table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Interactive)
         hh.setStretchLastSection(False)
@@ -1129,6 +1138,9 @@ class RunTab(QWidget):
 
         run_row = QHBoxLayout()
         self.btn_run = QPushButton("Run Gating")
+        self.btn_run.setToolTip(
+            'Apply the model to the ticked samples, and record how many cells are in each population and how '
+            'bright they are for each marker.')
         self.btn_run.clicked.connect(self._on_run_clicked)
         guard_while_busy(self.controller, self.btn_run)
         self.btn_pause = QPushButton("Pause")
@@ -1231,6 +1243,9 @@ class RunTab(QWidget):
         opts.addWidget(self.sb_drift)
         opts.addWidget(QLabel("  When exceeded:"))
         self.cb_drift_action = block_wheel(QComboBox())
+        self.cb_drift_action.setToolTip(
+            'What to do when a recalculated boundary moves further than the limit: only flag the sample, or flag '
+            'it and use the boundary from the training data.')
         for key, text in DRIFT_ACTIONS.items():
             self.cb_drift_action.addItem(text, key)
         self.cb_drift_action.currentIndexChanged.connect(
@@ -1254,6 +1269,9 @@ class RunTab(QWidget):
         opts.addWidget(QLabel("  Set all:"))
         for mode in (ag_core.MODE_FIXED, ag_core.MODE_RECALCULATE):
             b = QPushButton(MODE_LABELS[mode])
+            b.setToolTip(
+                'Set every gate to this. Fixed: use the boundary from the training data on every sample. '
+                'Recalculate: find the boundary again on each sample.')
             b.clicked.connect(lambda _c=False, m=mode: self._set_all_modes(m))
             opts.addWidget(b)
         opts.addStretch()
@@ -1267,6 +1285,16 @@ class RunTab(QWidget):
         self.gate_tree = QTreeWidget()
         self.gate_tree.setColumnCount(6)
         self.gate_tree.setHeaderLabels(["Gate", "Type", "X axis", "Y axis", "Algorithm", "Application"])
+        set_column_help(self.gate_tree, {
+            'Gate': 'The gates of the model.',
+            'Type': 'Kind of gate.',
+            'X axis': 'Channel on the x axis.',
+            'Y axis': 'Channel on the y axis.',
+            'Algorithm': 'How the boundary is found.',
+            'Application': (
+                'Fixed: the boundary from the training data is used on every sample. Recalculate: it is found '
+                'again on each sample. Double-click a gate to switch.'),
+        })
         self.gate_tree.header().setSectionResizeMode(QHeaderView.Interactive)
         self.gate_tree.setColumnWidth(0, 220)
         self.gate_tree.setUniformRowHeights(True)
@@ -2446,6 +2474,7 @@ class ResultsTab(QWidget):
         cmp_row.setContentsMargins(0, 0, 0, 0)
         cmp_row.addWidget(QLabel("<b>Comparison:</b>"))
         self.cb_comparison = block_wheel(QComboBox())
+        self.cb_comparison.setToolTip('The two groups, or the trend, whose results the figures and tables show.')
         self.cb_comparison.currentIndexChanged.connect(self._on_comparison_changed)
         cmp_row.addWidget(self.cb_comparison, stretch=1)
         outer.addWidget(cmp_widget)
@@ -2485,6 +2514,13 @@ class ResultsTab(QWidget):
         gl = QVBoxLayout(gbox)
         self.groups_table = QTableWidget(0, 3)
         self.groups_table.setHorizontalHeaderLabels(["Group", "Sample-name pattern (regex)", "Colour"])
+        set_column_help(self.groups_table, {
+            'Group': 'Name of the group.',
+            'Sample-name pattern (regex)': (
+                'Text that the names of the samples in this group contain. Assign by pattern uses it. It can be a'
+                ' regular expression.'),
+            'Colour': 'Colour of the group in the figures. Double-click to change it.',
+        })
         groups_header = self.groups_table.horizontalHeader()
         groups_header.setSectionResizeMode(QHeaderView.Interactive)
         groups_header.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -2496,10 +2532,16 @@ class ResultsTab(QWidget):
         self.groups_table.cellDoubleClicked.connect(self._on_group_cell_double_clicked)
         gl.addWidget(self.groups_table)
         row = QHBoxLayout()
-        for text, slot in (("Add group", self._on_add_group), ("Remove group", self._on_remove_group),
-                           ("Assign by pattern", self._on_assign_by_pattern),
-                           ("Suggest groupings…", self._on_suggest_groupings)):
+        for text, slot, tip in (
+                ("Add group", self._on_add_group, "Add a group to compare."),
+                ("Remove group", self._on_remove_group,
+                 "Remove the selected group. Its samples become ungrouped."),
+                ("Assign by pattern", self._on_assign_by_pattern,
+                 "Put each sample in the first group whose pattern its name contains."),
+                ("Suggest groupings…", self._on_suggest_groupings,
+                 "Look for groups in the sample names, such as tissue or treatment, and choose which to use.")):
             b = QPushButton(text)
+            b.setToolTip(tip)
             b.clicked.connect(slot)
             row.addWidget(b)
         for text, step, tip in (("▲", -1, "Move the selected group up."),
@@ -2523,8 +2565,11 @@ class ResultsTab(QWidget):
         cl.addWidget(note)
         crow = QHBoxLayout()
         b_add = QPushButton("Add covariate…")
+        b_add.setToolTip(
+            'Add a column to the table below for a property of the samples, such as donor, age or batch.')
         b_add.clicked.connect(self._on_add_covariate)
         b_rm = QPushButton("Remove covariate…")
+        b_rm.setToolTip('Remove one of the covariate columns, with its values.')
         b_rm.clicked.connect(self._on_remove_covariate)
         crow.addWidget(b_add)
         crow.addWidget(b_rm)
@@ -2608,6 +2653,11 @@ class ResultsTab(QWidget):
             self.samples_table.setRowCount(0)
             self.samples_table.setColumnCount(len(headers))
             self.samples_table.setHorizontalHeaderLabels(headers)
+            set_column_help(self.samples_table, {
+                'Sample': 'The gated samples.',
+                'Group': 'The group the sample is in. Choose it here, or use Assign by pattern.',
+                'Flags': 'Problems found while gating, such as a gate that could not be calculated.',
+            })
             for r, key in enumerate(st.gated_samples()):
                 self.samples_table.insertRow(r)
                 name = _coloured_item(_sample_label(key))
@@ -3014,8 +3064,14 @@ class ResultsTab(QWidget):
         form.addRow("Test:", self.cb_test)
 
         self.chk_freq = QCheckBox("Population frequencies (log odds within parent)")
+        self.chk_freq.setToolTip('Test whether the share of cells in each population differs between the groups.')
         self.chk_counts = QCheckBox("Population counts")
+        self.chk_counts.setToolTip(
+            'Test whether the number of cells in each population, relative to a reference population, differs '
+            'between the groups. See Counts (advanced).')
         self.chk_markers = QCheckBox("Marker medians")
+        self.chk_markers.setToolTip(
+            'Test whether the brightness of each marker within each population differs between the groups.')
         self.chk_marker_pop_first = QCheckBox("Test marker medians population first")
         self.chk_marker_pop_first.setToolTip(
             "On: each population is first tested on all its markers together, and markers are "
@@ -3025,6 +3081,9 @@ class ResultsTab(QWidget):
             "markers otherwise do not change. Applied to the current results without running "
             "them again.")
         self.chk_stats_parent = QCheckBox("Use a population's stats parent where defined")
+        self.chk_stats_parent.setToolTip(
+            'Some populations have another parent set for statistics on the Hierarchy page, for example a share '
+            'of all T cells rather than of the gate just above. Ticked: use it.')
         self.chk_exclude_gating = QCheckBox("Leave out each population's gating markers")
         self.chk_exclude_gating.setToolTip(
             "A population's own gate and ancestor gates define it on those channels, "
@@ -3160,10 +3219,16 @@ class ResultsTab(QWidget):
         form.addRow(self.trend_box)
 
         self.cb_mode = block_wheel(QComboBox())
+        self.cb_mode.setToolTip('Compare every group with one reference group, or every pair of groups.')
         for key, text in CONTRAST_MODES.items():
             self.cb_mode.addItem(text, key)
         self.cb_reference = block_wheel(QComboBox())
+        self.cb_reference.setToolTip(
+            'The group the others are compared with, such as the healthy or untreated group.')
         self.cb_pairing = block_wheel(QComboBox())
+        self.cb_pairing.setToolTip(
+            'The covariate that says which samples belong together, such as donor. Groups are then compared '
+            'within each donor.')
         self.cb_pairing_mode = block_wheel(QComboBox())
         for text, key in (("Auto", 'auto'), ("Fixed (paired)", 'fixed'),
                           ("Random (repeated samples)", 'random')):
@@ -3182,6 +3247,9 @@ class ResultsTab(QWidget):
             "Auto: Random when every individual belongs to one group, Fixed "
             "otherwise.")
         self.list_adjust = QListWidget()
+        self.list_adjust.setToolTip(
+            'Tick covariates that could also change the results, such as age, sex or batch. Their effect is taken'
+            ' into account before the groups are compared.')
         self.list_adjust.setMaximumHeight(80)
         form.addRow("Comparisons:", self.cb_mode)
         form.addRow("Reference group:", self.cb_reference)
@@ -3190,6 +3258,9 @@ class ResultsTab(QWidget):
         form.addRow("Adjust for:", self.list_adjust)
 
         self.sb_pval = block_wheel(QDoubleSpinBox())
+        self.sb_pval.setToolTip(
+            'Results at or below this false discovery rate are called significant. 0.05 means that about 5% of '
+            'the results called are expected to be false.')
         self.sb_pval.setRange(0.0001, 1.0)
         self.sb_pval.setDecimals(4)
         self.sb_pval.setSingleStep(0.01)
@@ -3208,9 +3279,14 @@ class ResultsTab(QWidget):
         self.chk_treat.setToolTip("On: p-values test |effect| > threshold. "
                                   "Off: p-values test effect ≠ 0 and thresholds only filter.")
         self.cb_fdr = block_wheel(QComboBox())
+        self.cb_fdr.setToolTip(
+            'Many tests are done at once, so the p-values are corrected. Pooled over comparisons: all comparisons'
+            ' are corrected together. Within each comparison: each is corrected on its own.')
         for key, text in FDR_SCOPES.items():
             self.cb_fdr.addItem(text, key)
         self.chk_exclude_flagged = QCheckBox("Leave out flagged samples")
+        self.chk_exclude_flagged.setToolTip(
+            'Leave out the samples that gating marked with a problem, listed in the Flags column.')
         form.addRow("FDR ≤", self.sb_pval)
         form.addRow("Frequency / count threshold:", self.sb_fc)
         form.addRow("Marker threshold:", self.sb_marker)
@@ -3219,6 +3295,7 @@ class ResultsTab(QWidget):
         form.addRow(self.chk_exclude_flagged)
 
         self.btn_stats = QPushButton("Run Statistics")
+        self.btn_stats.setToolTip('Run the chosen tests on the gated samples.')
         self.btn_stats.clicked.connect(self._on_run_stats)
         form.addRow(self.btn_stats)
         self.lbl_stats = QLabel("")
@@ -4502,12 +4579,19 @@ class ResultsTab(QWidget):
         pbox = QGroupBox("Sample PCA")
         pl = QHBoxLayout(pbox)
         self.chk_pca_freq = QCheckBox("Frequencies")
+        self.chk_pca_freq.setToolTip('Use the share of cells in each population.')
         self.chk_pca_counts = QCheckBox("Counts")
+        self.chk_pca_counts.setToolTip('Use the number of cells in each population.')
         self.chk_pca_markers = QCheckBox("Marker medians")
+        self.chk_pca_markers.setToolTip(
+            'Use the brightness of each marker in each population. This adds many more features.')
         self.sb_pca_loadings = block_wheel(QSpinBox())
         self.sb_pca_loadings.setRange(1, 50)
         self.sb_pca_loadings.setToolTip("Number of loadings (arrows) shown: the longest.")
         self.btn_pca = QPushButton("Show Sample PCA")
+        self.btn_pca.setToolTip(
+            'Plot every sample as one point, so that samples with similar cells sit close together. A quick way '
+            'to see groups, batches and outliers.')
         self.btn_pca.clicked.connect(self._on_show_pca)
         for w in (self.chk_pca_freq, self.chk_pca_counts, self.chk_pca_markers):
             pl.addWidget(w)
@@ -4529,13 +4613,22 @@ class ResultsTab(QWidget):
         drow = QHBoxLayout()
         drow.addWidget(QLabel("Comparison:"))
         self.cb_pred_comparison = block_wheel(QComboBox())
+        self.cb_pred_comparison.setToolTip('The two groups to tell apart.')
         drow.addWidget(self.cb_pred_comparison, stretch=1)
         dl.addLayout(drow)
         orow = QHBoxLayout()
         self.chk_pred_freq = QCheckBox("Frequencies")
+        self.chk_pred_freq.setToolTip('Use the share of cells in each population.')
         self.chk_pred_markers = QCheckBox("Marker medians")
+        self.chk_pred_markers.setToolTip(
+            'Use the brightness of each marker in each population. This adds many more features.')
         self.chk_pred_lasso = QCheckBox("Lasso")
+        self.chk_pred_lasso.setToolTip(
+            'Lasso: a model that picks a few features and adds them up. Easy to interpret.')
         self.chk_pred_forest = QCheckBox("Random forest")
+        self.chk_pred_forest.setToolTip(
+            'Random forest: many decision trees that vote. It can use combinations of features that the lasso '
+            'misses.')
         self.sb_pred_repeats = block_wheel(QSpinBox())
         self.sb_pred_repeats.setRange(1, 50)
         self.sb_pred_repeats.setToolTip("Repeats of the outer cross-validation.")
@@ -4553,6 +4646,9 @@ class ResultsTab(QWidget):
             "samples alone. No effect without a pairing variable.")
         orow.addWidget(self.chk_pred_donors)
         self.btn_pred = QPushButton("Run Predictive Analysis")
+        self.btn_pred.setToolTip(
+            'Find out how well the groups can be told apart, and by which features. It is always judged on '
+            'samples the model has not seen.')
         self.btn_pred.clicked.connect(self._on_run_predictive)
         orow.addWidget(self.btn_pred)
         orow.addStretch()
@@ -4588,7 +4684,10 @@ class ResultsTab(QWidget):
         al.addLayout(arow)
         aorow = QHBoxLayout()
         self.chk_age_freq = QCheckBox("Frequencies")
+        self.chk_age_freq.setToolTip('Use the share of cells in each population.')
         self.chk_age_markers = QCheckBox("Marker medians")
+        self.chk_age_markers.setToolTip(
+            'Use the brightness of each marker in each population. This adds many more features.')
         self.chk_age_others = QCheckBox("Predict the other groups")
         self.chk_age_others.setToolTip(
             "After fitting on the chosen group, predict every sample of the other groups, "
@@ -4611,6 +4710,9 @@ class ResultsTab(QWidget):
         aorow.addWidget(QLabel("Chance shuffles:"))
         aorow.addWidget(self.sb_age_perm)
         self.btn_age = QPushButton("Run Immune Age Model")
+        self.btn_age.setToolTip(
+            'Find out how well the cells of a sample predict the trend variable, such as age. Run a trend test '
+            'first.')
         self.btn_age.clicked.connect(self._on_run_age_model)
         aorow.addWidget(self.btn_age)
         aorow.addStretch()
@@ -5056,6 +5158,9 @@ class ResultsTab(QWidget):
         self.pop_filter.changed.connect(self._on_pop_filter_changed)
         ll.addWidget(self.pop_filter)
         self.pop_list = QListWidget()
+        self.pop_list.setWhatsThis(
+            'The populations. A star marks those with a significant difference. Click one to see its gates and '
+            'its values in each group.')
         self.pop_list.currentItemChanged.connect(lambda cur, _prev: self._draw_population(cur))
         ll.addWidget(self.pop_list)
         self.lbl_pop_count = QLabel("")
@@ -5098,6 +5203,7 @@ class ResultsTab(QWidget):
         self.btn_pop_composition.setVisible(False)
         head.addWidget(self.btn_pop_composition)
         self.btn_pop_window = QPushButton("⤢ Open in window")
+        self.btn_pop_window.setToolTip('Open these plots in their own window.')
         self.btn_pop_window.clicked.connect(
             lambda: self._shown_population and self._population_window(self._shown_population))
         head.addWidget(self.btn_pop_window)
@@ -5538,12 +5644,14 @@ class ResultsTab(QWidget):
         row.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         layout.addWidget(host, stretch=1)
         chk = QCheckBox("Include in report")
+        chk.setToolTip('Add this population to the report.')
         chk.setChecked(pop_key in self.state.report_populations)
         chk.toggled.connect(lambda on, k=pop_key: self._set_report_population(k, bool(on)))
         footer = QHBoxLayout()
         footer.addWidget(chk)
         footer.addStretch()
         save = QPushButton("Save image…")
+        save.setToolTip('Save these plots as an image file.')
         save.clicked.connect(lambda _c=False, k=pop_key: self._save_population_image(k))
         footer.addWidget(save)
         layout.addLayout(footer)
@@ -5647,17 +5755,22 @@ class ResultsTab(QWidget):
         for text, on in (("All", True), ("None", False)):
             b = QPushButton(text)
             b.setFixedWidth(60)
+            b.setToolTip('Tick every item for the report.' if on else 'Untick every item.')
             b.clicked.connect(lambda _c=False, v=on: self._set_report_checks(v))
             row.addWidget(b)
         b_refresh = QPushButton("Refresh Items")
+        b_refresh.setToolTip('Update the list with the figures and tables made since it was last filled.')
         b_refresh.clicked.connect(self._populate_report_items)
         row.addWidget(b_refresh)
         row.addStretch()
         layout.addLayout(row)
         self.report_list = QListWidget()
+        self.report_list.setWhatsThis('Tick the figures and tables to put in the report.')
         self.report_list.setSelectionMode(QAbstractItemView.NoSelection)
         layout.addWidget(self.report_list, stretch=1)
         self.btn_report = QPushButton("Generate Report")
+        self.btn_report.setToolTip(
+            'Write the ticked items to a folder in Automated_Gating_Reports: tables, images and one PDF.')
         self.btn_report.clicked.connect(self._on_generate_report)
         layout.addWidget(self.btn_report)
         self.lbl_export = QLabel("")

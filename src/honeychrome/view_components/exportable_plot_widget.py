@@ -36,8 +36,10 @@ class ExportablePlotWidget(QWidget):
         self.canvas.setFixedSize(800, 600)
 
         self.delete_button = QPushButton('Delete')
+        self.delete_button.setToolTip('Remove this figure.')
         self.delete_button.clicked.connect(self.delete_plot)
         self.export_graphic_button = QPushButton('Export Graphic')
+        self.export_graphic_button.setToolTip('Save this figure as an image file.')
         self.export_graphic_button.clicked.connect(self.export_graphic)
         buttons_layout = QVBoxLayout()
         buttons_layout.addWidget(self.plot_label)

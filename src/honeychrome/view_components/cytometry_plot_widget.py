@@ -120,6 +120,12 @@ class CytometryPlotWidget(QFrame):
             self.bus.refreshCustomRois.connect(self.refresh_custom_rois)
             self.bus.gateRenamed.connect(self.on_gate_renamed)
 
+        self.setWhatsThis(
+            'A plot of the selected sample. Click an axis title to change the channel, and the plot title to change '
+            'the population shown (the source gate). Right-click an axis for a linear, log or logicle scale; drag an '
+            'axis to change its range. Double-click the plot to open it in its own window. Click the plot to select '
+            'it, then use the toolbar to draw a gate.')
+
         # Create main layout
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)

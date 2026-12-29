@@ -285,6 +285,7 @@ class FilterBar(QWidget):
         outer = QVBoxLayout(self) if vertical else QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.search = QLineEdit()
+        self.search.setToolTip('Show only the entries that contain this text. Clear it to show them all.')
         self.search.setPlaceholderText(placeholder)
         self.search.setClearButtonEnabled(True)
         outer.addWidget(self.search, stretch=1)
@@ -293,6 +294,7 @@ class FilterBar(QWidget):
             row = QHBoxLayout()
             row.addWidget(QLabel("Show:"))
             self.combo = block_wheel(QComboBox())
+            self.combo.setToolTip('Show only some kinds of entry.')
             for key, label in modes:
                 self.combo.addItem(label, key)
             row.addWidget(self.combo, stretch=1)

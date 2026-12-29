@@ -8,13 +8,15 @@ import shiboken6
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import (QApplication, QFormLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QSpinBox,
-                               QTabWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QListWidget, QMenu,
+                               QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+                               QWidget)
 
 from honeychrome.controller_components.user_report import CHANGE_REQUEST, PROBLEM, ReportError
 from honeychrome.view_components import report_dialog
 from honeychrome.view_components.context_help import (MENU_TITLE, ClickContext, HelpAndFeedback, HelpDialog,
                                                       docs_url_for, page_help_of, tooltip_of)
+from honeychrome.view_components.help_notes import column_help, page_help, set_column_help, set_page_help
 from honeychrome.view_components.help_toggle_widget import HelpToggleWidget
 from honeychrome.view_components.report_dialog import ReportDialog
 
@@ -180,6 +182,79 @@ def test_help_dialog_shows_tooltip_page_help_and_docs(page, qtbot):
     text = dialog.browser.toPlainText()
     assert 'greyed out' in text and 'Needs a sample' in text and 'Help for the first page' in text
     assert 'plots-and-gating/plots-and-gates/' in dialog.browser.toHtml()
+
+
+def test_page_that_keeps_its_layout_in_an_attribute_named_layout(qtbot):
+    panel = QWidget()
+    panel.layout = QVBoxLayout(panel)
+    spin = QSpinBox()
+    panel.layout.addWidget(QLabel('Level:'))
+    panel.layout.addWidget(spin)
+    qtbot.addWidget(panel)
+    assert ClickContext(spin).where == 'Level'
+
+
+def test_label_shows_the_help_of_the_control_it_names(page):
+    page.spin.setToolTip('Share of false positives')
+    label = next(w for w in page.findChildren(QLabel) if w.text() == 'FDR threshold:')
+    assert tooltip_of(label) == 'Share of false positives'
+
+
+def test_list_text_shows_only_on_right_click(qtbot):
+    samples = QListWidget()
+    samples.setWhatsThis('The samples')
+    qtbot.addWidget(samples)
+    assert samples.toolTip() == '' and tooltip_of(samples.viewport()) == 'The samples'
+
+
+def test_help_set_on_a_page_without_a_help_button(page):
+    set_page_help(page.widget(1), '<p>Set directly</p>')
+    assert page_help(page.widget(1)) == '<p>Set directly</p>'
+    page.setCurrentIndex(1)
+    assert page_help_of(page.field) == '<p>Set directly</p>'
+
+
+def test_tab_shows_the_help_of_the_page_it_opens(page, qtbot):
+    bar = page.tabBar()
+    context = ClickContext(bar, bar.mapToGlobal(bar.tabRect(1).center()))
+    dialog = HelpDialog(context, parent=page)
+    qtbot.addWidget(dialog)
+    assert page.currentIndex() == 0 and 'second page' in dialog.browser.toPlainText()
+
+
+def test_column_help_reaches_headings_cells_and_controls_in_cells(qtbot):
+    table = QTableWidget(1, 2)
+    table.setHorizontalHeaderLabels(['Gain', 'Extra'])
+    set_column_help(table, {'Gain': 'Detector voltage', 'Not a column': 'Unused'})
+    spin = QSpinBox()
+    table.setCellWidget(0, 0, spin)
+    table.setItem(0, 1, QTableWidgetItem('x'))
+    qtbot.addWidget(table)
+    table.show()
+    qtbot.waitExposed(table)
+    header = table.horizontalHeader().viewport()
+    heading = QPoint(table.horizontalHeader().sectionViewportPosition(0) + 5, 5)
+    assert column_help(table, 0) == 'Detector voltage' and column_help(table, 1) == ''
+    assert tooltip_of(header, header.mapToGlobal(heading)) == 'Detector voltage'
+    assert tooltip_of(spin, spin.mapToGlobal(spin.rect().center())) == 'Detector voltage'
+    cell = table.visualItemRect(table.item(0, 1)).center()
+    assert tooltip_of(table.viewport(), table.viewport().mapToGlobal(cell)) == ''
+
+
+def test_column_help_survives_new_headings(qtbot):
+    table = QTableWidget(0, 1)
+    table.setHorizontalHeaderLabels(['Group'])
+    set_column_help(table, {'Group': 'The group'})
+    table.setColumnCount(2)
+    table.setHorizontalHeaderLabels(['Sample', 'Group'])
+    qtbot.addWidget(table)
+    assert column_help(table, 1) == 'The group' and column_help(table, 0) == ''
+
+
+def test_standard_buttons_are_explained(qtbot):
+    box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+    qtbot.addWidget(box)
+    assert 'without applying' in tooltip_of(box.button(QDialogButtonBox.StandardButton.Cancel))
 
 
 def test_docs_page_of_the_innermost_page():
