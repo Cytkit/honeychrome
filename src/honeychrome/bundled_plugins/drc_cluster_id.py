@@ -70,6 +70,7 @@ import pandas as pd
 from honeychrome.controller_components import cell_type_panel
 
 import ag_core
+from ag_cell_types import ANY_TISSUE, offered_in, tissue_of_notes
 import drc_pipeline
 import drc_run_align
 import drc_run_archive
@@ -1390,6 +1391,7 @@ def load_cell_type_database(path: Path | str | None = None) -> list[dict]:
                 'species': (r.get('species') or '').strip(),
                 'positive': pos,
                 'negative': neg,
+                'tissue': tissue_of_notes(r.get('notes')),
             })
     log.info("loaded cell-type database: %d entries from %s", len(rows), path)
     if path == Path(__file__).parent / 'drc_cell_type_database.csv':
@@ -1419,6 +1421,26 @@ def filter_cell_type_db_by_species(cell_type_db: list[dict],
         len(filtered), len(cell_type_db), species,
     )
     return filtered
+
+
+def filter_cell_type_db_by_tissue(cell_type_db: list[dict], tissue: str | None) -> list[dict]:
+    """
+    Leave out the entries that live in another tissue than *tissue*
+    ('Brain', 'Liver', and so on; 'Blood' leaves out every tissue-resident
+    cell). Entries without a tissue of their own stay. None or '' returns
+    cell_type_db unchanged.
+    """
+    if not tissue:
+        return cell_type_db
+    filtered = [e for e in cell_type_db if offered_in(e.get('tissue') or '', tissue)]
+    log.info("filter_cell_type_db_by_tissue: %d/%d entries kept for tissue=%r",
+             len(filtered), len(cell_type_db), tissue)
+    return filtered
+
+
+def database_tissues() -> list[str]:
+    """Tissues that some entries of the bundled database live in."""
+    return sorted({e['tissue'] for e in load_cell_type_database()} - {'', ANY_TISSUE})
 
 
 # ---------------------------------------------------------------------------
@@ -1626,6 +1648,7 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
                                     pos_evidence_floor: float = 0.0,
                                     cell_type_db_path: Path | str | None = None,
                                     species: str | None = None,
+                                    tissue: str | None = None,
                                     progress_callback=None,
                                     af_state=None,
                                     unstained_af_states: dict | None = None,
@@ -1658,6 +1681,9 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
     filter_cell_type_db_by_species) -- has NO effect on MEM Label, which
     is purely descriptive of the data and species-agnostic. None scores
     against the whole database, human and mouse entries both.
+
+    tissue: tissue of the samples, or None. Leaves out the cell types that
+    live only in another tissue (see filter_cell_type_db_by_tissue).
 
     min_score, pos_evidence_floor: forwarded to score_cell_types -- see
     its docstring.
@@ -1795,6 +1821,7 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
     channel_marker_map, unmatched_markers = build_channel_marker_map(controller, channels)
     cell_type_db = load_cell_type_database(cell_type_db_path)
     cell_type_db = filter_cell_type_db_by_species(cell_type_db, species)
+    cell_type_db = filter_cell_type_db_by_tissue(cell_type_db, tissue)
     if progress_callback is not None:
         progress_callback(2 * n_samples + 4)
 

@@ -318,8 +318,8 @@ on the Configuration tab first if there is none.</li>
 <li>On the <b>Marker Summary</b> sub-tab, click <b>Recompute Marker
 Summary</b> for a heatmap of each cluster's median expression and a
 ridgeline of each marker.</li>
-<li>On the <b>Annotation</b> sub-tab, choose the species and click
-<b>Compute Cluster ID Suggestions</b>.</li>
+<li>On the <b>Annotation</b> sub-tab, choose the species, and the
+tissue if you like, and click <b>Compute Cluster ID Suggestions</b>.</li>
 <li>Click <b>Adopt All MEM Labels</b>, or type names into the <b>Cluster
 Labels</b> table yourself.</li>
 <li>Check doubtful clusters with <b>Per-Marker Violin Plots</b>: select
@@ -360,6 +360,9 @@ ScType [2]. This is a <b>biological claim</b>, not a computed statistic:
 treat it as a starting suggestion and check it against your panel and
 biology.
 <ul>
+<li><b>Tissue</b> leaves out cells that live only in another tissue. With
+<i>Blood</i>, for example, no monocyte cluster is called Microglia or
+Kupffer cell. <i>Any</i> compares with every cell type of the species.</li>
 <li>If the panel lacks the markers that tell two cell types apart, the
 suggestion cannot tell them apart either.</li>
 <li>Uncorrected autofluorescence, unmixing errors and under-clustering

@@ -250,12 +250,14 @@ populations in a fixed panel. To discover populations you do not know in
 advance, use clustering instead [1, 3].</p>
 <h4>What to do here</h4>
 <ol>
-<li>Bring in a gating strategy in one of three ways:
+<li>Bring in a gating strategy in one of four ways:
 <ul>
 <li><b>Import from Unmixed Data</b>: the gates drawn on the Unmixed Data
 plots.</li>
 <li><b>Import FlowJo…</b>: a FlowJo workspace (.wsp) or template
 (.wspt).</li>
+<li><b>From marker names</b>: no drawn gates at all. Tick the cell types
+you want and the gates are made from the markers of your panel.</li>
 <li><b>Load saved model…</b>: a model trained before, in this experiment or
 another.</li>
 </ul></li>
@@ -272,6 +274,32 @@ that can be calculated, and convert it.</li>
 <li>Every gate is listed under the parent you expect.</li>
 <li>The X and Y columns show the markers you expect.</li>
 <li>No gate is marked ⚠ Overlap (a population defined twice).</li>
+</ul>
+
+<h4>Details: gates from marker names</h4>
+<ul>
+<li>The antigens in the Spectral Model say which markers are stained. The
+cell type database says which markers define a cell type: T cells are CD3+
+CD19−, CD8 T cells are the CD8+ CD4− of them. The populations on the way to
+the ones you tick are added by themselves.</li>
+<li><b>Take names from FlowJo</b> uses only the population names of a
+workspace. Its drawn gates are left out, which helps when they were drawn
+for other samples or another instrument.</li>
+<li>How each threshold is found depends on what is expected of the marker. A
+marker that splits a population into two clear groups gets a threshold
+between them. A marker on few cells gets one at the edge of the negative
+cells.</li>
+<li>In training, each threshold is checked against how the cells really lie:
+two groups, one group, or a group with a shoulder. It is adapted where this
+differs from what was expected.</li>
+<li>Plasmablasts and mouse microglia get an elliptical outline when the
+cells form a group of their own, because straight thresholds cut them
+badly.</li>
+<li>A population of one tissue, such as microglia, is gated only in samples
+whose names mention that tissue, or no tissue at all.</li>
+<li>Look through the gates after training as you would look through a
+colleague's. Expected expression comes from typical human and mouse
+samples, and yours may differ.</li>
 </ul>
 
 <h4>Details: importing from the main plots</h4>
@@ -525,17 +553,53 @@ kept. The algorithm's tooltip gives the reason.</p>
 <i>mixture</i>; a histogram gate uses the counts recorded at import
 (<i>mixture</i> when more than 25% of the parent is positive, else
 <i>tail</i>).</li>
-<li>Every threshold axis is tried with <i>tail</i> and with a
-two-component <i>mixture</i>, and each is scored by how well its threshold
-reproduces the shapes as drawn (the share of events the calculated and the
-drawn populations have in common). <i>Tail</i> is the default: an axis takes
-a <i>mixture</i> only when the mixture agrees at least 0.05 better. The
-algorithm's tooltip gives both scores.</li>
-<li>When sibling gates draw two distinct edges on the same channel (a
-positive gate and a brighter gate above it), the gate with the lower edge
-is also tried with a three-component <i>mixture</i> cut between the lower
-two components, the gate with the upper edge cut between the upper
-two.</li>
+<li><b>Candidates.</b> Every threshold axis is tried with <i>tail</i>,
+<i>blend</i> and a two-component <i>mixture</i>. Each is scored by how well its
+threshold reproduces the shapes as drawn: for each population, the cells in
+both the drawn and the calculated gate, divided by the larger of the two, and
+the mean of these over the populations (1 is a perfect match). <i>Tail</i> is
+the default. An axis takes another algorithm only when that agrees at least
+0.05 better, so that small chance differences do not decide. Scores are
+calculated on at most 10,000 cells of the parent; training uses them all.</li>
+<li><b>Outliers below the negatives.</b> A few cells far below zero widen the
+negatives as <i>tail</i> sees them and push its threshold up.
+<i>Robust_tail</i> becomes the default where <i>tail</i> lies more than three
+times as far above the negatives' peak as <i>robust_tail</i> does.</li>
+<li><b>Mostly positive populations.</b> When more than 40% of the parent is
+drawn positive (CD3 on lymphocytes, for example), few negative cells are left
+to place the threshold, and <i>tail</i> can take the positive cells for the
+negatives. The gate is then also tried with <i>replicate</i>: a
+<i>mixture</i> on up to four populations above it, no further up than the
+anchor, in which at most 80% of the cells are positive. The nearest one is the
+default. Another algorithm has to agree 0.05 better, or 0.10 better where at
+most half of that population is positive. Gates drawn at the same place use
+the same population. Where the marker is known to be on most cells of the
+type, <i>tail</i> is not tried.</li>
+<li><b>Three brightness levels.</b> A three-component <i>mixture</i> (cut
+between the lower two or the upper two) is tried where the marker is known to
+have a dim and a bright population (CD56 on NK cells), or where sibling gates
+draw two distinct edges on the same channel. It is tried only if the cut stays
+within 0.1 of the axis when it is calculated on a different number of
+cells.</li>
+<li><b>Rare populations.</b> A marker of a two-marker gate drawn on less than
+10% of the parent is not tried with a two-component <i>mixture</i>, which
+needs a positive population of its own.</li>
+<li><b>Memory cells.</b> For CD4 T cells, the threshold of CCR7 or CD62L
+against CD45RA or CD45RO is calculated on the memory cells: nearly all naive
+cells are positive and hide the negative ones.</li>
+<li><b>Slopes.</b> A gate drawn on two markers is proposed with sloped
+thresholds that follow the negatives along the other marker, because spillover
+spread raises the negatives where the other marker is bright. An axis stays
+straight when a straight threshold agrees at least 0.10 better, and for pairs
+where the marker itself changes along the other (IgD and CD27, CD38 and CD24,
+CD21 and CD27).</li>
+<li><b>Fixed rules.</b> FOXP3 against CD127, CD56 against CD16 on NK cells,
+CD3 against CD27 on B cells and CD123 against CD45 get a threshold calculated
+separately on the cells negative and positive for the second marker, joined by
+a slope. CD123 against CD45 converts to a <i>1dsep</i> gate on CD123.</li>
+<li>The cell types come from the names of the populations and the markers from
+the antigens in the spectral model. Without them the rules above that depend
+on known expression are skipped.</li>
 <li><b>1dsep</b> with less than 5% of the parent below zero and more than
 40% drawn positive: the parent's own events cannot place the threshold, so
 it is <i>replicate</i>d from the anchor population. A red line then asks
@@ -562,7 +626,9 @@ the events in each shape's band on the other parameter converts to
 <i>1dsep</i> on the other parameter (for example a CD3 rectangle spanning
 the whole CD20 range). Edges that leave out more, such as a side scatter
 edge that keeps lymphocytes out of a granulocyte gate, keep the gate
-<i>2dsep</i>.</li>
+<i>2dsep</i>. For a single shape only the edge towards the other cells counts,
+unless both edges leave out more than 5% of the parent. A single shape over
+three quadrants stays <i>2dsep</i>.</li>
 <li>A 2dsep gate with one population on a whole side of one parameter and
 one population in each quadrant of the other side is <b>split</b> into
 sequential 1dsep gates when converted: that parameter first (its other side
@@ -696,6 +762,9 @@ your experiment. Controls are hidden unless <b>Show controls</b> is
 ticked.</li>
 <li>Set <b>Events per sample</b>. Each sample gives the same number of
 events, so a large file cannot dominate. <i>All</i> uses every event.</li>
+<li>Choose the checks (optional). <b>Backgate thresholds</b> moves thresholds
+that cut into the populations below them. <b>Check stability</b> marks gates
+that change with the samples used.</li>
 <li>Click <b>Calculate Gates</b>.</li>
 <li>Open <b>Gate boundaries</b> and look through the tiles, with the
 hierarchy on their left. To move a boundary, click a tile's
@@ -726,6 +795,22 @@ Transforms page's scales.</li>
 first three levels to begin with. Expand a population to show the gates
 drawn on it, or select it to jump to them. Threshold lines take the colour
 of their algorithm.</li>
+<li><b>Backgating</b> finds each population again without the marker of the
+gate being checked, and looks at where its cells lie on that marker. When
+the threshold loses more than 3% of them, it moves to the far edge of the
+population, but not into other cells, and the gates are calculated again. A
+move is at most 0.3 of the plot's width (0.15 for viability and CD45). It is
+kept as the gate's threshold shift, so new samples get it too. It is ticked
+by itself for gates made from marker names.</li>
+<li><b>Check stability</b> splits the training samples into two halves, up
+to ten times, and calculates every gate on each half. The two versions are
+applied to the same cells. A gate is marked when the cells they agree on
+fall below half (F-measure under 0.5) in any split. More training samples,
+or samples more alike, usually help.</li>
+<li>A <b>⚠</b> on a tile asks for a second look and changes nothing. Besides
+unstable gates it marks thresholds with fewer than 1 in 1,000 cells on one
+side: the marker may be absent, or the threshold may have missed its
+population. Hover over the tile's name to read why.</li>
 <li>A gate whose parent population has too few events is reported in the
 status line, and the gates below it are skipped.</li>
 <li>The tree's search box and <b>Show</b> work as on the Import/Setup

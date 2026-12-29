@@ -20,14 +20,21 @@ from, and deleting, copying and pasting gates and branches.
 
 from __future__ import annotations
 
+import functools
+import itertools
 import json
 import re
 from collections import Counter
 from copy import deepcopy
+from dataclasses import dataclass
 
 import numpy as np
 
 import ag_core
+import ag_expression
+from ag_cell_types import HUMAN, GatingDatabase, detect_species, gating_database, plain_marker
+
+log = ag_core.get_logger('review')
 
 __all__ = [
     'ROOT', 'ABS_TOLERANCE', 'REL_TOLERANCE',
@@ -48,7 +55,9 @@ __all__ = [
     'CENTRED_BELOW_ZERO', 'SPANS_ZERO_BELOW', 'REPLICATE_POSITIVE', 'SEPARATES_MIN',
     'FIT_ALGORITHMS', 'FIT_CANDIDATES', 'FIT_LABELS', 'axis_cuts', 'separating_axis_dropped',
     'without_axis',
-    'default_reference', 'split_steps', 'conversion_evidence', 'evidence_axes',
+    'default_reference', 'split_steps', 'conversion_evidence', 'ConversionEvidence', 'evidence_key',
+    'gates_drawn_alike', 'evidence_axes',
+    'CellTypes', 'cell_types', 'ConversionEvidence', 'evidence_key',
     'reference_algorithm', 'proposed_definition', 'apply_conversion', 'default_source_axes',
     'SLOPED_EDGE_MIN', 'SLOPED_EDGE_MONOTONE', 'sloped_edge_channels', 'diagonal_axis_dropped',
     'RARE_POSITIVE_FRACTION',
@@ -82,7 +91,7 @@ OVERLAP_SAME_AS_ANCESTOR = 0.9
 # direction (Spearman correlation of its position with the other channel at
 # least SLOPED_EDGE_MONOTONE in size, which an ellipse's rounded edge is not).
 SLOPED_EDGE_MIN = 0.05
-SLOPED_EDGE_MONOTONE = 0.8
+SLOPED_EDGE_MONOTONE = 0.6
 _SLOPED_EDGE_ROWS = 25
 # A sloped threshold is proposed with the rare-population negatives
 # (ag_core.SLOPE_NEGATIVES_RARE) when the shapes as drawn hold less than
@@ -560,11 +569,14 @@ def convert_threshold_regions(populations: dict, old_type: str, old_x, old_y,
 # Conversion proposals from the review events
 # ---------------------------------------------------------------------------
 
-# Threshold axes, from the review events: tail and a 2-component mixture
-# are scored on every axis by how well their thresholds reproduce the
-# shapes as drawn; tail is the default and an axis takes a mixture only
-# when it agrees at least MIXTURE_MARGIN better (see evidence_axes).
+# Threshold axes, from the review events: the candidates of FIT_CANDIDATES
+# are scored on every axis by how well their thresholds reproduce the shapes
+# as drawn. The default is the threshold from a population above where that
+# is a candidate, else tail; another candidate has to agree at least
+# MIXTURE_MARGIN better, or UPSTREAM_MARGIN better where at most half of the
+# population above carries the marker (see evidence_axes).
 MIXTURE_MARGIN = 0.05
+UPSTREAM_MARGIN = 0.10
 # Without a fit, per axis: this much of the parent below raw zero gives
 # tail, a cleanly separated 2-component fit (Ashman's D at least
 # BIMODAL_ASHMAN_D) mixture, otherwise the 25% rule.
@@ -574,32 +586,92 @@ BIMODAL_ASHMAN_D = 2.0
 # more than REPLICATE_POSITIVE drawn positive: replicate (from the anchor).
 SPANS_ZERO_BELOW = 0.05
 REPLICATE_POSITIVE = 0.40
-# A single drawn shape's axis whose edges leave out at most this share of
-# the parent's events within the shape's band on the other axis separates
+# A marker that more than UPSTREAM_FROM of the parent is drawn positive for
+# leaves too few negative cells there to find the threshold. Candidates are
+# then mixtures on the nearest UPSTREAM_LEVELS populations above that at most
+# UPSTREAM_POSITIVE of the cells carry the marker in (see upstream_references).
+UPSTREAM_FROM = 0.40
+UPSTREAM_POSITIVE = 0.80
+UPSTREAM_LEVELS = 4
+MOSTLY_POSITIVE = 0.50
+# A marker of a 2dsep gate drawn positive on less than this share of the
+# parent has too few positive cells for a 2-component mixture.
+LOW_POSITIVE = 0.10
+# A two-marker gate's thresholds are sloped unless straight ones agree this
+# much better with the shapes as drawn.
+STRAIGHT_MARGIN = 0.10
+# Outliers below the negatives count when they put tail more than this many
+# times as far above the negatives' peak as robust_tail.
+OUTLIER_RATIO = 3.0
+# A drawn shape's axis whose edges leave out at most this share of the
+# parent's events within the shape's band on the other axis separates
 # nothing: the gate converts to 1dsep on the other axis. A scatter shape's
 # edge leaving out more than this cuts there (see scatter_threshold).
 SEPARATES_MIN = 0.01
-FIT_ALGORITHMS = ('tail', 'mixture')
+# On an axis of a single shape only the edge on the side of its region
+# counts, unless both edges leave out more than this share of the parent.
+SEPARATES_BOTH = 0.05
+FIT_ALGORITHMS = ('tail', 'robust_tail', 'blend', 'mixture', ag_core.ALGORITHM_REPLICATE)
+UPSTREAM_CANDIDATES = tuple(f'upstream{k}' for k in range(1, UPSTREAM_LEVELS + 1))
+WITHIN_CANDIDATES = ('mixture_low', 'mixture_high')
+TAIL_CANDIDATES = ('robust_tail', 'tail')
+_TWO = {'mixture_components': 2, 'mixture_cut': 'outer'}
 # Candidates the shapes as drawn are fitted with: label → (algorithm, parameters).
 FIT_CANDIDATES = {
     'tail': ('tail', {}),
-    'mixture': ('mixture', {'mixture_components': 2, 'mixture_cut': 'outer'}),
+    'robust_tail': ('robust_tail', {}),
+    'blend': ('blend', {}),
+    'mixture': ('mixture', _TWO),
     'mixture3_lower': ('mixture', {'mixture_components': 3, 'mixture_cut': 'lower'}),
     'mixture3_upper': ('mixture', {'mixture_components': 3, 'mixture_cut': 'upper'}),
+    **{label: (ag_core.ALGORITHM_REPLICATE, {}) for label in UPSTREAM_CANDIDATES},
+    'mixture_low': ('mixture', {**_TWO, 'within': '-'}),
+    'mixture_high': ('mixture', {**_TWO, 'within': '+'}),
 }
-# 3-component mixtures are candidates only on an axis whose drawn edge is
-# the lower or upper of drawn edges at least DISTINCT_EDGE apart that
-# sibling gates draw on the channel (see three_component_cuts); their cut is
-# unstable between training sets otherwise.
+# Drawn edges on a channel at least this far apart are distinct levels (see
+# three_component_cuts); a 3-component mixture's cut may move by less than
+# this when the number of events changes.
 DISTINCT_EDGE = 0.1
-FIT_LABELS = {'tail': 'tail', 'mixture': 'mixture',
+FIT_LABELS = {'tail': 'tail', 'robust_tail': 'robust_tail', 'blend': 'blend', 'mixture': 'mixture',
               'mixture3_lower': '3-component mixture, lower cut',
-              'mixture3_upper': '3-component mixture, upper cut'}
+              'mixture3_upper': '3-component mixture, upper cut',
+              **{label: 'mixture on a population above' for label in UPSTREAM_CANDIDATES},
+              'mixture_low': 'mixture on the cells low on the other axis',
+              'mixture_high': 'mixture on the cells high on the other axis'}
+# Markers of CD4 T cells whose threshold is placed on the memory cells, which
+# lie on this side of the threshold of the marker on the other axis: naive
+# cells are nearly all CCR7+ and hide the negative ones.
+MEMORY_MARKERS = {'CCR7': {'CD45RA': '-', 'CD45RO': '+'}, 'CD62L': {'CD45RA': '-', 'CD45RO': '+'}}
 FIT_MAX_EVENTS = 10_000
 EVIDENCE_MIN_EVENTS = 50
 # A threshold gate drawn on the same channels as a gate above it, with drawn
 # edges within this of that gate's, repeats it (see repeated_ancestor).
 REPEAT_EDGE = 0.05
+
+
+@dataclass
+class CellTypes:
+    """What the names of a model's populations and the panel say about the
+    cells, for the expected marker expression (ag_expression)."""
+    channel_map: dict       # channel → marker
+    types: dict             # 'gate/pop' → cell type
+    table: ag_expression.ExpressionTable
+    db: GatingDatabase
+
+    def antigen(self, channel) -> str:
+        return str(self.channel_map.get(channel) or channel)
+
+
+def cell_types(gate_defs: list[dict], channel_map: dict | None = None,
+               species: str | None = None) -> CellTypes:
+    """CellTypes of a model. Without *species* the panel's markers decide,
+    and human is taken when they do not."""
+    channel_map = channel_map or {}
+    species = species or detect_species(channel_map)['species'] or HUMAN
+    table = ag_expression.marker_expression(species)
+    return CellTypes(channel_map, ag_expression.population_cell_types(gate_defs, table=table,
+                                                                     species=species),
+                     table, gating_database(species))
 
 
 def _agreement(drawn: dict, calculated: dict) -> float | None:
@@ -635,8 +707,10 @@ def axis_cuts(gate_def: dict, parent: np.ndarray, index: dict) -> dict:
     """{axis: the largest share, over the gate's drawn shapes, of the
     parent's events within a shape's band on the other axis that the
     shape's edges on this axis leave out}, for a 2dsep gate with drawn
-    shapes; {} otherwise. An axis is left out when a shape's band holds
-    fewer than 20 events."""
+    shapes; {} otherwise. With a single shape only the edge on the side its
+    region uses counts, unless both edges leave out more than SEPARATES_BOTH
+    of the parent. An axis is left out when a shape's band holds fewer than
+    20 events."""
     pops = list(gate_def.get('populations') or {})
     if gate_def.get('gate_type') != '2dsep' or not pops or not has_drawn_shape(gate_def):
         return {}
@@ -644,10 +718,18 @@ def axis_cuts(gate_def: dict, parent: np.ndarray, index: dict) -> dict:
     if any(ch not in index for ch in chans.values()):
         return {}
     cuts = {'x': [], 'y': []}
+    regions = ag_core.population_regions(gate_def)
     for pop in pops:
         ext = {a: _shape_extent(gate_def, pop, ch) for a, ch in chans.items()}
         if any(e is None for e in ext.values()):
             return {}
+        if len(pops) == 1:
+            for a, (lo, hi) in ext.items():
+                v = parent[:, index[chans[a]]]
+                if float(((v < lo) | (v > hi)).mean()) > SEPARATES_BOTH:
+                    continue
+                sign = ag_core.region_sign(regions[pop], a)
+                ext[a] = (lo, np.inf) if sign == '+' else (-np.inf, hi) if sign == '-' else (lo, hi)
         inside = {a: (parent[:, index[chans[a]]] >= ext[a][0])
                   & (parent[:, index[chans[a]]] <= ext[a][1]) for a in ('x', 'y')}
         for a, other in (('x', 'y'), ('y', 'x')):
@@ -660,12 +742,21 @@ def separating_axis_dropped(gate_def: dict, parent: np.ndarray, index: dict) -> 
     """The axis of a 2dsep gate whose drawn edges separate nothing: none of
     the shapes' edges on it leave out more than SEPARATES_MIN of the events
     in the shape's band on the other axis (see axis_cuts), or None. When
-    both qualify, the one leaving out fewer events."""
+    both qualify, scatter goes before a marker (a viability gate on a sample
+    with few dead cells), else the one leaving out fewer events. A single
+    shape over three quadrants keeps both axes."""
+    regions = list(ag_core.population_regions(gate_def).values())
+    if len(regions) == 1 and len(ag_core.region_quadrants(regions[0])) == 3:
+        return None
     cuts = axis_cuts(gate_def, parent, index)
     if len(cuts) != 2:
         return None
-    axis = min(cuts, key=cuts.get)
-    return axis if cuts[axis] <= SEPARATES_MIN else None
+    none = [a for a, v in cuts.items() if v <= SEPARATES_MIN]
+    if len(none) == 2:
+        scatter = [a for a in none if ag_expression.is_scatter(ag_core.axis_channel(gate_def, a))]
+        if len(scatter) == 1:
+            return scatter[0]
+    return min(cuts, key=cuts.get) if none else None
 
 
 def diagonal_axis_dropped(gate_def: dict) -> str | None:
@@ -816,22 +907,50 @@ def _apply_candidate(definition: dict, axis: str, label: str) -> None:
         gp[f'algorithm_{axis}'] = algo
     else:
         definition['algorithm'] = algo
-    for key in ('mixture_components', 'mixture_cut'):
+    for key in ('mixture_components', 'mixture_cut', 'within'):
         gp.pop(f'{key}{suffix}', None)
     for key, value in params.items():
         gp[f'{key}{suffix}'] = value
 
 
+@dataclass(frozen=True)
+class _Cut:
+    """Threshold of one axis, with the knots of a sloped one."""
+    threshold: float
+    curve: tuple = ()
+
+    @classmethod
+    def of(cls, entry: dict, axis: str):
+        t = entry.get(f'threshold_{axis}')
+        return None if t is None else cls(float(t), tuple(map(tuple, entry.get(f'curve_{axis}') or ())))
+
+    def fix(self, gate_param: dict, axis: str) -> None:
+        gate_param[f'fixed_threshold_{axis}'] = self.threshold
+        gate_param.pop(f'fixed_curve_{axis}', None)
+        if self.curve:
+            gate_param[f'fixed_curve_{axis}'] = [list(k) for k in self.curve]
+
+
+def _calculated(calc, events: np.ndarray, definition: dict, index: dict) -> dict:
+    """Boundary of a candidate definition, {} when it cannot be calculated."""
+    try:
+        return calc.calculate(events, definition, index) or {}
+    except Exception:
+        return {}
+
+
 def _fit_scores(gate_def: dict, parent: np.ndarray, index: dict, drawn: dict,
-                calc, candidates: dict) -> dict:
+                calc, candidates: dict, given: dict | None = None) -> dict:
     """{tuple of per-axis candidate labels: agreement with the drawn masks}
     for every combination of *candidates* ({axis: [FIT_CANDIDATES labels]},
     [None] for an axis kept as it is). Each candidate's thresholds are
-    calculated once; the combinations reuse them."""
-    import itertools
+    calculated once; the combinations reuse them. *given* ({axis: {label:
+    _Cut}}) holds the cuts found on populations above."""
     axes = list(candidates)
-    labels = sorted({lab for a in axes for lab in candidates[a] if lab})
-    thresholds = {}
+    given = given or {}
+    ready = {*UPSTREAM_CANDIDATES, *WITHIN_CANDIDATES}
+    labels = sorted({lab for a in axes for lab in candidates[a] if lab} - ready)
+    cuts = {}
     for label in labels or [None]:
         d = deepcopy(gate_def)
         if d.get('gate_type') == '2dsep':
@@ -839,38 +958,108 @@ def _fit_scores(gate_def: dict, parent: np.ndarray, index: dict, drawn: dict,
         for a in axes:
             if label is not None and label in candidates[a]:
                 _apply_candidate(d, a, label)
-        try:
-            boundary = calc.calculate(parent, d, index)
-        except Exception:
-            boundary = {}
+        boundary = _calculated(calc, parent, d, index)
         if boundary:
             first = next(iter(boundary.values()))
-            thresholds[label] = {a: first.get(f'threshold_{a}') for a in axes}
-    if not thresholds:
+            cuts[label] = {a: _Cut.of(first, a) for a in axes}
+    if not cuts:
         return {}
-    any_t = next(iter(thresholds.values()))
+    kept = next(iter(cuts.values()))
+    for a in axes:
+        for label, cut in (given.get(a) or {}).items():
+            cuts.setdefault(label, {})[a] = cut
+    one_side: dict = {}
+
+    def cut_within(axis, label, limit):
+        """Cut of a mixture on the cells on one side of the other axis's cut."""
+        key = (axis, label, limit)
+        if key not in one_side:
+            one_side[key] = None
+            other = 'y' if axis == 'x' else 'x'
+            along = parent[:, index[ag_core.axis_channel(gate_def, axis)]]
+            v = parent[:, index[ag_core.axis_channel(gate_def, other)]]
+            knots = np.asarray(limit.curve) if limit.curve else None
+            side = (v >= ag_core.threshold_function(knots, limit.threshold)(along)) \
+                == (FIT_CANDIDATES[label][1]['within'] == '+')
+            if int(side.sum()) >= EVIDENCE_MIN_EVENTS:
+                d = deepcopy(gate_def)
+                _apply_candidate(d, axis, label)
+                d['algorithm'] = 'tail'
+                d['gate_param'].pop(f'within_{axis}', None)
+                limit.fix(d['gate_param'], other)
+                boundary = _calculated(calc, parent[side], d, index)
+                if boundary:
+                    one_side[key] = _Cut.of(next(iter(boundary.values())), axis)
+        return one_side[key]
+
     out = {}
     for combo in itertools.product(*(candidates[a] for a in axes)):
-        if any(lab is not None and lab not in thresholds for lab in combo):
+        within = [lab in WITHIN_CANDIDATES for lab in combo]
+        if sum(within) > 1:
+            continue
+        chosen: dict = {}
+        for k in sorted(range(len(axes)), key=lambda i: within[i]):
+            a, lab = axes[k], combo[k]
+            if within[k]:
+                cut = cut_within(a, lab, chosen[axes[1 - k]])
+            else:
+                cut = kept.get(a) if lab is None else cuts.get(lab, {}).get(a)
+            if cut is None:
+                break
+            chosen[a] = cut
+        if len(chosen) < len(axes):
             continue
         d = deepcopy(gate_def)
         d['algorithm'] = 'tail'
-        gp = d.setdefault('gate_param', {})
-        for a, lab in zip(axes, combo):
-            t = (thresholds[lab] if lab is not None else any_t).get(a)
-            if t is None:
-                break
-            gp[f'fixed_threshold_{a}'] = float(t)
-        else:
-            try:
-                boundary = calc.calculate(parent, d, index)
-                masks = ag_core.population_masks(d, boundary, parent, index) if boundary else {}
-            except Exception:
-                masks = {}
-            score = _agreement(drawn, masks) if masks else None
-            if score is not None:
-                out[combo] = score
+        for a, cut in chosen.items():
+            cut.fix(d.setdefault('gate_param', {}), a)
+        boundary = _calculated(calc, parent, d, index)
+        if not boundary:
+            continue
+        try:
+            masks = ag_core.population_masks(d, boundary, parent, index)
+        except Exception:
+            continue
+        score = _agreement(drawn, masks) if masks else None
+        if score is not None:
+            out[combo] = score
     return out
+
+
+def _shape_scores(gate_def: dict, definition: dict, parent: np.ndarray, index: dict, drawn: dict,
+                  calc, candidates: dict, upstream: dict) -> dict:
+    """_fit_scores of *definition* with its slopes or, for the combinations
+    where that agrees at least STRAIGHT_MARGIN better, without them. An axis
+    whose drawn edge leans, or whose shape was chosen for *gate_def* by hand,
+    keeps its shape."""
+    def given(straight=()):
+        return {a: {lab: u['straight'] if a in straight else u['cut'] for lab, u in found.items()
+                    if a not in straight or u['straight'] is not None}
+                for a, found in upstream.items()}
+
+    sloped = _fit_scores(definition, parent, index, drawn, calc, candidates, given())
+    axes = _free_slopes(gate_def, definition)
+    keys = [ag_core.boundary_shape_key(definition, a) for a in axes]
+    if not any(definition['gate_param'].get(k) == ag_core.BOUNDARY_SLOPED for k in keys):
+        return sloped
+    flat = deepcopy(definition)
+    flat['gate_param'].update({k: ag_core.BOUNDARY_STRAIGHT for k in keys})
+    straight = _fit_scores(flat, parent, index, drawn, calc, candidates, given(axes))
+    return {combo: straight[combo] if combo in straight and (
+                combo not in sloped or straight[combo] >= sloped[combo] + STRAIGHT_MARGIN)
+            else sloped[combo] for combo in {**sloped, **straight}}
+
+
+def _free_slopes(gate_def: dict, definition: dict) -> list:
+    """Axes of *definition* whose threshold may be sloped or straight as
+    agrees better: the drawn edge does not lean and no shape was chosen for
+    the gate by hand."""
+    leaning = sloped_edge_channels(gate_def)
+    own = gate_def.get('gate_param') or {}
+    return [a for a in ag_core.threshold_axes(definition)
+            if ag_core.axis_channel(definition, a) not in leaning
+            and (gate_def.get('gate_type') != definition.get('gate_type')
+                 or own.get(ag_core.boundary_shape_key(definition, a)) is None)]
 
 
 def channel_edge(gate_def: dict, channel: str) -> float | None:
@@ -899,18 +1088,20 @@ def channel_edge(gate_def: dict, channel: str) -> float | None:
 
 def three_component_cuts(gate_def: dict, gate_defs: list[dict]) -> dict:
     """{channel: 'lower' or 'upper'}: the axes offered a 3-component
-    mixture. The drawn edges that the imported threshold gates drawn on the
-    same population (the gate included) draw on each of the gate's channels
-    fall into clusters at least DISTINCT_EDGE apart; with two or more, a gate
+    mixture. The drawn edges that the imported threshold gates on the same
+    population or on one below it (the gate included) draw on each of the
+    gate's channels fall into clusters at least DISTINCT_EDGE apart; with two or more, a gate
     whose edge lies in the lowest cluster is offered the lower cut, in the
     highest the upper cut."""
     out = {}
     if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES:
         return out
-    parent = (gate_def.get('parent_gate'), gate_def.get('parent_popul') or 'root')
-    sibs = [g for g in gate_defs
-            if (g.get('parent_gate'), g.get('parent_popul') or 'root') == parent
-            and g.get('algorithm') == ag_core.ALGORITHM_IMPORTED]
+    def line(g):
+        return [key for key, _type in ag_expression.parent_line(g, gate_defs, {})]
+
+    parent = next(iter(line(gate_def)), None)
+    sibs = [g for g in gate_defs if g.get('algorithm') == ag_core.ALGORITHM_IMPORTED
+            and (parent is None or parent in line(g))]
     for axis in ag_core.threshold_axes(gate_def):
         ch = ag_core.axis_channel(gate_def, axis)
         own = channel_edge(gate_def, ch)
@@ -968,7 +1159,10 @@ def scatter_threshold(gate_def: dict, parent: np.ndarray, index: dict, d: int,
     shape's band on the other axis that its lower and upper edges leave out.
     The shape stays a cell gate when its lower edge on the debris axis *d*
     lies below the density peak there (*peak*) and leaves out more than
-    SEPARATES_MIN (a debris cut). Otherwise each axis takes the side of its
+    SEPARATES_MIN (a debris cut), unless its lower edge on the other axis
+    leaves out more than that and more than MOSTLY_POSITIVE: the cells high
+    there (monocytes on side scatter) take a threshold on that axis alone,
+    marked 'above_debris'. Otherwise each axis takes the side of its
     edge leaving out more, when that is more than SEPARATES_MIN: both axes
     make a 2dsep gate, one a 1dsep gate drawn against the other. The result
     is still imported, with proposal rule RULE_FRACTION."""
@@ -990,10 +1184,13 @@ def scatter_threshold(gate_def: dict, parent: np.ndarray, index: dict, d: int,
             return None
         v = parent[band, index[chans[k]]]
         cut[k] = (float((v < ext[k][0]).mean()), float((v > ext[k][1]).mean()))
-    if ext[d][0] < peak and cut[d, 0] > SEPARATES_MIN:
+    debris = ext[d][0] < peak and cut[d, 0] > SEPARATES_MIN
+    if debris and cut[1 - d, 0] <= max(MOSTLY_POSITIVE, cut[d, 0]):
         return None
     signs = [None if cut[k].max() <= SEPARATES_MIN else ('+' if cut[k, 0] >= cut[k, 1] else '-')
              for k in (0, 1)]
+    if debris:
+        signs[d] = None
     if all(s is None for s in signs):
         return None
     out = deepcopy(gate_def)
@@ -1013,29 +1210,132 @@ def scatter_threshold(gate_def: dict, parent: np.ndarray, index: dict, d: int,
                          if k not in ('debris_axis', 'cell_side')}
     out.update(algorithm=ag_core.ALGORITHM_IMPORTED, proposed_algorithm='mixture',
                proposal_rule=RULE_FRACTION)
+    if debris:
+        out['above_debris'] = True
     return out
 
 
-def _pick_fit(fit: dict) -> tuple | None:
+def _stable_cuts(cuts, sample: np.ndarray, everything: np.ndarray) -> list:
+    """Those of the 3-component mixture *cuts* ('lower', 'upper') that lie
+    within DISTINCT_EDGE of each other on the sampled and on all events of
+    the parent (on half of the sample when it holds them all): the third
+    component can settle elsewhere when the number of events changes."""
+    if len(everything) <= len(sample):
+        everything = sample[::2]
+    lo = ag_core.default_axis_lo('mixture')
+
+    def at(v, cut):
+        return ag_core.threshold_mixture(ag_core.crop_to_region(v, lo, 1.0), 3, cut=cut)
+    return [c for c in cuts if abs(at(sample, c) - at(everything, c)) < DISTINCT_EDGE]
+
+
+def _outlying_negatives(populations) -> bool:
+    """Whether outliers below the negatives displace the tail threshold in
+    any of the arrays: it lies more than OUTLIER_RATIO times as far above the
+    negatives' peak as robust_tail."""
+    for x in populations:
+        if len(x) < ag_core.MIN_EVENTS:
+            continue
+        peak = ag_core.negative_peak(x)
+        if ag_core.threshold_tail(x) - peak > \
+                OUTLIER_RATIO * (ag_core.threshold_robust_tail(x) - peak):
+            return True
+    return False
+
+
+def upstream_references(gate_def: dict, axis: str, gate_defs: list[dict], data: np.ndarray,
+                        index: dict, result, anchor: str | None, calc, preferred=None) -> dict:
+    """Populations above a gate to find the threshold of *axis* on, nearest
+    first: {UPSTREAM_CANDIDATES label: {'population', 'share' (of the parent
+    above the drawn edge), 'share_above' (of that population), 'cut' and
+    'straight' (the mixture's _Cut there with and without a slope)}}.
+
+    {} when at most UPSTREAM_FROM of the parent lies above the drawn edge,
+    or no population above it, up to the anchor, has at most
+    UPSTREAM_POSITIVE of its events there. *preferred*, called
+    with the populations found, gives the ones that gates drawn at the same
+    place use; the first of them is tried first."""
+    channel = ag_core.axis_channel(gate_def, axis)
+    edge = channel_edge(gate_def, channel)
+    if edge is None or channel not in index or ag_expression.is_scatter(channel):
+        return {}
+    values = data[:, index[channel]]
+    share = float((values[result.parent_masks[gate_def['gate_name']]] >= edge).mean())
+    line = [key for key, _type in ag_expression.parent_line(gate_def, gate_defs, {})]
+    if share <= UPSTREAM_FROM or not line or line[0] == anchor:
+        return {}
+    above = line[1:line.index(anchor) + 1] if anchor in line else line[1:]
+    by_name = ag_core.gates_by_name(gate_defs)
+    shares = {}
+    for key in above:
+        mask = result.population_mask(*ag_core.split_population_key(key, by_name))
+        if mask is not None and int(mask.sum()) >= EVIDENCE_MIN_EVENTS:
+            positive = float((values[mask] >= edge).mean())
+            if positive <= UPSTREAM_POSITIVE and positive < share:
+                shares[key] = positive
+    order = list(itertools.islice(preferred(shares), 1)) if preferred and len(shares) > 1 else []
+    out = {}
+    for population in order + [k for k in shares if k not in order]:
+        if len(out) == UPSTREAM_LEVELS:
+            break
+        d = deepcopy(gate_def)
+        gp = d.setdefault('gate_param', {})
+        gp[f'replicate_{axis}'] = {'population': population, 'algorithm': 'mixture'}
+        if d.get('gate_type') == '2dsep':
+            d['algorithm'] = gp['algorithm_x'] = gp['algorithm_y'] = 'tail'
+            gp[f'algorithm_{axis}'] = ag_core.ALGORITHM_REPLICATE
+        else:
+            d['algorithm'] = ag_core.ALGORITHM_REPLICATE
+        found = []
+        for _shape in ('as set', 'straight'):
+            fixed, _reason = ag_core.fix_replicated_axes(d, data, index, result, by_name,
+                                                         calc.transforms,
+                                                         axis_limits=calc.axis_limits)
+            fgp = (fixed or {}).get('gate_param') or {}
+            found.append(_Cut.of({f'threshold_{axis}': fgp.get(f'fixed_threshold_{axis}'),
+                                  f'curve_{axis}': fgp.get(f'fixed_curve_{axis}')}, axis))
+            gp[ag_core.boundary_shape_key(d, axis)] = ag_core.BOUNDARY_STRAIGHT
+        if found[0] is None or not np.isfinite(found[0].threshold):
+            continue
+        out[UPSTREAM_CANDIDATES[len(out)]] = {
+            'population': population, 'share': share, 'share_above': shares[population],
+            'cut': found[0], 'straight': found[1]}
+    return out
+
+
+def _pick_fit(fit: dict, clear: list | None = None) -> tuple | None:
     """The candidate combination chosen from fit scores ({per-axis labels:
-    agreement}): the best-scoring one, then, axis by axis, tail in place of
-    a mixture unless the mixture agrees at least MIXTURE_MARGIN better."""
+    agreement}): the best-scoring one, then, axis by axis, the default (a
+    threshold from a population above, nearest first, where that is a
+    candidate, else robust_tail or tail) unless the other agrees at least
+    MIXTURE_MARGIN better. *clear* lists per axis the labels of populations
+    above of which at most half carry the marker: these give way only to an
+    agreement UPSTREAM_MARGIN better."""
     if not fit:
         return None
     best = max(fit, key=fit.get)
-    for k, lab in enumerate(best):
-        if lab is None or lab == 'tail':
+    for k in range(len(best)):
+        labels = {combo[k] for combo in fit}
+        above = [lab for lab in UPSTREAM_CANDIDATES if lab in labels]
+        default = above or [lab for lab in TAIL_CANDIDATES if lab in labels][:1]
+        if best[k] is None:
             continue
-        alt = best[:k] + ('tail',) + best[k + 1:]
-        if alt in fit and fit[alt] > fit[best] - MIXTURE_MARGIN:
-            best = alt
+        simpler = default[:default.index(best[k])] if best[k] in default else default
+        for lab in simpler:
+            alt = best[:k] + (lab,) + best[k + 1:]
+            margin = UPSTREAM_MARGIN if clear and lab in clear[k] and best[k] not in above \
+                else MIXTURE_MARGIN
+            if alt in fit and fit[alt] > fit[best] - margin:
+                best = alt
+                break
     return best
 
 
 def axis_agreements(fit: dict, chosen: tuple | None) -> list:
     """Per axis of the chosen combination (None for an axis kept as it
-    is): (agreement with tail, agreement with the best-scoring mixture,
-    that mixture's label), the other axis as chosen."""
+    is): (agreement with the default tail, agreement with the best-scoring
+    other candidate, that candidate's label, 'tail' or 'robust_tail'), the
+    other axis as chosen."""
     out = []
     if chosen is None:
         return out
@@ -1043,12 +1343,13 @@ def axis_agreements(fit: dict, chosen: tuple | None) -> list:
         if lab is None:
             out.append(None)
             continue
-        same = {c: v for c, v in fit.items()
+        labels = {c[k] for c in fit}
+        default = next((t for t in TAIL_CANDIDATES if t in labels), 'tail')
+        same = {c[k]: v for c, v in fit.items()
                 if c[:k] + c[k + 1:] == chosen[:k] + chosen[k + 1:]}
-        tail = next((v for c, v in same.items() if c[k] == 'tail'), None)
-        mixes = {c[k]: v for c, v in same.items() if c[k] not in (None, 'tail')}
-        best = max(mixes, key=mixes.get) if mixes else None
-        out.append((tail, mixes.get(best), best))
+        others = {c: v for c, v in same.items() if c not in (None, default)}
+        best = max(others, key=others.get) if others else None
+        out.append((same.get(default), others.get(best), best, default))
     return out
 
 
@@ -1061,19 +1362,39 @@ def _scatter_source(gate_def: dict, evidence: dict | None) -> dict:
     return gate_def
 
 
+def _split_type(gate_def: dict, line: list, types: dict) -> str | None:
+    """Cell type that decides on a split boundary: that of the nearest
+    recognised population from the parent upwards, or NK cells when the
+    parent is not recognised and the gate divides it into CD56bright and
+    CD56dim NK cells."""
+    daughters = {types.get(ag_core.population_key(gate_def['gate_name'], p))
+                 for p in gate_def.get('populations') or {}}
+    if line and line[0][1] is None and {'CD56bright NK', 'CD56dim NK'} <= daughters:
+        return 'NK'
+    return next((t for _key, t in line if t), None)
+
+
 def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray, index: dict,
-                        result, axis_limits: dict | None, zeros: dict, anchor=_UNSET) -> dict:
+                        result, axis_limits: dict | None, zeros: dict, anchor=_UNSET,
+                        transforms: dict | None = None, cells: CellTypes | None = None,
+                        evidence_of=None) -> dict:
     """What the review events say about converting an imported gate.
 
     *result* gates *data* with the hierarchy as reviewed (parent masks and
     population masks); *zeros* is {channel: raw zero in display units}.
+    *cells* (cell_types) says what the names of the populations and markers
+    mean; by default it is read from *gate_defs*. *evidence_of* returns the
+    evidence of another gate: gates drawn at the same place then share the
+    population above that their thresholds are found on.
     Returns {} when the gate has no drawn shape or too few parent events,
     else a dict with:
 
     definition        the gate the proposal applies to: the gate itself,
                       as 1dsep when the drawn edges on an axis separate
                       nothing (drop_axis), or a single scatter shape as a
-                      threshold gate (scatter_threshold);
+                      threshold gate (scatter_threshold); with the slopes of
+                      a gate on two markers (ag_expression.give_slopes) or
+                      a split boundary (split_rule);
     drop_axis         that axis, or None;
     scatter_threshold True when a scatter shape became a threshold gate
                       (see scatter_threshold);
@@ -1085,13 +1406,22 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
     bimodal           {axis: parent cleanly bimodal (BIMODAL_ASHMAN_D)},
                       used when no fit is available;
     fit               {per-axis candidate tuple: agreement with the shapes
-                      as drawn}: tail and a 2-component mixture on every
-                      axis, and a 3-component mixture on an axis offered one
-                      (three_component_cuts);
+                      as drawn}, for the candidates each axis is offered
+                      (_axis_candidates);
+    upstream          {axis: upstream_references};
+    split_rule        ag_expression.find_split_rule of the gate, or None;
+    straight          axes whose slope is given up, because a straight
+                      threshold agrees STRAIGHT_MARGIN better, and
+                      main_negatives True when slopes for rare populations
+                      agree no better than those of the main negatives;
+    expected          {axis: (algorithm, reason, parameters)} replacing tail
+                      where most of the parent should carry the marker
+                      (ag_expression.algorithms_for_positives);
     reference         default reference population (default_reference)
                       of a 1dsep gate, with reference_positive (its share
                       on the positive side of the drawn threshold);
-    split             split_steps of a 2dsep gate, or None;
+    split             split_steps of a 2dsep gate without a split_rule, or
+                      None;
     cell_side         for a scatter shape kept as a cell gate:
                       CELL_SIDE_DEBRIS when the drawn shape's upper edge on
                       the forward-scatter axis lies below the density peak
@@ -1129,20 +1459,35 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
             evidence['cell_side'] = ag_core.CELL_SIDE_CELLS
             return evidence
         gate_def = scatter
+        above_debris = bool(gate_def.pop('above_debris', False))
         evidence.update(definition=scatter, scatter_threshold=True)
+    else:
+        above_debris = False
     if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES:
         return evidence
+    cells = cell_types(gate_defs) if cells is None else cells
+    if anchor is _UNSET:
+        anchor = ag_core.anchor_population(gate_defs)
+    line = ag_expression.parent_line(gate_def, gate_defs, cells.types)
+    split_type = _split_type(gate_def, line, cells.types)
     definition = gate_def
-    drop = separating_axis_dropped(gate_def, parent, index)
+    drop = separating_axis_dropped(gate_def, data[parent_mask], index)
     if drop is None:
         drop = diagonal_axis_dropped(gate_def)
+    rule = ag_expression.find_split_rule(gate_def, split_type, cells.channel_map)
+    if rule is not None and rule['alone'] and gate_def.get('gate_type') == '2dsep':
+        drop = 'y' if rule['axis'] == 'x' else 'x'
     if drop is not None:
         try:
             definition = without_axis(gate_def, drop)
             evidence['drop_axis'] = drop
         except ValueError:
             definition = gate_def
-    evidence['definition'] = definition
+    rule = ag_expression.find_split_rule(definition, split_type, cells.channel_map)
+    definition = (ag_expression.give_slopes(definition, cells.channel_map) if rule is None
+                  else ag_expression.give_split_boundary(definition, rule))
+    evidence.update(definition=definition, split_rule=rule,
+                    split=split_steps(definition) if rule is None else None)
     fractions = {p: float(m.mean()) for p, m in drawn.items()}
     evidence['positive'] = positive_fractions(definition, fractions)
     below, bimodal = {}, {}
@@ -1155,23 +1500,32 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
         bimodal[axis] = ag_core.bimodality_ashman_d(parent[:, index[ch]], seed=42) >= BIMODAL_ASHMAN_D
     evidence['below_zero'] = below
     evidence['bimodal'] = bimodal
-    three = three_component_cuts(gate_def, gate_defs)
-
-    def candidates_of(axis):
-        cut = three.get(ag_core.axis_channel(definition, axis))
-        return ['tail', 'mixture'] + ([f'mixture3_{cut}'] if cut else [])
-
-    evidence['split'] = split_steps(definition)
-    calc = ag_core.GateCalculator(axis_limits)
+    calc = ag_core.GateCalculator(axis_limits, transforms)
+    evidence['upstream'] = upstream = {}
+    for axis in ag_core.threshold_axes(definition):
+        found = upstream_references(
+            definition, axis, gate_defs, data, index, result, anchor, calc,
+            functools.partial(_shared_populations, definition, axis, gate_defs, evidence_of))
+        if found:
+            upstream[axis] = found
     gp = definition.get('gate_param') or {}
-    if definition.get('gate_type') == '2dsep':
-        candidates = {a: ([None] if gp.get(f'algorithm_{a}') else candidates_of(a))
-                      for a in ('x', 'y')}
-        if ag_core.ALGORITHM_REPLICATE not in (gp.get('algorithm_x'), gp.get('algorithm_y')):
-            evidence['fit'] = _fit_scores(definition, parent, index, drawn, calc, candidates)
+    three = three_component_cuts(gate_def, gate_defs)
+    two = definition.get('gate_type') == '2dsep'
+    if not two and above_debris:
+        candidates = {'x': ['mixture']}
     else:
-        evidence['fit'] = _fit_scores(definition, parent, index, drawn, calc,
-                                      {'x': candidates_of('x')})
+        everything = data[parent_mask]
+        above = data[result.parent_masks[gate_def['parent_gate']]] \
+            if gate_def.get('parent_gate') in result.parent_masks else data[:0]
+        candidates = {
+            a: [None] if two and gp.get(f'algorithm_{a}') else
+            _axis_candidates(definition, a, parent, everything, above, index, three, line, cells,
+                             list(upstream.get(a) or {}))
+            for a in ag_core.threshold_axes(definition)}
+    if not two or ag_core.ALGORITHM_REPLICATE not in (gp.get('algorithm_x'), gp.get('algorithm_y')):
+        evidence['fit'] = _shape_scores(gate_def, definition, parent, index, drawn, calc, candidates,
+                                        upstream)
+    if not two:
         ref = default_reference(gate_defs, definition, anchor)
         threshold = _drawn_threshold(definition)
         ch = definition.get('gate_marker_x')
@@ -1180,20 +1534,211 @@ def conversion_evidence(gate_def: dict, gate_defs: list[dict], data: np.ndarray,
             if mask is not None and int(mask.sum()) >= EVIDENCE_MIN_EVENTS:
                 evidence['reference'] = ref
                 evidence['reference_positive'] = float((data[mask, index[ch]] >= threshold).mean())
+    evidence.update(_better_slopes(gate_def, evidence, gate_defs, data, index, result, calc,
+                                   parent, drawn))
+    if gate_def.get('proposal_rule') in (RULE_HISTOGRAM, RULE_FRACTION):
+        evidence['expected'] = ag_expression.algorithms_for_positives(
+            proposed_definition(gate_def, evidence=evidence), gate_defs, cells.channel_map,
+            cells.types, cells.table)
     return evidence
+
+
+def gates_drawn_alike(gate_def: dict, gate_defs: list[dict], channel: str | None = None) -> list:
+    """The threshold gates before *gate_def* in the hierarchy whose drawn edge
+    on *channel* (default: any of its channels) lies within REPEAT_EDGE of
+    its own."""
+    channels = [ag_core.axis_channel(gate_def, a) for a in ag_core.threshold_axes(gate_def)] \
+        if channel is None else [channel]
+    edges = {ch: e for ch in channels if (e := channel_edge(gate_def, ch)) is not None}
+    out = []
+    if not edges:
+        return out
+    for g in ag_core.ordered_gate_defs(gate_defs):
+        if g['gate_name'] == gate_def['gate_name']:
+            break
+        others = {ch: channel_edge(g, ch) for ch in edges}
+        if any(o is not None and abs(o - edges[ch]) <= REPEAT_EDGE for ch, o in others.items()):
+            out.append(g)
+    return out
+
+
+def _shared_populations(definition: dict, axis: str, gate_defs: list[dict], evidence_of,
+                        populations):
+    """The ones of *populations* that the gates before this one, drawn at the
+    same place on the channel, take their threshold from, in the order of the
+    gates."""
+    if evidence_of is None:
+        return
+    channel = ag_core.axis_channel(definition, axis)
+    for g in gates_drawn_alike(definition, gate_defs, channel):
+        if not any(key in populations for key, _type in ag_expression.parent_line(g, gate_defs, {})):
+            continue
+        if g.get('algorithm') != ag_core.ALGORITHM_IMPORTED:
+            chosen = [(g.get('gate_param') or {}).get(f'replicate_{a}')
+                      for a in ag_core.threshold_axes(g)
+                      if ag_core.axis_channel(g, a) == channel
+                      and ag_core.axis_algorithm(g, a) == ag_core.ALGORITHM_REPLICATE]
+        else:
+            evidence = evidence_of(g)
+            layout = evidence.get('definition') or g
+            chosen = [params.get('replicate')
+                      for a, (_algorithm, _reason, params) in evidence_axes(evidence).items()
+                      if ag_core.axis_channel(layout, a) == channel]
+        for src in chosen:
+            if isinstance(src, dict) and not src.get('default') \
+                    and src.get('population') in populations:
+                yield src['population']
+
+
+def _axis_candidates(definition: dict, axis: str, parent: np.ndarray, everything: np.ndarray,
+                     above: np.ndarray, index: dict, three: dict, line: list, cells: CellTypes,
+                     upstream: list) -> list:
+    """FIT_CANDIDATES labels offered to one axis.
+
+    tail, with robust_tail where outliers lie below the negatives of the
+    parent (*everything*) or of the population it is gated from (*above*);
+    blend; a 2-component mixture; both cuts of a 3-component one where the
+    marker has three levels in the parent (ag_expression.expected_levels),
+    or the one drawn (*three*), if they are stable; and the populations
+    above (*upstream*), which replace tail where most of the parent should
+    carry the marker. A marker drawn on less than LOW_POSITIVE of a 2dsep
+    gate's parent gets no 2-component mixture, and CCR7 or CD62L of CD4 T
+    cells against CD45RA or CD45RO only the memory cells' (MEMORY_MARKERS)."""
+    ch = ag_core.axis_channel(definition, axis)
+    if ch not in index:
+        return ['tail', 'mixture']
+    k, antigen, scatter = index[ch], cells.antigen(ch), ag_expression.is_scatter(ch)
+    two = definition.get('gate_type') == '2dsep'
+    near = next((t for _key, t in line if t), None)
+    tail = ['tail'] if scatter or not _outlying_negatives([everything[:, k], above[:, k]]) \
+        else list(TAIL_CANDIDATES)
+    cuts = ['lower', 'upper'] if ag_expression.expected_levels(near, antigen, cells.table,
+                                                               cells.db) > 2 \
+        else [three[ch]] if ch in three else []
+    cuts = [f'mixture3_{c}' for c in _stable_cuts(cuts, parent[:, k], everything[:, k])] if cuts else []
+    edge = channel_edge(definition, ch)
+    if two and not scatter and edge is not None and float((parent[:, k] >= edge).mean()) < LOW_POSITIVE:
+        return tail + ['blend'] + cuts
+    if two and near == 'CD4':
+        other = cells.antigen(ag_core.condition_channel(definition, axis))
+        side = next((sides[m] for name, sides in MEMORY_MARKERS.items() for m in sides
+                     if plain_marker(name) == plain_marker(antigen)
+                     and plain_marker(m) == plain_marker(other)), None)
+        if side:
+            return ['mixture_low' if side == '-' else 'mixture_high']
+    known = next((e for _key, t in line if t
+                  and (e := cells.table.entry(t, antigen)) is not None), None)
+    mostly = known is not None and known['percent'] > ag_expression.MAJORITY
+    return ([] if mostly and upstream else tail) + ['blend', 'mixture'] + cuts + upstream
+
+
+def _better_slopes(gate_def: dict, evidence: dict, gate_defs: list[dict], data: np.ndarray,
+                   index: dict, result, calc, parent: np.ndarray, drawn: dict) -> dict:
+    """{'straight': axes, 'main_negatives': bool} (see conversion_evidence),
+    judged on the events *parent* with the masks of the shapes as *drawn*.
+
+    A sloped threshold is traced along the negatives' own edge, which need
+    not lie where the drawn edge does, so the proposal is calculated with
+    and without the slope of each axis that is free to lose it
+    (_free_slopes). A split boundary is kept."""
+    proposed = proposed_definition(gate_def, evidence=evidence)
+    rare = (proposed.get('gate_param') or {}).get('slope_negatives') == ag_core.SLOPE_NEGATIVES_RARE
+    free = _free_slopes(gate_def, proposed)
+    axes = [a for a in ag_core.sloped_axes(proposed) if a in free]
+    if evidence.get('split_rule') or not (axes or rare):
+        return {}
+    by_name = ag_core.gates_by_name(gate_defs)
+
+    def agreement(definition):
+        fixed, _reason = ag_core.fix_replicated_axes(definition, data, index, result, by_name,
+                                                     calc.transforms, axis_limits=calc.axis_limits)
+        boundary = _calculated(calc, parent, fixed, index) if fixed is not None else {}
+        if not boundary:
+            return float('nan')
+        return _agreement(drawn, ag_core.population_masks(fixed, boundary, parent, index))
+
+    out: dict = {}
+    score = agreement(proposed)
+    if rare:
+        main = _with_slopes(proposed, main_negatives=True)
+        other = agreement(main)
+        if other >= score:
+            proposed, score, out['main_negatives'] = main, other, True
+    ways = [[a] for a in axes] + ([axes] if len(axes) > 1 else [])
+    scores = [agreement(_with_slopes(proposed, straight=way)) for way in ways]
+    if scores and not np.all(np.isnan(scores)):
+        best = int(np.nanargmax(scores))
+        if scores[best] >= score + STRAIGHT_MARGIN:
+            out['straight'] = ways[best]
+    return out
+
+
+def _with_slopes(proposed: dict, straight=(), main_negatives: bool = False) -> dict:
+    """*proposed* without the slopes of the axes in *straight*, and with
+    slopes along the main negatives instead of a rare population's."""
+    out = deepcopy(proposed)
+    gp = out.setdefault('gate_param', {})
+    if main_negatives:
+        gp.pop('slope_negatives', None)
+    if straight:
+        if set(straight) >= set(ag_core.sloped_axes(out)):
+            gp.pop('slope_negatives', None)
+        for axis in straight:
+            gp.pop(ag_core.boundary_shape_key(out, axis), None)
+    return out
+
+
+def evidence_key(gate_def: dict) -> tuple:
+    """Identifies what a gate's evidence depends on in the gate itself."""
+    return (gate_def['gate_name'], sync_fingerprint(gate_def), gate_def.get('gate_type'),
+            json.dumps(gate_def.get('populations'), sort_keys=True, default=str))
+
+
+class ConversionEvidence:
+    """conversion_evidence of the gates of one model on one set of gated
+    review events, each gathered once: *found* maps evidence_key to the
+    evidence and may be shared with the caller."""
+
+    def __init__(self, gate_defs: list[dict], data: np.ndarray, index: dict, result,
+                 axis_limits: dict | None, zeros: dict, transforms: dict | None = None,
+                 channel_map: dict | None = None, species: str | None = None,
+                 found: dict | None = None):
+        self.found = {} if found is None else found
+        self._about = (gate_defs, data, index, result, axis_limits, zeros,
+                       ag_core.anchor_population(gate_defs))
+        self._more = {'transforms': transforms,
+                      'cells': cell_types(gate_defs, channel_map, species)}
+
+    def of(self, gate_def: dict) -> dict:
+        """{} (not kept) for a gate that the review events were not gated on."""
+        if gate_def['gate_name'] not in self._about[3].parent_masks:
+            return {}
+        key = evidence_key(gate_def)
+        if key not in self.found:
+            try:
+                self.found[key] = conversion_evidence(gate_def, *self._about, evidence_of=self.of,
+                                                      **self._more)
+            except Exception:
+                log.exception("conversion evidence of %s failed", gate_def.get('gate_name'))
+                self.found[key] = {}
+        return self.found[key]
 
 
 def evidence_axes(evidence: dict) -> dict:
     """{axis: (algorithm, reason, parameters)} the rules propose for the
     gate in evidence['definition'] (see conversion_evidence); {} when the
     evidence does not cover it. *parameters* are gate_param entries for the
-    axis without suffix (e.g. mixture_components and mixture_cut).
+    axis without suffix (e.g. mixture_components and mixture_cut), with the
+    source of a replicated threshold as 'replicate' and an algorithm chosen
+    from the expected expression as 'expected'.
 
     1dsep gates with less than SPANS_ZERO_BELOW of the parent below zero and
     more than REPLICATE_POSITIVE drawn positive take replicate (from the
-    default reference population). Otherwise the fit decides each axis: tail
-    unless a mixture agrees at least MIXTURE_MARGIN better (_pick_fit); the
-    reason gives both agreements (axis_agreements). Without a fit, per
+    default reference population). Otherwise the fit decides each axis
+    (_pick_fit); the reason gives the agreements (axis_agreements). The
+    markers of a split boundary (split_rule) have fixed algorithms, and tail
+    gives way where most of the parent should carry the marker
+    ('expected'). Without a fit, per
     axis: tail when at least CENTRED_BELOW_ZERO of the parent lies below
     zero, mixture when the parent is cleanly bimodal, else the 25% rule.
     """
@@ -1218,31 +1763,59 @@ def evidence_axes(evidence: dict) -> dict:
         import ag_flowjo
         return ag_flowjo.histogram_algorithm(f), f"{100 * f:.1f}% of the parent drawn positive", {}
 
-    if d.get('gate_type') == '1dsep':
+    rule = evidence.get('split_rule')
+    if rule and (d.get('gate_param') or {}).get('slope_negatives') != ag_core.SLOPE_NEGATIVES_SPLIT:
+        rule = None
+
+    def finished(out):
+        for axis, new in (evidence.get('expected') or {}).items():
+            if axis in out and out[axis][0] == 'tail':
+                out[axis] = new
+        if rule:
+            out[rule['axis']] = (
+                rule['algorithm'], f"{rule['algorithm']} on the cells negative for the other "
+                "marker, robust tail on the positive ones, joined by a slope", {})
+            if rule['other']:
+                other = 'y' if rule['axis'] == 'x' else 'x'
+                if other in axes:
+                    out[other] = (rule['other'], 'splits the cells for the sloped threshold', {})
+        return out
+
+    if d.get('gate_type') == '1dsep' and not rule:
         b0, f = below.get('x'), pos.get('x')
         if b0 is not None and b0 < SPANS_ZERO_BELOW and f is not None \
                 and f > REPLICATE_POSITIVE and evidence.get('reference'):
             return {'x': (ag_core.ALGORITHM_REPLICATE,
                           f"{100 * f:.0f}% of the parent drawn positive and {100 * b0:.1f}% below "
                           "zero: its own events cannot place the threshold", {})}
-    chosen = _pick_fit(fit)
-    if chosen is not None:
-        out = {}
-        for axis, lab, agree in zip(axes, chosen, axis_agreements(fit, chosen)):
-            if lab is None:
-                continue
-            algo, params = FIT_CANDIDATES[lab]
-            tail, mix, mix_label = agree
+    upstream = evidence.get('upstream') or {}
+    clear = [[lab for lab, u in (upstream.get(a) or {}).items()
+              if u['share_above'] <= MOSTLY_POSITIVE] for a in axes]
+    chosen = _pick_fit(fit, clear)
+    if chosen is None:
+        return finished({a: r for a in axes if (r := by_rule(a)) is not None})
+    out = {}
+    for axis, lab, agree in zip(axes, chosen, axis_agreements(fit, chosen)):
+        if lab is None:
+            continue
+        algo, params = FIT_CANDIDATES[lab]
+        params = dict(params)
+        if lab in UPSTREAM_CANDIDATES:
+            u = upstream[axis][lab]
+            params['replicate'] = {'population': u['population'], 'algorithm': 'mixture'}
+            out[axis] = (algo, f"{100 * u['share']:.0f}% of the parent is on the positive side; "
+                               f"mixture on '{u['population']}', where "
+                               f"{100 * u['share_above']:.0f}% is", params)
+            continue
+        tail, best, best_label, default = agree
 
-            def num(v):
-                return 'n/a' if v is None else f"{v:.2f}"
-            why = (f"tail unless a mixture agrees {MIXTURE_MARGIN:.2f} better" if lab == 'tail'
-                   else f"best fit: {FIT_LABELS[lab]}")
-            out[axis] = (algo, f"agreement with the shapes as drawn: tail {num(tail)}, "
-                               f"{FIT_LABELS[mix_label or 'mixture']} {num(mix)}; {why}",
-                         dict(params))
-        return out
-    return {a: r for a in axes if (r := by_rule(a)) is not None}
+        def num(v):
+            return 'n/a' if v is None else f"{v:.2f}"
+        why = (f"{default} unless another agrees {MIXTURE_MARGIN:.2f} better" if lab == default
+               else f"best fit: {FIT_LABELS[lab]}")
+        out[axis] = (algo, f"agreement with the shapes as drawn: {default} {num(tail)}, "
+                           f"{FIT_LABELS[best_label or 'mixture']} {num(best)}; {why}", params)
+    return finished(out)
 
 
 def reference_algorithm(evidence: dict) -> str:
@@ -1323,18 +1896,15 @@ def proposed_definition(gate_def: dict, recommendation: str | None = None,
     replicate axis without a source (marked 'default', to be confirmed),
     the debris side for a scatter shape drawn on the debris, and a single
     scatter shape that cuts elsewhere as a threshold gate (see
-    scatter_threshold). A gate no longer imported is returned as it is (a
+    scatter_threshold). A gate on two markers gets sloped thresholds, but for
+    the axes on which straight ones agree better with the shapes as drawn
+    (evidence 'straight'). A gate no longer imported is returned as it is (a
     copy)."""
     if gate_def.get('algorithm') != ag_core.ALGORITHM_IMPORTED:
         return deepcopy(gate_def)
     evidence = evidence or {}
     gate_def = _scatter_source(gate_def, evidence)
-    base = gate_def
-    if evidence.get('drop_axis') and gate_def.get('gate_type') == '2dsep':
-        try:
-            base = without_axis(gate_def, evidence['drop_axis'])
-        except ValueError:
-            base = gate_def
+    base = evidence.get('definition') or gate_def
     axes = proposed_axis_algorithms(gate_def, recommendation, positive_fraction, evidence)
     algorithm = axes.get('x') or convert_target(gate_def, recommendation, positive_fraction,
                                                 evidence)[0]
@@ -1347,7 +1917,8 @@ def proposed_definition(gate_def: dict, recommendation: str | None = None,
         rule = ruled.get(axis)
         if rule and rule[0] == algo:
             for k, v in rule[2].items():
-                gp.setdefault(f'{k}{suffix_of(axis)}', v)
+                name = f'{k}_{axis}' if k in ('replicate', 'expected') else f'{k}{suffix_of(axis)}'
+                gp.setdefault(name, deepcopy(v))
         key = f'replicate_{axis}'
         if algo == ag_core.ALGORITHM_REPLICATE and not isinstance(gp.get(key), dict) \
                 and evidence.get('reference'):
@@ -1360,10 +1931,14 @@ def proposed_definition(gate_def: dict, recommendation: str | None = None,
         for axis in ag_core.threshold_axes(out):
             if ag_core.axis_channel(out, axis) in leaning and ag_core.condition_channel(out, axis):
                 gp.setdefault(ag_core.boundary_shape_key(out, axis), ag_core.BOUNDARY_SLOPED)
-        sloped = ag_core.sloped_axes(out)
+        sloped = [a for a in ag_core.sloped_axes(out) if ag_core.axis_channel(out, a) in leaning]
         shares = [(evidence.get('positive') or {}).get(a) for a in sloped]
-        if sloped and None not in shares and max(shares) < RARE_POSITIVE_FRACTION:
-            gp.setdefault('slope_negatives', ag_core.SLOPE_NEGATIVES_RARE)
+        if sloped and None not in shares and max(shares) < RARE_POSITIVE_FRACTION \
+                and gp.get('slope_negatives') is None:
+            gp['slope_negatives'] = ag_core.SLOPE_NEGATIVES_RARE
+        if evidence.get('main_negatives') or evidence.get('straight'):
+            out = _with_slopes(out, evidence.get('straight') or (),
+                               bool(evidence.get('main_negatives')))
     return out
 
 
@@ -2077,16 +2652,17 @@ def descendants(gate_defs: list[dict], gate_name: str) -> set:
 
 
 def replicate_choices(gate_defs: list[dict], gate_name: str, axis: str,
-                      anchor=_UNSET) -> list[tuple]:
+                      anchor=_UNSET, proposed: dict | None = None) -> list[tuple]:
     """Sources a replicated threshold of *gate_name* on *axis* can come from,
     as (label, source) pairs: other threshold gates separating on the same
     channel (their threshold is copied), then the reference populations
     (the threshold is calculated on their events), the anchor population
     when it lies above the gate (default_reference) and the population the
     axis replicates from now. The gate itself and the gates below it are
-    left out, since they are calculated after it."""
+    left out, since they are calculated after it. *proposed*: the form an
+    imported gate converts to, whose axes and sources then count."""
     by_name = ag_core.gates_by_name(gate_defs)
-    g = by_name.get(gate_name)
+    g = proposed or by_name.get(gate_name)
     if g is None:
         return []
     channel = ag_core.axis_channel(g, axis)

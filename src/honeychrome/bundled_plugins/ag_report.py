@@ -43,7 +43,9 @@ import numpy as np
 import pandas as pd
 
 import ag_core
+import ag_outlines
 import ag_results
+from ag_cell_types import tissue_of_events
 from drc_report import ReportItem
 from honeychrome.view_components.differential_plots import (
     GROUP_COLOURS as _GROUP_COLOURS, make_group_values_figure,
@@ -107,6 +109,12 @@ def pooled_display(display: dict, samples: list[str], gate_name: str,
     return np.concatenate(chunks), np.concatenate(parents), channels or []
 
 
+def pooled_tissue(display: dict, samples: list[str]) -> np.ndarray | None:
+    """Tissue of each event of pooled_display, None when no sample names one."""
+    have = [s for s in samples if display.get(s)]
+    return tissue_of_events(have, [len(display[s]['events']) for s in have])
+
+
 def pooled_population(display: dict, samples: list[str], gate_def: dict, pop: str,
                       max_events: int | None = None, seed: int = 0):
     """Parent-population events of one gate pooled over *samples*, with the
@@ -148,7 +156,7 @@ def pooled_population(display: dict, samples: list[str], gate_def: dict, pop: st
 
 def boundary_fractions(gate_def: dict, boundary: dict, events: np.ndarray | None,
                        channels: list[str], parent_mask: np.ndarray | None,
-                       transforms: dict) -> dict:
+                       transforms: dict, tissue=None) -> dict:
     """{pop: fraction of the parent events} for *boundary* applied to
     untransformed *events* (e.g. the stored boundary on pooled display
     events), so the fractions describe the boundary that is drawn.
@@ -171,7 +179,9 @@ def boundary_fractions(gate_def: dict, boundary: dict, events: np.ndarray | None
               if getattr(transforms.get(ch), 'limits', None) is not None}
     masks = ag_core.population_masks(gate_def, boundary, data,
                                      {ch: i for i, ch in enumerate(gate_chans)},
-                                     axis_limits=limits)
+                                     axis_limits=limits,
+                                     tissue=tissue if tissue is None or isinstance(tissue, str)
+                                     or len(tissue) != len(mask) else tissue[mask])
     return {pop: float(m.mean()) for pop, m in masks.items()}
 
 
@@ -321,7 +331,13 @@ def make_gate_figure(gate_def: dict, boundary: dict, events: np.ndarray | None,
     pos = ax.get_position()
     ax_w = fig.get_figwidth() * pos.width
     ax_h = fig.get_figheight() * pos.height
-    for pop, entry in (boundary or {}).items():
+    drawn, beside = ag_outlines.drawn_boundary(boundary)
+    for tissue, polygon in beside:
+        at = np.asarray(polygon, dtype=float)
+        ax.plot(at[:, 0], at[:, 1], color=colour, linewidth=1.5)
+        ax.text(at[:, 0].mean(), at[:, 1].max(), tissue.replace(';', ', '), color=colour,
+                ha='center', va='bottom', fontsize=GATE_LABEL_FONT)
+    for pop, entry in drawn.items():
         label = (pops.get(pop) or {}).get('label', pop)
         frac = fractions.get(pop)
         text = f"{label}\n{frac * 100:.1f}%" if frac is not None else label
@@ -457,7 +473,7 @@ def build_report_items(*, gate_defs: list[dict], reference_boundaries: dict, mod
                 events, parent, channels = pooled_display(display, samples, _name, _eff)
                 boundary = reference_boundaries.get(_name, {})
                 fractions = boundary_fractions(_eff, boundary, events, channels, parent,
-                                               transforms)
+                                               transforms, pooled_tissue(display, samples))
                 return make_gate_figure(_eff, boundary, events, channels, parent, transforms,
                                         axis_labels, title, fractions=fractions, ax=ax)
 

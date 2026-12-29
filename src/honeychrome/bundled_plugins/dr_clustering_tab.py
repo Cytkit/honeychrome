@@ -13202,6 +13202,21 @@ class ClusterAnnotationTab(QWidget):
         )
         suggest_row.addWidget(self.species_combo)
 
+        suggest_row.addWidget(QLabel("Tissue:"))
+        self.tissue_combo = block_wheel(QComboBox())
+        self.tissue_combo.addItem("Any", "")
+        self.tissue_combo.addItem("Blood", "Blood")
+        for tissue in drc_cluster_id.database_tissues():
+            self.tissue_combo.addItem(tissue, tissue)
+        self.tissue_combo.addItem("Another tissue", "Other")
+        self.tissue_combo.setToolTip(
+            "Leaves out of Suggested Type the cells that live only in another\n"
+            "tissue: with Blood or Another tissue, no cluster is called\n"
+            "Microglia or Kupffer cell. Any compares with every cell type of\n"
+            "the species. Has no effect on MEM Label."
+        )
+        suggest_row.addWidget(self.tissue_combo)
+
         self.compute_suggestions_btn = QPushButton("Compute Cluster ID Suggestions")
         self.compute_suggestions_btn.setToolTip(
             "Scores the channels recorded for THIS clustering run when it "
@@ -13734,7 +13749,7 @@ class ClusterAnnotationTab(QWidget):
             self._suggestions_status.setText(
                 f"Suggestions restored for {len(self._mem_labels)} cluster(s), "
                 f"{n_channels} channel(s), "
-                f"{self.species_combo.currentText()} cell types."
+                f"{self._cell_types_text(details)}."
                 + _cluster_id_reference_text(details)
             )
         else:
@@ -14570,6 +14585,15 @@ class ClusterAnnotationTab(QWidget):
     # Panel 4 — Cluster ID suggestions
     # ------------------------------------------------------------------
 
+    def _cell_types_text(self, details: dict | None = None) -> str:
+        """The cell types the suggestions were compared with, in words."""
+        details = details or {}
+        i = self.species_combo.findData(details.get('species', self.species_combo.currentData()))
+        species = self.species_combo.itemText(max(i, 0))
+        tissue = (details.get('tissue') if details else self.tissue_combo.currentData()) or ''
+        text = self.tissue_combo.itemText(self.tissue_combo.findData(tissue)) if tissue else ''
+        return f"{species} cell types" + (f" ({text.lower()})" if text else '')
+
     def _compute_cluster_id_suggestions(self):
         """
         Runs both suggestion mechanisms for the selected run over the
@@ -14655,6 +14679,7 @@ class ClusterAnnotationTab(QWidget):
 
         mem_threshold = self.mem_threshold_spin.value()
         species = self.species_combo.currentData()
+        tissue = self.tissue_combo.currentData() or None
         mem_reference = self.mem_reference_combo.currentData()
         anchor, anchor_note = drc_cluster_id.resolve_run_anchor(
             self.controller, cl_run, self.anchor_combo.currentData() or '')
@@ -14699,6 +14724,7 @@ class ClusterAnnotationTab(QWidget):
                         self_._cl_run, self_._channels,
                         mem_threshold=self_._mem_threshold,
                         species=self_._species,
+                        tissue=tissue,
                         progress_callback=lambda n: self_.progress.emit(n),
                         af_state=self_._af_state,
                         unstained_af_states=self_._unstained_af_states,
@@ -14717,14 +14743,14 @@ class ClusterAnnotationTab(QWidget):
         worker.progress.connect(self._suggestions_progress.setValue)
         worker.finished.connect(
             lambda success, err, result, run_id=cl_run.get('run_id'), n_channels=len(channels),
-                   note=anchor_note:
-                self._on_cluster_id_finished(success, err, result, run_id, n_channels, note)
+                   note=anchor_note, chosen={'species': species, 'tissue': tissue or ''}:
+                self._on_cluster_id_finished(success, err, result, run_id, n_channels, note, chosen)
         )
         self._cluster_id_worker = worker
         worker.start()
 
     def _on_cluster_id_finished(self, success: bool, error_msg: str, result, run_id, n_channels,
-                                anchor_note: str = ''):
+                                anchor_note: str = '', chosen: dict | None = None):
         self._cluster_id_worker = None
         self.compute_suggestions_btn.setEnabled(True)
         self._suggestions_progress.setVisible(False)
@@ -14740,6 +14766,7 @@ class ClusterAnnotationTab(QWidget):
             return
 
         mem_labels, _mem_scores, cell_type_df, unmatched_markers, details = result
+        details = {**details, **(chosen or {})}
         self._mem_labels = mem_labels
         self._cell_type_df = cell_type_df
         self._suggestions_run_id = run_id
@@ -14769,7 +14796,7 @@ class ClusterAnnotationTab(QWidget):
         self._suggestions_status.setText(
             f"Suggestions ready for {len(mem_labels)} cluster(s), "
             f"{n_channels + n_extra} channel(s) ({n_extra} beyond the run's clustering channels), "
-            f"{self.species_combo.currentText()} cell types."
+            f"{self._cell_types_text(details)}."
             + _cluster_id_reference_text(details)
             + (f" {anchor_note}" if anchor_note else '')
         )
@@ -16024,6 +16051,8 @@ class PluginWidget(QWidget):
                     s.setValue('annotation_channels_checked', cat._checked_channels())
                     if hasattr(cat, 'species_combo'):
                         s.setValue('cluster_id_species', cat.species_combo.currentData() or 'human')
+                    if hasattr(cat, 'tissue_combo'):
+                        s.setValue('cluster_id_tissue', cat.tissue_combo.currentData() or '')
                     if hasattr(cat, 'mem_reference_combo'):
                         s.setValue('cluster_id_mem_reference',
                                    cat.mem_reference_combo.currentData()
@@ -16472,6 +16501,7 @@ class PluginWidget(QWidget):
             self._pending_annotation_channels = _qs_list(
                 s, 'annotation_channels_checked')
             self._pending_cluster_id_species = s.value('cluster_id_species', 'human')
+            self._pending_cluster_id_tissue = s.value('cluster_id_tissue', '')
             self._pending_cluster_id_mem_reference = s.value(
                 'cluster_id_mem_reference', drc_cluster_id.MEM_REFERENCE_CLUSTERS)
             self._pending_cluster_id_anchor = s.value('cluster_id_anchor', '')
@@ -17085,6 +17115,10 @@ class PluginWidget(QWidget):
             idx = cat.species_combo.findData(getattr(self, '_pending_cluster_id_species', 'human'))
             if idx >= 0:
                 cat.species_combo.setCurrentIndex(idx)
+        if hasattr(cat, 'tissue_combo'):
+            idx = cat.tissue_combo.findData(getattr(self, '_pending_cluster_id_tissue', '') or '')
+            if idx >= 0:
+                cat.tissue_combo.setCurrentIndex(idx)
         if hasattr(cat, 'mem_reference_combo'):
             idx = cat.mem_reference_combo.findData(getattr(
                 self, '_pending_cluster_id_mem_reference', drc_cluster_id.MEM_REFERENCE_CLUSTERS))

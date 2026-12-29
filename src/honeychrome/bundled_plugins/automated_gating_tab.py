@@ -118,8 +118,10 @@ import ag_coherence  # noqa: E402
 import ag_fsea  # noqa: E402
 import ag_fsea_ui  # noqa: E402
 import ag_help_texts  # noqa: E402
+import ag_outlines  # noqa: E402
 import ag_report  # noqa: E402
 import ag_results  # noqa: E402
+from ag_cell_types import tissue_of_sample  # noqa: E402
 import transforms_panel as tp  # noqa: E402
 from ag_widgets import (  # noqa: E402
     FilterBar, PopulationTree, add_concertina_page, block_wheel, make_concertina,
@@ -762,7 +764,9 @@ def _make_gate_tile(gate_def: dict, boundary: dict, events: np.ndarray | None,
     regions = ag_core.population_regions(gate_def, boundary)
     fractions = fractions or {}
     plot_w, plot_h = tile_size - _TILE_AXIS_PX[0], tile_size - _TILE_AXIS_PX[1]
-    for pop, entry in (boundary or {}).items():
+    drawn, beside = ag_outlines.drawn_boundary(boundary)
+    ag_builder._draw_outlines(vb, beside, colour)
+    for pop, entry in drawn.items():
         width = 2.5 if pop == highlight else 1.5
         label = (gate_def.get('populations') or {}).get(pop, {}).get('label', pop)
         frac = fractions.get(pop)
@@ -863,7 +867,8 @@ def measure_unstained_background(experiment_dir, keys, snap, gate_defs: list[dic
             continue
         data_t = ag_core.transform_columns(out['unmixed'], channels, transforms)
         result = ag_core.run_gating(defs, data_t, index, reference=boundaries,
-                                    axis_limits=limits, transforms=transforms)
+                                    axis_limits=limits, transforms=transforms,
+                                    tissue=tissue_of_sample(key))
         mask = result.population_mask(gate, pop)
         n = int(mask.sum()) if mask is not None else 0
         events[key] = n
@@ -962,7 +967,7 @@ class _GatingWorker(QThread):
                     modes=self._modes, drift_limit=self._drift_limit,
                     drift_action=self._drift_action, axis_limits=limits,
                     stop_check=self._stopping, transforms=self._transforms,
-                    borrow_below=self._borrow_below,
+                    borrow_below=self._borrow_below, tissue=tissue_of_sample(key),
                 )
             except ag_core.GatingStopped:
                 break
@@ -1897,7 +1902,8 @@ class RunTab(QWidget):
             events, parent, channels = self._pooled(st.gated_samples(), eff)
             boundary = st.reference_boundaries().get(name, {})
             fractions = ag_report.boundary_fractions(eff, boundary, events, channels,
-                                                     parent, ctx['transforms'])
+                                                     parent, ctx['transforms'],
+                                                     ag_report.pooled_tissue(st.display, st.gated_samples()))
             mode = st.modes.get(name, ag_core.MODE_FIXED)
             n_flag = sum(1 for k in st.summaries
                          if ((st.summaries[k].get('status') or {}).get(name) or {}).get('flag'))

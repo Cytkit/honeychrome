@@ -72,6 +72,7 @@ Model application modes
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import heapq
 import json
@@ -256,6 +257,10 @@ MIN_EVENTS = 10
 # Above this many events, kernel densities are computed from finely binned
 # events (see _kde_grid) instead of summing one kernel per event.
 KDE_EXACT_MAX_EVENTS = 20_000
+
+# Densities and split boundaries kept for the same events (see _remembered).
+KDE_CACHE_SIZE = 512
+SLOPE_CACHE_SIZE = 256
 
 # Shape of a threshold (gate_param 'boundary_shape' of a 1dsep gate,
 # 'boundary_shape_x' / 'boundary_shape_y' of a 2dsep gate): one value
@@ -1064,6 +1069,48 @@ def crop_to_region(col: np.ndarray, lo_frac: float, hi_frac: float) -> np.ndarra
     return col[(col >= floor) & (col <= ceiling)]
 
 
+def _content_key(value):
+    """Hashable key of an argument by content (arrays by their digest)."""
+    if isinstance(value, np.ndarray):
+        return (hashlib.blake2b(value.tobytes(), digest_size=16).hexdigest(), value.shape,
+                value.dtype.str)
+    if isinstance(value, dict):
+        return tuple((k, _content_key(value[k])) for k in sorted(value))
+    if isinstance(value, (list, tuple)):
+        return tuple(_content_key(v) for v in value)
+    return value
+
+
+def _remembered(size: int):
+    """Decorator: the results of the last *size* different calls are kept,
+    keyed by the content of the arguments. Comparing candidate thresholds
+    calculates the same densities and slopes on the same events many times.
+    Arrays in the results are read-only; safe to call from several threads."""
+    def wrap(function):
+        kept: OrderedDict = OrderedDict()
+        lock = threading.Lock()
+
+        @functools.wraps(function)
+        def call(*args, **kwargs):
+            key = (_content_key(args), _content_key(kwargs))
+            with lock:
+                if key in kept:
+                    kept.move_to_end(key)
+                    return kept[key]
+            out = function(*args, **kwargs)
+            for part in out if isinstance(out, tuple) else (out,):
+                if isinstance(part, np.ndarray):
+                    part.setflags(write=False)
+            with lock:
+                kept[key] = out
+                while len(kept) > size:
+                    kept.popitem(last=False)
+            return out
+        return call
+    return wrap
+
+
+@_remembered(KDE_CACHE_SIZE)
 def _kde_grid(x: np.ndarray, n_grid: int = 512):
     """Gaussian kernel density of *x* (Scott's bandwidth, as scipy's
     gaussian_kde) at *n_grid* points spanning its range.
@@ -1281,14 +1328,59 @@ _mixture_cache: OrderedDict = OrderedDict()
 _mixture_cache_lock = threading.Lock()
 
 
+def _fit_mixture_1d(x: np.ndarray, n_components: int, seed: int, tol: float = 1e-3,
+                    max_iter: int = 200, floor: float = 1e-6) -> tuple:
+    """(means, weights, standard deviations) of a Gaussian mixture fitted to
+    the 1-D array *x* by expectation maximisation, started from k-means
+    clusters. The same steps, start and stopping rule as scikit-learn's
+    GaussianMixture (n_init 1), written for one dimension, where it takes a
+    fraction of the time: each step shares every event out between the
+    components by their density there, then sets each component to the
+    weighted mean, variance (plus *floor*) and share of its events, until the
+    mean log-likelihood changes by less than *tol*."""
+    from sklearn.cluster import KMeans
+    n, k = len(x), int(n_components)
+    if n < k:
+        raise ValueError(f"{n} events are too few for {k} components")
+    start = KMeans(n_clusters=k, n_init=1, random_state=np.random.RandomState(seed)) \
+        .fit(x.reshape(-1, 1)).labels_
+    tiny = 10 * np.finfo(float).eps
+    share = np.zeros((k, n))
+    share[start, np.arange(n)] = 1.0
+    squares = x * x
+    bound = change = -np.inf
+    buffer = np.empty_like(share)
+    for step in range(max_iter + 1):
+        total = share.sum(axis=1) + tiny
+        means = share @ x / total
+        # The weighted variance about the mean, from the raw moments
+        spread = (share @ squares - 2.0 * means * (share @ x) + means ** 2 * share.sum(axis=1)) \
+            / total + floor
+        weights = total / total.sum()
+        if abs(change) < tol or step == max_iter:
+            break
+        for j in range(k):
+            np.subtract(x, means[j], out=buffer[j])
+            np.multiply(buffer[j], buffer[j], out=buffer[j])
+            buffer[j] *= -0.5 / spread[j]
+            buffer[j] += np.log(weights[j]) - 0.5 * np.log(2.0 * np.pi * spread[j])
+        # Relative to the likeliest component, so that far events do not underflow
+        top = buffer.max(axis=0)
+        np.subtract(buffer, top, out=share)
+        np.exp(share, out=share)
+        norm = share.sum(axis=0)
+        share /= norm
+        previous, bound = bound, float((top + np.log(norm)).mean())
+        change = bound - previous
+    return means, weights, np.sqrt(spread)
+
+
 def _fitted_mixture(x: np.ndarray, n_components: int, seed: int) -> tuple:
     """(means, weights, standard deviations) of a 1-D Gaussian mixture
     fitted to the float array *x*. A fit of the same events, in the same
     memory layout (which can change a fit in its last digits), with the same
     number of components and seed is returned from the cache; the arrays
     are read-only."""
-    from sklearn.mixture import GaussianMixture
-
     key = (hashlib.blake2b(x.tobytes(), digest_size=16).hexdigest(), x.shape, x.strides,
            int(n_components), int(seed))
     with _mixture_cache_lock:
@@ -1296,11 +1388,7 @@ def _fitted_mixture(x: np.ndarray, n_components: int, seed: int) -> tuple:
         if fit is not None:
             _mixture_cache.move_to_end(key)
             return fit
-    gm = GaussianMixture(n_components=int(n_components), covariance_type='full',
-                         random_state=seed, max_iter=200)
-    gm.fit(x.reshape(-1, 1))
-    fit = (gm.means_.ravel().copy(), gm.weights_.ravel().copy(),
-           np.sqrt(gm.covariances_.ravel()))
+    fit = _fit_mixture_1d(x, n_components, seed)
     for arr in fit:
         arr.setflags(write=False)
     with _mixture_cache_lock:
@@ -1480,7 +1568,9 @@ def threshold_factor(gate_param: dict | None, suffix: str = '') -> float:
 def threshold_shift(gate_param: dict | None, axis: str) -> float:
     """Shift of one axis's threshold on the display scale
     (``threshold_shift_x`` / ``threshold_shift_y``), added whenever the
-    threshold is calculated. AutoGating's backgating writes it."""
+    threshold is calculated, or of a singlet band's lower edge as the log10
+    of the height-to-area ratio (*axis* 'ratio'). Written by backgating
+    (ag_backgating)."""
     try:
         v = float((gate_param or {}).get(f'threshold_shift_{axis}') or 0.0)
     except (TypeError, ValueError):
@@ -1732,6 +1822,7 @@ def _rare_boundary(v: np.ndarray, c: np.ndarray, params: dict,
     return np.asarray(clean_knots(knots), dtype=float), ''
 
 
+@_remembered(SLOPE_CACHE_SIZE)
 def fit_split_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
                         params: dict | None = None) -> tuple[np.ndarray | None, str]:
     """A boundary on *values* (FOXP3) from the cells negative and the cells
@@ -2325,7 +2416,8 @@ class GateCalculator:
         The 'singlets_mixture' algorithm instead takes the band from the
         populations on the height-to-area ratio (singlet_ratio_band), so
         populations with different ratios (neutrophils and lymphocytes)
-        are not mistaken for spread, and runs it from the lowest event to
+        are not mistaken for spread, moves its lower edge by gate_param
+        ``threshold_shift_ratio`` (log10 of the ratio), and runs it from the lowest event to
         the saturation cut or the top of the axis. It needs debris removed
         upstream (a 'not_debris' gate)."""
         import statsmodels.api as sm
@@ -2356,6 +2448,7 @@ class GateCalculator:
         pop = next(iter(gate_def.get('populations') or {'in': {}}))
         if gate_def.get('algorithm') == 'singlets_mixture':
             lo_r, hi_r = singlet_ratio_band(x, y, width_sd)
+            lo_r *= 10.0 ** threshold_shift(gp, 'ratio')
             x_left = float(x.min())
             x_right = x_pile if x_pile is not None else self._limits(gate_def['gate_marker_x'],
                                                                       full_x)[1]
@@ -3167,7 +3260,8 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
                        transforms: dict | None = None,
                        notes: list | None = None,
                        axis_limits: dict | None = None,
-                       borrow_below: int = 0) -> tuple[dict, str]:
+                       borrow_below: int = 0,
+                       cache: dict | None = None) -> tuple[dict, str]:
     """Copy of *gate_def* (an effective definition) with the thresholds of
     its replicated axes fixed in ``gate_param['fixed_threshold_x/y']``, and
     the knots of its sloped replicated axes in ``fixed_curve_x/y``.
@@ -3187,13 +3281,30 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
     Thresholds that the populations above place better are fixed too: see
     ag_thresholds_above.thresholds_from_above (gates on two markers with
     SLOPE_NEGATIVES_AUTO) and, with *borrow_below* above 0,
-    ag_thresholds_above.borrow_thresholds.
+    ag_thresholds_above.borrow_thresholds. An algorithm chosen from the
+    expected expression that does not suit the cells is replaced
+    (ag_population_shape; *cache*: a dict shared by the gates of one run).
     """
+    import ag_population_shape
     import ag_thresholds_above as above
     gate_def = above.thresholds_from_above(gate_def, data, channel_index, result, by_name,
                                            transforms, notes)
+    gate_def = ag_population_shape.thresholds_by_shape(gate_def, data, channel_index, result,
+                                                       by_name, transforms, notes, cache)
     gate_def = above.borrow_thresholds(gate_def, data, channel_index, result, by_name,
                                        borrow_below, notes)
+    return fix_replicated_axes(gate_def, data, channel_index, result, by_name, transforms, notes,
+                               axis_limits)
+
+
+def fix_replicated_axes(gate_def: dict, data: np.ndarray, channel_index: dict,
+                        result: 'GatingResult', by_name: dict, transforms: dict | None = None,
+                        notes: list | None = None, axis_limits: dict | None = None
+                        ) -> tuple[dict, str]:
+    """The part of resolve_replicates for the axes set to replicate, and the
+    events above the parent that a split boundary uses: thresholds that the
+    gate calculates itself stay as they are."""
+    import ag_thresholds_above as above
     gate_def = above.with_events_above_parent(gate_def, data, channel_index, result, by_name)
     sources = replicate_sources(gate_def)
     if not sources:
@@ -3282,13 +3393,16 @@ def _edge_clamped(values: np.ndarray, limits) -> np.ndarray:
     return np.clip(values, lo + eps, hi - eps)
 
 def population_masks(gate_def: dict, boundary: dict, data: np.ndarray,
-                     channel_index: dict, axis_limits: dict | None = None) -> dict[str, np.ndarray]:
+                     channel_index: dict, axis_limits: dict | None = None,
+                     tissue=None) -> dict[str, np.ndarray]:
     """Boolean masks over *data* rows for each population of one gate.
 
     *gate_def* must be the effective definition (see effective_gate_def).
     axis_limits : {channel: (lo, hi)} display limits; polygons and ranges
                   test off-scale events on the axis edge (see the module
                   notes). Thresholds are open-ended and ignore them.
+    tissue      : tissue of the events (one name, or an array), which chooses
+                  among the outlines of a population (ag_outlines).
     Returns {} when a channel is missing or the boundary is empty.
     """
     if not boundary:
@@ -3330,6 +3444,9 @@ def population_masks(gate_def: dict, boundary: dict, data: np.ndarray,
         above_y = y >= (curve_values(curve_y, x) if curve_y is not None else float(ty))
         for pop in boundary:
             masks[pop] = quadrant_mask(regions.get(pop, 'x+y+'), above_x, above_y)
+        if any(entry.get('outlines') for entry in boundary.values()):
+            import ag_outlines
+            masks = ag_outlines.outline_masks(masks, boundary, x, y, tissue)
         return masks
 
     from matplotlib.path import Path as MplPath
@@ -3445,6 +3562,41 @@ class GatingResult:
         return (self.masks.get(gate_name) or {}).get(pop_name)
 
 
+class TissueOfEvents:
+    """Tissue of each event of one array: one name for all, or an array."""
+
+    def __init__(self, tissue, n: int):
+        self.one = tissue if isinstance(tissue, str) else None
+        self.each = None if tissue is None or isinstance(tissue, str) or len(tissue) != n \
+            else np.asarray(tissue)
+
+    def of(self, mask: np.ndarray):
+        return self.one if self.each is None else self.each[mask]
+
+    def where_lives(self, population: dict | None, mask: np.ndarray) -> np.ndarray | None:
+        """Which events of *mask* are from a sample that can hold the
+        population; None when it can live in all of them."""
+        from ag_cell_types import lives_here
+        lives_in = (population or {}).get('tissue')
+        if not lives_in or (self.one is None and self.each is None):
+            return None
+        if self.each is None:
+            return None if lives_here(lives_in, self.one) else np.zeros(int(mask.sum()), dtype=bool)
+        names, at = np.unique(self.each[mask], return_inverse=True)
+        return np.array([lives_here(lives_in, str(t)) for t in names], dtype=bool)[at]
+
+    def where_any_lives(self, gate_def: dict, mask: np.ndarray) -> np.ndarray | None:
+        """Which events of *mask* set the thresholds of a gate: those of the
+        tissues that its tissue-specific populations live in, or None for all
+        (also when these are too few)."""
+        special = [p for p in (gate_def.get('populations') or {}).values() if (p or {}).get('tissue')]
+        here = [self.where_lives(p, mask) for p in special]
+        if not here or any(h is None for h in here):
+            return None
+        rows = np.logical_or.reduce(here)
+        return rows if int(rows.sum()) >= MIN_EVENTS else None
+
+
 def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                reference: dict | None = None, modes: dict | None = None,
                default_mode: str = MODE_FIXED,
@@ -3452,7 +3604,8 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                drift_action: str = 'flag',
                axis_limits: dict | None = None,
                stop_check=None, keep_partial: bool = False,
-               transforms: dict | None = None, borrow_below: int = 0) -> GatingResult:
+               transforms: dict | None = None, borrow_below: int = 0,
+               tissue=None) -> GatingResult:
     """Run a gate hierarchy on one transformed event array.
 
     Without *reference* every gate is calculated from the data (training).
@@ -3470,9 +3623,18 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
     With *borrow_below*, tail thresholds of a calculated gate whose parent
     has fewer events than this are calculated on a larger population above
     it (ag_thresholds_above.borrow_thresholds); 0 always uses the parent.
+    *tissue* names the tissue of the events (one name, or an array with one
+    per event; several joined by ';'). A population that lives in one tissue
+    (``populations[pop]['tissue']``) is left out where the tissue is another,
+    with the gates below it, and its gate is calculated on the events of its
+    own tissue (ag_outlines, ag_cell_types.lives_here).
     """
+    import ag_outlines
     data = np.asarray(data)
     n = len(data)
+    tissues = TissueOfEvents(tissue, n)
+    elsewhere: set[str] = set()          # populations of other tissues
+    shape_cache: dict = {}
     by_name = gates_by_name(gate_defs)
     calc = GateCalculator(axis_limits, transforms)
     modes = modes or {}
@@ -3491,6 +3653,12 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
         if parent_gate:
             parent_pop = gate_def.get('parent_popul')
             parent_mask = result.population_mask(parent_gate, parent_pop)
+            if population_key(parent_gate, parent_pop) in elsewhere:
+                elsewhere |= {population_key(name, p) for p in population_regions(eff)}
+                result.status[name] = {'source': None, 'drift': None, 'flag': None,
+                                       'message': f"{parent_gate}/{parent_pop} is not a population "
+                                                  "of this tissue"}
+                continue
             if parent_mask is None:
                 result.status[name] = {'source': None, 'drift': None, 'flag': 'skipped',
                                        'message': f"parent population {parent_gate}/{parent_pop} "
@@ -3499,6 +3667,7 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
         else:
             parent_mask = root
         parent_data = data[parent_mask]
+        parent_tissue = tissues.of(parent_mask)
 
         ref = (reference or {}).get(name)
         mode = modes.get(name, default_mode) if reference is not None else MODE_RECALCULATE
@@ -3517,13 +3686,21 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                 resolved, reason = resolve_replicates(eff, data, channel_index, result, by_name,
                                                       transforms=calc.transforms, notes=notes,
                                                       axis_limits=calc.axis_limits,
-                                                      borrow_below=borrow_below)
+                                                      borrow_below=borrow_below, cache=shape_cache)
                 if resolved is None:
                     status['message'] = reason
                     boundary = {}
                 else:
-                    boundary = calc.calculate(parent_data, resolved, channel_index,
+                    if parent_gate:
+                        resolved = ag_outlines.limit_to_outline(
+                            resolved, by_name.get(parent_gate),
+                            (result.boundaries.get(parent_gate) or {}).get(parent_pop))
+                    here = tissues.where_any_lives(eff, parent_mask)
+                    own = parent_data if here is None else parent_data[here]
+                    boundary = calc.calculate(own, resolved, channel_index,
                                               trained=result.boundaries, by_name=by_name)
+                    boundary = ag_outlines.add_outlines(eff, boundary, parent_data, channel_index,
+                                                        parent_tissue, ref)
                     notes.extend(calc.notes)
                     if notes:
                         log.warning("gate %s: %s", name, '; '.join(notes))
@@ -3556,7 +3733,7 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
         if not boundary:
             continue
         masks_parent = population_masks(eff, boundary, parent_data, channel_index,
-                                        axis_limits=calc.axis_limits)
+                                        axis_limits=calc.axis_limits, tissue=parent_tissue)
         if not masks_parent:
             status['flag'] = status['flag'] or 'failed'
             status['message'] = status['message'] or 'gate channels not in the data'
@@ -3565,6 +3742,12 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
         full_masks = {}
         n_parent = int(parent_mask.sum())
         for pop, m in masks_parent.items():
+            here = tissues.where_lives((eff.get('populations') or {}).get(pop), parent_mask)
+            if here is not None:
+                if len(here) and not here.any():
+                    elsewhere.add(population_key(name, pop))
+                    continue
+                m = m & here
             full = np.zeros(n, dtype=bool)
             full[parent_idx[m]] = True
             full_masks[pop] = full
@@ -3580,7 +3763,8 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
 
 def train_boundaries(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                      axis_limits: dict | None = None, done: dict | None = None,
-                     stop_check=None, transforms: dict | None = None) -> GatingResult:
+                     stop_check=None, transforms: dict | None = None,
+                     tissue=None) -> GatingResult:
     """Calculate every gate from pooled training data (see run_gating).
 
     done       : {gate: boundary} already trained (a paused training run);
@@ -3593,12 +3777,12 @@ def train_boundaries(gate_defs: list[dict], data: np.ndarray, channel_index: dic
     if not done:
         return run_gating(gate_defs, data, channel_index, reference=None,
                           axis_limits=axis_limits, stop_check=stop_check, keep_partial=True,
-                          transforms=transforms)
+                          transforms=transforms, tissue=tissue)
     modes = {g['gate_name']: (MODE_FIXED if g['gate_name'] in done else MODE_RECALCULATE)
              for g in gate_defs}
     result = run_gating(gate_defs, data, channel_index, reference=dict(done), modes=modes,
                         axis_limits=axis_limits, stop_check=stop_check, keep_partial=True,
-                        transforms=transforms)
+                        transforms=transforms, tissue=tissue)
     for status in result.status.values():
         if status.get('source') in ('recalculated', 'fixed'):
             status['source'] = 'trained'
@@ -3916,6 +4100,13 @@ def remap_boundaries(gate_defs: list[dict], boundaries: dict, src_params: dict,
                 entry[f'curve_{axis}'] = clean_knots(knots)
             if entry.get('range') is not None and convs[0]:
                 entry['range'] = [float(v) for v in _convert(entry['range'], *convs[0])]
+            for outline in entry.get('outlines') or []:
+                points = densify_polygon(np.asarray(outline['boundary'], dtype=float),
+                                         points_per_edge, max_spacing=DENSIFY_SPACING)
+                for k in range(min(2, len(convs))):
+                    if convs[k]:
+                        points[:, k] = _convert(points[:, k], *convs[k])
+                outline['boundary'] = simplify_polygon(points, SIMPLIFY_TOLERANCE).tolist()
             coords = np.asarray(entry.get('boundary') or [], dtype=float)
             if coords.ndim == 2 and coords.shape[1] == 2 and len(coords):
                 dense = points_per_edge > 1 and (eff.get('gate_type') in POLYGON_TYPES or shape)
@@ -4385,7 +4576,7 @@ def sloped_export_outlines(gate_def: dict, entries: dict) -> dict:
 
 
 def model_to_gating_strategy(gate_defs: list[dict], boundaries: dict, transformations: dict,
-                             gate_name_prefix: str = ''):
+                             gate_name_prefix: str = '', tissue: str | None = None):
     """Build a FlowKit GatingStrategy from model gates, in Honeychrome's
     conventions: coordinates on the transformed scale with
     ``transformation_ref`` set to the channel.
@@ -4396,11 +4587,16 @@ def model_to_gating_strategy(gate_defs: list[dict], boundaries: dict, transforma
     region of three quadrants, or of two opposite ones, a polygon gate on
     its outline; a gate with a sloped threshold, a polygon gate reaching far
     past the data, see sloped_export_outlines); polygon gates become polygon
-    gates, and a population outside one its complement. Each population is a gate named
+    gates, and a population outside one its complement. A population with an
+    elliptical outline for samples of *tissue* becomes that polygon, and one
+    that does not live in *tissue* is left out. Each population is a gate named
     ``{prefix}{gate}/{pop}``, nested under its parent population.
     """
     import flowkit as fk
     from flowkit import gates as fk_gates
+
+    import ag_outlines
+    from ag_cell_types import lives_here
 
     def dim(ch, lo=None, hi=None):
         tref = ch if getattr(transformations.get(ch), 'xform', None) is not None else None
@@ -4428,11 +4624,17 @@ def model_to_gating_strategy(gate_defs: list[dict], boundaries: dict, transforma
         else:
             gate_path = ('root',)
         regions = population_regions(eff, entries)
+        entries, _beside = ag_outlines.drawn_boundary(entries, tissue)
         for pop, entry in entries.items():
             key = population_key(name, pop)
             gname = gate_name_prefix + key
             gtype = eff.get('gate_type')
-            if gtype in THRESHOLD_TYPES and any(entry_curve(entry, a) is not None
+            if not lives_here(((eff.get('populations') or {}).get(pop) or {}).get('tissue'), tissue):
+                continue
+            if entry.get('outlined'):
+                gate = fk_gates.PolygonGate(gname, [dim(chans[0]), dim(chans[1])],
+                                            [tuple(v) for v in entry['boundary']])
+            elif gtype in THRESHOLD_TYPES and any(entry_curve(entry, a) is not None
                                                  for a in ('x', 'y')):
                 verts = [tuple(v) for v in sloped_export_outlines(eff, entries).get(pop, [])]
                 y_ch = eff.get('gate_marker_y')
