@@ -63,7 +63,8 @@ def test_trend_plot_draws_samples_curve_and_band():
     FigureCanvasAgg(fig).draw()
     ax = fig.axes[0]
     assert len(ax.collections) >= 3          # band, samples, hover overlay
-    assert 'partial R²' in ax.get_title()
+    title = ' '.join(ax.get_title().split())     # where the lines break depends on the font
+    assert 'partial R²' in title
     table = tp.trend_plot_table(inputs['time'], inputs['values'], inputs['groups'],
                                 inputs['samples'], grid=inputs['grid'], curve=inputs['curve'],
                                 curve_se=inputs['curve_se'], df2=inputs['row']['df2'],
