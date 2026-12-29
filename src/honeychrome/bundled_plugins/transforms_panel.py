@@ -10,15 +10,20 @@ window's plots:
                           cytometry plots (lower half of a logicle axis: the
                           width basis W; upper half: the displayed range).
                           Auto-transform sets W per channel from the events
-                          shown (Parks, Roederer & Moore 2006), and the
+                          (Parks, Roederer & Moore 2006, made robust to
+                          channels with almost no negative events), and the
                           parameters can be saved to and loaded from CSV.
                           Subclasses provide the events and what happens
                           when a transform changes.
   • PopulationTransformsPanel
                         — the inspector for the gating plugins: the events
                           are one population of the experiment's gating
-                          hierarchy, pooled over a few samples that are
-                          loaded and unmixed in the background.
+                          hierarchy, pooled over the samples chosen with a
+                          SampleSelector, loaded and unmixed in the
+                          background.
+  • SampleSelector      — a button that opens a ticked tree of the
+                          experiment's samples, grouped by folder (all,
+                          none, invert, filter by name).
   • TransformSet        — a plugin's transforms as Honeychrome Transform
                           objects, built from and saved as parameter dicts.
 
@@ -37,8 +42,9 @@ import numpy as np
 
 from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+    QScrollArea, QSizePolicy, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator,
     QVBoxLayout, QWidget,
 )
 
@@ -46,6 +52,7 @@ import honeychrome.settings as hc_settings
 from honeychrome.controller_components.job_gate import wait_if_busy
 
 __all__ = ['TransformInspector', 'PopulationTransformsPanel', 'TransformSet', 'BiplotTile',
+           'SampleSelector', 'split_by_counts',
            'transform_params', 'transform_from_params', 'parks_moore_w',
            'antigen_dash_labels', 'default_population', 'pool_population_events',
            'SKIP_CHANNELS', 'TRANSFORM_TARGET_EVENTS']
@@ -61,6 +68,14 @@ TRANSFORM_TARGET_EVENTS = 30_000
 # times the 5th-percentile negative value (W rises by log10(k) / 2), keeping
 # the negative tail on scale rather than piled up at the axis edge.
 AUTO_W_HEADROOM = 2
+# A sample's negative events count towards Auto-transform only when they are
+# a population: at least this fraction of its events and (for an estimate of
+# its own) at least this many events. Below that, the negatives are mostly
+# outliers and their 5th percentile says nothing about the spread at zero.
+AUTO_W_MIN_NEGATIVE_FRACTION = 0.01
+AUTO_W_MIN_NEGATIVE_EVENTS = 50
+# Fewest events read from each sample when many samples share the target.
+MIN_EVENTS_PER_SAMPLE = 2_000
 # Most events read from one sample while topping up a rare population.
 MAX_EVENTS_READ_PER_SAMPLE = 2_000_000
 
@@ -129,22 +144,73 @@ def transform_from_params(params: dict, template=None):
     return tr
 
 
-def parks_moore_w(arrays, top: float, decades: float) -> float:
+def negative_reference(arrays) -> float | None:
+    """The negative value r of Parks, Roederer & Moore 2006 for one channel,
+    with *arrays* one array per sample.
+
+    A sample counts only when its negative events are a population (at
+    least AUTO_W_MIN_NEGATIVE_FRACTION of its events): in a channel where
+    nearly every event is positive, the few negative events are outliers
+    whose 5th percentile can lie a hundred times further out than the
+    spread at zero. r is the median over the samples with at least
+    AUTO_W_MIN_NEGATIVE_EVENTS negative events of each one's 5th percentile
+    of the negative events, so one sample cannot set it; when no sample has
+    that many, the 5th percentile of the counted samples' negative events
+    pooled, if they reach AUTO_W_MIN_NEGATIVE_EVENTS together. None when
+    no sample counts."""
+    own, counted = [], []
+    for a in arrays:
+        a = np.asarray(a, dtype=float)
+        a = a[np.isfinite(a)]
+        if not len(a):
+            continue
+        neg = a[a < 0]
+        if not len(neg) or len(neg) < AUTO_W_MIN_NEGATIVE_FRACTION * len(a):
+            continue
+        counted.append(neg)
+        if len(neg) >= AUTO_W_MIN_NEGATIVE_EVENTS:
+            own.append(float(np.percentile(neg, 5)))
+    if own:
+        return float(np.median(own))
+    if counted and sum(len(n) for n in counted) >= AUTO_W_MIN_NEGATIVE_EVENTS:
+        return float(np.percentile(np.concatenate(counted), 5))
+    return None
+
+
+def parks_moore_w(arrays, top: float, decades: float) -> float | None:
     """Logicle width basis for one channel, after Parks, Roederer & Moore
-    2006 (Eq. 6): W = (M − log10(T / (k·|r|))) / 2, with r the 5th percentile
-    of the negative events pooled over *arrays*, k = AUTO_W_HEADROOM, T the
-    channel's top of scale and M the channel's own logicle M (decades); 0.5
-    without negative events. Clamped to [0, M/2]."""
-    negatives = [np.asarray(a)[np.asarray(a) < 0] for a in arrays]
-    negatives = [a for a in negatives if len(a)]
-    if not negatives:
-        return 0.5
-    r = float(np.percentile(np.concatenate(negatives), 5))
+    2006 (Eq. 6): W = (M − log10(T / (k·|r|))) / 2, with r from
+    negative_reference(*arrays*) (one array per sample), k =
+    AUTO_W_HEADROOM, T the channel's top of scale and M the channel's own
+    logicle M (decades). Clamped to [0, M/2]. None when the channel has no
+    negative population to set W from."""
+    r = negative_reference(arrays)
+    if r is None:
+        return None
     try:
         w = (decades - math.log10(top / (AUTO_W_HEADROOM * abs(r)))) / 2.0
     except (ValueError, ZeroDivisionError):
-        w = 0.5
+        return None
     return max(0.0, min(decades / 2.0, w))
+
+
+def split_by_counts(events, counts) -> list:
+    """Pooled *events* (one column, or rows) split back into one array per
+    sample; *counts* is {key: n events} in pooling order."""
+    sizes = [int(n) for n in (counts or {}).values()]
+    if not sizes or sum(sizes) != len(events):
+        return [events]
+    return [part for part in np.split(events, np.cumsum(sizes)[:-1]) if len(part)]
+
+
+def skipped_channels_note(skipped) -> str:
+    """Message text naming the channels Auto-transform left unchanged."""
+    skipped = list(skipped or [])
+    if not skipped:
+        return ''
+    return ("\n\nLeft unchanged, with no negative population in any sample "
+            f"(under {AUTO_W_MIN_NEGATIVE_FRACTION:.0%} of the events below zero): "
+            + ", ".join(skipped) + ".")
 
 
 def antigen_dash_labels(controller) -> dict:
@@ -463,11 +529,12 @@ class TransformInspector(QWidget):
         """A channel's transform changed (axis drag, Auto-transform, CSV)."""
         self.transformsChanged.emit(channel, before)
 
-    def _after_auto_transform(self, n_updated: int, source_note: str):
+    def _after_auto_transform(self, n_updated: int, source_note: str, skipped=()):
         QMessageBox.information(
             self, "Auto-Transform",
             f"W set for {n_updated} logicle channel(s) from {source_note} "
-            "(Parks, Roederer & Moore: from the 5th percentile of the negative events).")
+            "(Parks, Roederer & Moore: from the 5th percentile of the negative events)."
+            + skipped_channels_note(skipped))
 
     def _available_channels(self) -> list[str]:
         """Channels offered in the biplot menus, in the channel list's order."""
@@ -987,6 +1054,7 @@ class TransformInspector(QWidget):
         if data is None:
             return
         n_updated = 0
+        skipped = []
         QApplication.setOverrideCursor(Qt.BusyCursor)
         QApplication.processEvents()
         try:
@@ -996,15 +1064,225 @@ class TransformInspector(QWidget):
                 arrays = data.get(ch) or []
                 if not arrays:
                     continue
+                w = parks_moore_w(arrays, tr.scale_t, tr.logicle_m)
+                if w is None:
+                    skipped.append(ch)
+                    continue
                 before = transform_params(tr)
-                tr.logicle_w = round(parks_moore_w(arrays, tr.scale_t, tr.logicle_m), 3)
+                tr.logicle_w = round(w, 3)
                 tr.set_transform()
                 self._on_transform_edited(ch, tr, before)
                 n_updated += 1
             self.redraw_all()
         finally:
             QApplication.restoreOverrideCursor()
-        self._after_auto_transform(n_updated, source_note)
+        self._after_auto_transform(n_updated, source_note, skipped)
+
+
+# ---------------------------------------------------------------------------
+# Sample selection
+# ---------------------------------------------------------------------------
+
+def _sample_display_names(controller) -> dict:
+    """{sample key: display name} of every sample in the experiment."""
+    try:
+        return dict(controller.experiment.samples.get('all_samples') or {})
+    except AttributeError:
+        return {}
+
+
+class SampleSelectorDialog(QDialog):
+    """The experiment's samples as a ticked tree grouped by folder.
+
+    Ticking a folder ticks every sample in it. All, None and Invert act on
+    the samples shown (after the name filter). Use the default returns an
+    empty selection, which the host reads as its own default samples."""
+
+    def __init__(self, keys, names: dict, selected, default_label: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Samples")
+        self.resize(560, 640)
+        self._use_default = False
+        selected = set(selected or [])
+        layout = QVBoxLayout(self)
+
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter by name or folder")
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        layout.addWidget(self.filter_edit)
+
+        buttons = QHBoxLayout()
+        for text, fn in (("All", lambda: self._set_shown(True)),
+                         ("None", lambda: self._set_shown(False)),
+                         ("Invert", self._invert_shown)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            buttons.addWidget(b)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.itemChanged.connect(self._update_count)
+        layout.addWidget(self.tree, stretch=1)
+        self._fill(list(keys), names, selected)
+
+        self.lbl_count = QLabel()
+        layout.addWidget(self.lbl_count)
+        self._update_count()
+
+        box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        default_btn = box.addButton(f"Use the default ({default_label})",
+                                    QDialogButtonBox.ResetRole)
+        default_btn.clicked.connect(self._on_default)
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        layout.addWidget(box)
+
+    def _fill(self, keys, names, selected):
+        parts = [str(k).replace('\\', '/').split('/') for k in keys]
+        # Folders shared by every sample (e.g. Raw/) add nothing.
+        common = 0
+        while parts and all(len(p) > common + 1 for p in parts) and \
+                len({p[common] for p in parts}) == 1:
+            common += 1
+        self.tree.blockSignals(True)
+        folders = {}
+        for key, p in zip(keys, parts):
+            parent = self.tree.invisibleRootItem()
+            path = ()
+            for part in p[common:-1]:
+                path += (part,)
+                if path not in folders:
+                    item = QTreeWidgetItem(parent, [part])
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+                    item.setCheckState(0, Qt.Unchecked)
+                    folders[path] = item
+                parent = folders[path]
+            leaf = QTreeWidgetItem(parent, [names.get(key) or p[-1].rsplit('.', 1)[0]])
+            leaf.setData(0, Qt.UserRole, key)
+            leaf.setFlags((leaf.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsAutoTristate)
+            leaf.setCheckState(0, Qt.Checked if key in selected else Qt.Unchecked)
+        self.tree.expandAll()
+        self.tree.blockSignals(False)
+
+    def _leaves(self):
+        it = QTreeWidgetItemIterator(self.tree)
+        while it.value():
+            item = it.value()
+            if item.data(0, Qt.UserRole) is not None:
+                yield item
+            it += 1
+
+    def _apply_filter(self, text: str):
+        text = text.strip().lower()
+        for leaf in self._leaves():
+            path = []
+            item = leaf
+            while item is not None:
+                path.append(item.text(0).lower())
+                item = item.parent()
+            leaf.setHidden(bool(text) and not any(text in p for p in path))
+        # Folders with nothing shown are hidden too.
+        it = QTreeWidgetItemIterator(self.tree)
+        folders = []
+        while it.value():
+            if it.value().data(0, Qt.UserRole) is None:
+                folders.append(it.value())
+            it += 1
+        for folder in reversed(folders):
+            folder.setHidden(all(folder.child(i).isHidden()
+                                 for i in range(folder.childCount())))
+
+    def _set_shown(self, on: bool):
+        state = Qt.Checked if on else Qt.Unchecked
+        for leaf in self._leaves():
+            if not leaf.isHidden():
+                leaf.setCheckState(0, state)
+
+    def _invert_shown(self):
+        for leaf in self._leaves():
+            if not leaf.isHidden():
+                leaf.setCheckState(0, Qt.Unchecked if leaf.checkState(0) == Qt.Checked
+                                   else Qt.Checked)
+
+    def _update_count(self, *_args):
+        leaves = list(self._leaves())
+        n = sum(1 for leaf in leaves if leaf.checkState(0) == Qt.Checked)
+        self.lbl_count.setText(f"{n} of {len(leaves)} sample(s) ticked")
+
+    def _on_default(self):
+        self._use_default = True
+        self.accept()
+
+    def selected(self) -> list:
+        """Ticked sample keys in experiment order; [] for the default."""
+        if self._use_default:
+            return []
+        return [leaf.data(0, Qt.UserRole) for leaf in self._leaves()
+                if leaf.checkState(0) == Qt.Checked]
+
+
+class SampleSelector(QWidget):
+    """A button naming the samples in use, which opens SampleSelectorDialog.
+
+    An empty selection means the host's default samples (*default_label*
+    describes them). changed(list) is emitted with the new selection."""
+
+    changed = Signal(list)
+
+    def __init__(self, controller, default_label: str, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self._default_label = default_label
+        self._keys: list = []
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.button = QPushButton()
+        self.button.setToolTip(
+            "Choose the samples whose events are pooled: tick samples or whole "
+            "folders, or use the default.")
+        self.button.clicked.connect(self._open)
+        row.addWidget(self.button)
+        self._update_label()
+
+    def available(self) -> list:
+        """Every sample key of the experiment, controls included."""
+        from honeychrome.controller_components.sample_loader import analysis_sample_keys
+        try:
+            return list(analysis_sample_keys(self.controller, include_controls=True))
+        except AttributeError:
+            return []
+
+    def keys(self) -> list:
+        """The ticked samples still in the experiment; [] for the default."""
+        available = set(self.available())
+        return [k for k in self._keys if k in available]
+
+    def set_default_label(self, label: str):
+        self._default_label = label
+        self._update_label()
+
+    def set_keys(self, keys, emit: bool = False):
+        self._keys = [str(k) for k in (keys or [])]
+        self._update_label()
+        if emit:
+            self.changed.emit(list(self._keys))
+
+    def _update_label(self):
+        keys = self.keys()
+        if not keys:
+            self.button.setText(f"Samples: default ({self._default_label}) ▾")
+        else:
+            self.button.setText(f"Samples: {len(keys)} of {len(self.available())} ▾")
+
+    def _open(self):
+        dialog = SampleSelectorDialog(self.available(), _sample_display_names(self.controller),
+                                      self.keys(), self._default_label, parent=self)
+        if dialog.exec() == QDialog.Accepted:
+            new = dialog.selected()
+            if new != self.keys():
+                self.set_keys(new, emit=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1013,10 +1291,13 @@ class TransformInspector(QWidget):
 
 def pool_population_events(experiment_dir, keys, snap, gating, pnn, gates,
                            target: int = TRANSFORM_TARGET_EVENTS, seed: int = 42,
-                           max_read: int = MAX_EVENTS_READ_PER_SAMPLE):
+                           max_read: int = MAX_EVENTS_READ_PER_SAMPLE,
+                           min_share: int = MIN_EVENTS_PER_SAMPLE):
     """About *target* events of a population, pooled evenly over samples.
 
-    Each sample is read with an equal share of *target* as its event cap
+    Each sample is read with an equal share of *target* (at least
+    *min_share*, so many samples still give each one enough events) as its
+    event cap
     (only those events are read from the file; see
     ``sample_loader.load_unmixed``), unmixed and gated with its own gates.
     A sample whose share of the population falls short is read again with
@@ -1036,7 +1317,7 @@ def pool_population_events(experiment_dir, keys, snap, gating, pnn, gates,
 
     keys = [str(k) for k in keys]
     gates = [g for g in (gates or []) if g != 'root']
-    share = max(1, int(math.ceil(target / max(len(keys), 1))))
+    share = max(1, int(min_share), int(math.ceil(target / max(len(keys), 1))))
 
     def _load(key, cap):
         out = load_unmixed(experiment_dir, key, snap, max_events=cap, seed=seed)
@@ -1098,13 +1379,17 @@ class PopulationTransformsPanel(TransformInspector):
     """Transforms of a gating plugin, shown on one population.
 
     The population is a gate of the experiment's own gating hierarchy (the
-    .kit gates of the Unmixed Data tab); its events are pooled from a few
-    samples, each loaded with its own unmixing and gated with its own gates
-    (per-sample overrides included). The transforms are the plugin's
-    TransformSet, edited in place.
+    .kit gates of the Unmixed Data tab); its events are pooled from the
+    samples ticked in the Samples selector (all of them), or by default from
+    up to MAX_SAMPLES of the host's samples, each loaded with its own
+    unmixing and gated with its own gates (per-sample overrides included).
+    Auto-transform reads each sample's events separately (see
+    negative_reference). The transforms are the plugin's TransformSet,
+    edited in place.
 
-    sample_keys       : callable returning the samples to pool (the first
-                        MAX_SAMPLES are used).
+    sample_keys       : callable returning the host's default samples (up
+                        to MAX_SAMPLES, spread over the list, are used).
+    default_samples_label : how the Samples button describes that default.
     reset_label/reset : text of the button that restores the default
                         transforms, and the callable that does it (the host
                         replaces the TransformSet's objects and calls
@@ -1112,12 +1397,15 @@ class PopulationTransformsPanel(TransformInspector):
     apply_label/apply : text and callable of an optional second button that
                         sets other transforms (e.g. a loaded model's); the
                         host enables it with set_apply_available().
-    populationChanged(name) is emitted when the user picks a population.
+    populationChanged(name) is emitted when the user picks a population, and
+    samplesChanged(keys) when the Samples selection changes ([] for the
+    default); the host saves it and gives it back with set_sample_selection.
     The channels shown default to the first fluorescence channels; the
     host saves view() and gives it back with set_view().
     """
 
     populationChanged = Signal(str)
+    samplesChanged = Signal(list)
 
     MAX_SAMPLES = 6
     TARGET_EVENTS = TRANSFORM_TARGET_EVENTS
@@ -1125,8 +1413,9 @@ class PopulationTransformsPanel(TransformInspector):
 
     def __init__(self, controller, transform_set: TransformSet, sample_keys, help_text: str = '',
                  reset_label: str = '', reset=None, apply_label: str = '', apply=None,
-                 parent=None):
+                 default_samples_label: str = "the plugin's samples", parent=None):
         super().__init__(controller, help_text=help_text, parent=parent)
+        self.sample_selector.set_default_label(default_samples_label)
         self._set = transform_set
         self._sample_keys = sample_keys
         self._reset = reset
@@ -1136,6 +1425,7 @@ class PopulationTransformsPanel(TransformInspector):
         self._wanted = None
         self._loaded = None
         self._pending_view = None
+        self._loaded_counts: dict = {}
         self.reset_btn.setText(f"↺ {reset_label}")
         self.reset_btn.setVisible(reset is not None)
         self.apply_btn.setText(apply_label)
@@ -1151,6 +1441,9 @@ class PopulationTransformsPanel(TransformInspector):
             "Unmixed Data tab) whose events are shown and used by Auto-transform.")
         self.combo_population.currentIndexChanged.connect(self._on_population_picked)
         row.addWidget(self.combo_population)
+        self.sample_selector = SampleSelector(self.controller, "the plugin's samples")
+        self.sample_selector.changed.connect(self._on_samples_picked)
+        row.addWidget(self.sample_selector)
         self.lbl_samples = QLabel("")
         self.lbl_samples.setStyleSheet("color: #555; font-style: italic;")
         self.lbl_samples.setWordWrap(True)
@@ -1238,6 +1531,18 @@ class PopulationTransformsPanel(TransformInspector):
     def population(self) -> str:
         return self._population
 
+    def sample_selection(self) -> list:
+        """Ticked sample keys; [] for the default samples."""
+        return self.sample_selector.keys()
+
+    def set_sample_selection(self, keys):
+        """Samples to pool ([] for the default), without reloading."""
+        self.sample_selector.set_keys(keys)
+
+    def _on_samples_picked(self, keys: list):
+        self.samplesChanged.emit(list(keys))
+        self.load_events(force=True)
+
     def refresh(self, population: str | None = None):
         """Fill the population list (selecting *population*, else the
         default), show the transforms and load the events when needed."""
@@ -1280,15 +1585,17 @@ class PopulationTransformsPanel(TransformInspector):
             analysis_sample_keys, snapshot_unmix_state,
         )
         from honeychrome.controller_components.per_sample_gating_functions import SampleGating
-        keys = list(self._sample_keys() or [])
+        keys = self.sample_selector.keys()
         if not keys:
-            current = getattr(self.controller, 'current_sample_path', None)
-            available = analysis_sample_keys(self.controller)
-            keys = [k for k in available if current and str(current).endswith(str(k))][:1] \
-                or available[:1]
-        if len(keys) > self.MAX_SAMPLES:
-            picks = np.linspace(0, len(keys) - 1, self.MAX_SAMPLES).round().astype(int)
-            keys = [keys[i] for i in sorted(set(picks.tolist()))]
+            keys = list(self._sample_keys() or [])
+            if not keys:
+                current = getattr(self.controller, 'current_sample_path', None)
+                available = analysis_sample_keys(self.controller)
+                keys = [k for k in available if current and str(current).endswith(str(k))][:1] \
+                    or available[:1]
+            if len(keys) > self.MAX_SAMPLES:
+                picks = np.linspace(0, len(keys) - 1, self.MAX_SAMPLES).round().astype(int)
+                keys = [keys[i] for i in sorted(set(picks.tolist()))]
         request = (tuple(keys), self._population)
         if not keys:
             self.lbl_samples.setText("No samples to show.")
@@ -1327,18 +1634,21 @@ class PopulationTransformsPanel(TransformInspector):
             return
         events, counts = out
         self._loaded = request
+        self._loaded_counts = dict(counts)
         pnn = list(self.controller.experiment.settings.get('unmixed', {})
                    .get('event_channels_pnn') or [])
         self._raw_data = {ch: events[:, i] for i, ch in enumerate(pnn) if i < events.shape[1]}
-        names = ", ".join(str(k).replace('\\', '/').rsplit('/', 1)[-1].rsplit('.', 1)[0]
-                          for k in counts)
+        names = [str(k).replace('\\', '/').rsplit('/', 1)[-1].rsplit('.', 1)[0]
+                 for k in counts]
+        shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
         self.lbl_samples.setText(f"{len(events):,} events of {request[1]} pooled from "
-                                 f"{len(counts)} sample(s): {names}")
+                                 f"{len(counts)} sample(s): {shown}")
         self._schedule_redraw()
 
     def auto_transform_data(self):
         if not self._raw_data:
             QMessageBox.information(self, "Auto-Transform", "The events are still loading.")
             return None, ''
-        return ({ch: [arr] for ch, arr in self._raw_data.items()},
+        return ({ch: split_by_counts(arr, self._loaded_counts)
+                 for ch, arr in self._raw_data.items()},
                 f"{self._population} ({self.lbl_samples.text().split(':')[0]})")

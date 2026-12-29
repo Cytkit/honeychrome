@@ -31,6 +31,7 @@ class EventBus(QObject):
     generateSampleReport = Signal()
     openImportFCSWidget = Signal(bool)
     sampleBrowserVisibilityRequested = Signal(bool)  # a plugin hides/shows the left sample panel for its own tab
+    focusModeChanged = Signal(bool)  # focus mode turned on or off for the tab on screen
 
     ### view
     aboutHoneychrome = Signal()
@@ -42,11 +43,16 @@ class EventBus(QObject):
     # update oscilloscope
 
     ### instrument control
+    findConnectInstrument = Signal()
+    initialiseInstrument = Signal()
+    setSamplePumpFlowRate = Signal(int)
+    setSamplePumpStepsPerMicrolitre = Signal(int)
+    configPeakDetection = Signal(dict)
     startAcquisition = Signal()
     stopAcquisition = Signal()
     restartAcquisition = Signal()
-    # flush
-    # backflush
+    flushSip = Signal()
+    backFlushSip = Signal()
     gainChanged = Signal(str, int) # change gains
 
     # update instrument configuration

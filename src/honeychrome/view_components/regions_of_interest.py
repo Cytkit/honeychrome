@@ -10,6 +10,7 @@ import logging
 
 from honeychrome.settings import label_offset_default, roi_handle_size
 from honeychrome.controller_components.functions import rename_label_offset
+from honeychrome.controller_components.per_sample_gating_functions import displayed_gate_name
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,8 @@ class DraggableRoiLabel(pg.TextItem):
         self._apply_custom_fill()
         if self.data_for_cytometry_plots['statistics']:
             if self.gate_name in self.data_for_cytometry_plots['statistics'].keys():
-                self.setText(f'{self.gate_name}: {self.data_for_cytometry_plots['statistics'][self.gate_name]['p_gate_parent']*100:.2f}%')
+                shown = displayed_gate_name(self.gate_name, self.gating, self.parent_roi.vb.parent().data_for_cytometry_plots)
+                self.setText(f'{shown}: {self.data_for_cytometry_plots['statistics'][self.gate_name]['p_gate_parent']*100:.2f}%')
 
     def _apply_custom_fill(self):
         """Tint the label AND the gate outline orange when this gate is

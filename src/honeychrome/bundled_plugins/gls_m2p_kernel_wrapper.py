@@ -33,6 +33,9 @@ except ImportError:
 # The extension holds the per-cell AF shape bend (absent from builds made before it was added).
 BEND_R1_AVAILABLE = GLS_M2P_KERNEL_AVAILABLE and hasattr(_lib, 'bend_r1')
 
+# The extension chooses each event's AF and its noise-aware abundance in one pass (absent from older builds).
+POSTERIOR_AVAILABLE = GLS_M2P_KERNEL_AVAILABLE and 'af_posterior' in (_lib.unmix_m2p.__doc__ or '')
+
 # Events solved together in the kernel's batched (structure-of-arrays) solve.
 BATCH_LANES = 8
 
@@ -59,7 +62,7 @@ def _arr(a):
 def unmix_m2p_kernel(raw, spectra, af_spectra, envelope, sigma0_sq, g, c, bead_var=None, tau_spread=None,
                      prior_lambda=1.0, n_iter=2, ceiling=0.0, n_threads=0, af_choice_weights=None,
                      batch_lanes=BATCH_LANES, fixed_af_idx=None, fixed_af_scale=None, bend_shapes=None,
-                     bend_var=None) -> dict:
+                     bend_var=None, af_posterior=None, log_ssc=None, posterior_bend=None) -> dict:
     """
     ``af_spectra`` None or empty for no AF; ``bead_var`` (F,) is the prior's
     negative variance without AF; ``tau_spread`` (F x F) the spillover
@@ -67,26 +70,46 @@ def unmix_m2p_kernel(raw, spectra, af_spectra, envelope, sigma0_sq, g, c, bead_v
     choice (M2pg). ``fixed_af_idx`` (n, 0-based) and ``fixed_af_scale`` (n,)
     fix each event's AF row and abundance (only the fluorophores are
     solved); a kernel built before this option raises TypeError. With the
-    AF fixed, ``bend_shapes`` (L, D) and ``bend_var`` (n, L) integrate out
-    each event's AF shape bend (prior variance 0: not bent); a kernel built
-    before this option raises TypeError. Returns ``unmixed`` (n, F),
-    ``af_idx`` (0-based), ``af_scale``, ``chi2``.
+    AF fixed or without AF, ``bend_shapes`` (L, D) and ``bend_var`` (n, L)
+    integrate out each event's shape terms (the AF shape bend, a
+    fluorophore's spectral variability); an event uses only the shapes
+    whose variance is positive for it. A kernel built before the option
+    raises TypeError, and one built before shapes were accepted without AF
+    raises ValueError for them. ``af_posterior`` (a dict: the AF prior's
+    intercept, slope, tau2, delta, tau2_broad, pi_broad, choice_shrinkage,
+    k_typical and log_ssc_median, and its detector noise sigma0_sq, g, c),
+    in place of a fixed AF and without ``af_choice_weights``, chooses each
+    event's AF row and takes its noise-aware abundance in the same pass,
+    then solves with that AF fixed; ``log_ssc`` (n,) is each event's log SSC
+    for the prior mean (None: the prior's median), and ``posterior_bend`` (a
+    dict: shapes, log_k, sigma2, from_k, full_k) the AF shape bend, its
+    variance following from each event's abundance. Returns ``unmixed``
+    (n, F), ``af_idx`` (0-based), ``af_scale``, ``chi2``.
     """
     if _lib is None:
         raise ImportError('the _gls_m2p_kernel extension is not built (build_autospectral_opt_kernel.py)')
     d = np.asarray(spectra).shape[1]
     af = np.zeros((0, d)) if af_spectra is None else np.ascontiguousarray(af_spectra, dtype=np.float64)
-    fixed = {}
+    optional = {}
     if fixed_af_idx is not None:
-        fixed = {'fixed_af_idx': np.ascontiguousarray(fixed_af_idx, dtype=np.int64),
-                 'fixed_af_scale': _arr(fixed_af_scale)}
-        if bend_shapes is not None:
-            fixed.update(bend_shapes=_arr(bend_shapes), bend_var=_arr(bend_var))
+        optional = {'fixed_af_idx': np.ascontiguousarray(fixed_af_idx, dtype=np.int64),
+                    'fixed_af_scale': _arr(fixed_af_scale)}
+    if bend_shapes is not None and (fixed_af_idx is not None or not len(af)):
+        optional.update(bend_shapes=_arr(bend_shapes), bend_var=_arr(bend_var))
+    if af_posterior is not None:
+        optional['af_posterior'] = {k: (_arr(v) if k in ('sigma0_sq', 'g', 'c') else float(v))
+                                    for k, v in af_posterior.items()}
+        optional['log_ssc'] = _arr(log_ssc)
+        if posterior_bend is not None:
+            optional['posterior_bend'] = {
+                'shapes': _arr(posterior_bend['shapes']), 'log_k': _arr(posterior_bend['log_k']),
+                'sigma2': _arr(posterior_bend['sigma2']), 'from_k': float(posterior_bend['from_k']),
+                'full_k': None if posterior_bend.get('full_k') is None else float(posterior_bend['full_k'])}
     out = _lib.unmix_m2p(
         np.ascontiguousarray(raw, dtype=np.float64), np.ascontiguousarray(spectra, dtype=np.float64), af,
         _envelope_arg(envelope), _arr(sigma0_sq), _arr(g), _arr(c), 1.0, _arr(bead_var), _arr(tau_spread),
         float(prior_lambda), int(n_iter), float(ceiling or 0.0), int(n_threads), False, _arr(af_choice_weights),
-        int(batch_lanes), **fixed)
+        int(batch_lanes), **optional)
     out['af_idx'] = np.asarray(out['af_idx'], dtype=np.int64)
     return out
 

@@ -11,7 +11,11 @@ Methods (``process['unmixing']``)
           nothing else is ticked.
     M2pg  The noise model with the positivity prior (``gls_unmix.unmix_m2pg``),
           when a noise model is stored and ``noise_model`` is ticked; the
-          noise model of the sample's particle class (beads or cells).
+          noise model of the sample's particle class (beads or cells). With
+          ``variants`` ticked as well, the spectral variant terms learnt for
+          the current noise fit and controls (``variant_terms``) are
+          integrated out in a second pass; without current terms M2pg runs
+          without them.
     Mc    Data clamped at zero: M2pg's path with ``NoiseState.clamped_model``
           (Poisson weights with a floor, M1p, or flat weights, M0p), when
           ``weights`` is ``'clamped'`` (set by Model Noise for clamped data)
@@ -309,7 +313,9 @@ class MethodState:
     prior_lambda: float = 1.0
     noise: object = None                     # gls_unmix.NoiseState
     spread_no_af: np.ndarray | None = None
+    settled_spread: np.ndarray | None = None  # spread_model.settle_spread's matrix, for M2pg with an AF library
     variants: dict | None = None             # {'meta', 'active', 'thresholds', 'kernel'}
+    variant_terms: object = None             # variant_terms.VariantTerms for M2pg
     corrected_sets: dict = field(default_factory=dict)
     sample_sets: dict = field(default_factory=dict)
     unmixing_weights: np.ndarray | None = None
@@ -441,7 +447,7 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
         return None
 
     lam = gu.prior_lambda(process)
-    noise = spread = variants = None
+    noise = spread = variants = settled = None
     if method in NOISE_METHODS:
         noise = _noise_state(controller)
         if noise is None:
@@ -456,6 +462,24 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
             spread_entry = process.get('af_spread')
             if spread_is_current(spread_entry, names, spectra):
                 spread = np.asarray(spread_entry['spread'], dtype=np.float64)
+                if method == M2PG:
+                    from honeychrome.controller_components import spread_model
+                    settled = spread_model.load_settled_spread(
+                        process, controller.experiment_dir,
+                        spread_model.settled_fingerprint(process, list(names), spectra))
+    terms = None
+    if method == M2PG and unmixing_settings(process)['variants']:
+        from honeychrome.controller_components import variant_terms as vt
+        terms = vt.load_terms(process, controller.experiment_dir, list(names), spectra.shape[1],
+                              vt.terms_fingerprint(controller))
+        if terms is None:
+            logger.warning('Unmixing: spectral variants are ticked with the noise model but no current variant '
+                           'terms are learnt; the noise model runs without them.')
+        else:
+            from honeychrome.controller_components import af_posterior
+            if af_posterior.af_abundance_mode(process) != af_posterior.NOISE_AWARE:
+                logger.warning('Unmixing: the spectral variant terms need the noise-aware AF abundance; samples '
+                               'with an AF profile are unmixed without them.')
     r2_kernel = False
     if method == R2:
         r2_kernel = _r2_kernel_available()
@@ -486,10 +510,12 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
 
         parts.update(noise=[noise.entry.get('fingerprint'), noise.entry.get('fitted'), noise.cell_null_var,
                             noise.bead_null_var, noise.entry.get('flat_phi'), noise.entry.get('clamped_weights')],
-                     prior_lambda=lam, spread=spread,
+                     prior_lambda=lam, spread=spread, settled_spread=settled,
                      kernel=m2p_kernel)
         if method == M2PG and shape_bend_on(process):
             parts['shape_bend'] = gu.SHAPE_BEND_VERSION
+        if terms is not None:
+            parts['variant_terms'] = terms.fingerprint
     if method == R2:
         meta = variants['meta']
         parts.update(active=variants['active'], thresholds=variants['thresholds'], kernel=variants['kernel'],
@@ -504,7 +530,8 @@ def method_state(controller, corrections: tuple | None = None) -> MethodState | 
                    for n, e in (process.get('af_profiles') or {}).items()} if corrected else {}
     return MethodState(
         method=method, fluor_names=tuple(names), spectra=spectra, ceiling=ceiling, prior_lambda=lam,
-        noise=noise, spread_no_af=spread, variants=variants, corrected_sets=corrected,
+        noise=noise, spread_no_af=spread, settled_spread=settled, variants=variants, variant_terms=terms,
+        corrected_sets=corrected,
         sample_sets=membership, unmixing_weights=weights, bead_samples=beads, m2p_kernel=m2p_kernel,
         r2_kernel=r2_kernel, n_threads=n_threads_default(), experiment_dir=str(controller.experiment_dir),
         af_profiles=af_profiles, set_extras=extras, fingerprint=digest(parts),
@@ -713,6 +740,11 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
     spectra = state.spectra_for(set_id)
     af = _set_af(state, set_id, af)
     extra = state.set_extras.get(set_id) or {} if set_id else {}
+    if (method == M2PG and state.settled_spread is not None and af is not None and af.precomputed
+            and af.precomputed.get('envelope') is not None):
+        # the spread as M2pg itself leaves it on the controls, for the base spectra and corrected sets alike
+        af = replace(af, precomputed={**af.precomputed, 'envelope': {**af.precomputed['envelope'],
+                                                                    'spread': state.settled_spread}})
     raw_fl = np.ascontiguousarray(raw_fl, dtype=np.float64)
     if method == R1:
         n = len(raw_fl)
@@ -727,14 +759,19 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
                 'af_idx': np.where(idx > 0, idx - 1, -1)}
     envelope = None if af is None or not af.precomputed else af.precomputed.get('envelope')
     if method in NOISE_METHODS:
-        fixed_af = af_bend = None
+        fixed_af = af_bend = fused = None
         if af is not None and getattr(af, 'posterior', None) is not None:
-            from honeychrome.controller_components.autospectral_functions import apply_af_unmixing
-            r1 = apply_af_unmixing(raw_fl, af.precomputed, np.asarray(af.spectra, dtype=np.float64),
-                                   af_posterior=af.posterior, log_ssc=log_ssc, shape_bend=False)
-            fixed_af = (np.asarray(r1['af_idx'], dtype=np.int64) - 1, np.asarray(r1['af_scale'], dtype=np.float64))
             if method == M2PG:
                 af_bend = getattr(af.posterior, 'bend', None)
+            if gu.posterior_kernel_available():
+                # the kernel chooses each event's AF and its noise-aware abundance in the same pass
+                fused = af.posterior
+            else:
+                from honeychrome.controller_components.autospectral_functions import apply_af_unmixing
+                r1 = apply_af_unmixing(raw_fl, af.precomputed, np.asarray(af.spectra, dtype=np.float64),
+                                       af_posterior=af.posterior, log_ssc=log_ssc, shape_bend=False)
+                fixed_af = (np.asarray(r1['af_idx'], dtype=np.int64) - 1,
+                            np.asarray(r1['af_scale'], dtype=np.float64))
         noise = state.noise
         model = noise.clamped_model if method == CLAMPED else noise.model_for(state.is_bead(sample_key))
         null_var = spread_no_af = None
@@ -746,10 +783,14 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
                 from honeychrome.controller_components.spread_model import spread_is_current
                 if spread_is_current(extra['spread'], list(state.fluor_names), spectra):
                     spread_no_af = np.asarray(extra['spread']['spread'], dtype=np.float64)
-        return gu.unmix_m2pg(raw_fl, spectra, model, None if af is None else af.spectra, envelope,
-                             null_var_no_af=null_var, spread=spread_no_af,
-                             prior_lambda=state.prior_lambda, ceiling=state.ceiling, n_threads=state.n_threads,
-                             fixed_af=fixed_af, af_bend=af_bend)
+        res = gu.unmix_m2pg(raw_fl, spectra, model, None if af is None else af.spectra, envelope,
+                            null_var_no_af=null_var, spread=spread_no_af,
+                            prior_lambda=state.prior_lambda, ceiling=state.ceiling, n_threads=state.n_threads,
+                            fixed_af=fixed_af, af_bend=af_bend, af_posterior=fused,
+                            log_ssc=log_ssc if fused is not None else None,
+                            variant_terms=state.variant_terms if method == M2PG else None)
+        res.pop('without_terms', None)
+        return res
     if method == R2:
         _bundled()
         from autospectral_optimization_functions import unmix_autospectral_optimization
@@ -760,6 +801,64 @@ def unmix_fluorescence(raw_fl: np.ndarray, state: MethodState, af, sample_key=No
         idx = np.asarray(res['af_idx'], dtype=np.int64)
         return {'unmixed': res['unmixed'], 'af_scale': res['af_scale'], 'af_idx': np.where(idx > 0, idx - 1, -1)}
     raise ValueError(f'unmix_fluorescence: unknown method {method}')
+
+
+_null_var_cache: dict = {}
+
+
+def noise_model_null_variance(state: MethodState, af, sample_key=None, spread: np.ndarray | None = None):
+    """
+    The null variance (3, F) of a sample's AF library's mean row as the noise
+    model unmixes it, for the positivity score: c0 + c1 k + c2 k^2 in the AF
+    abundance k, fitted as ``autospectral_functions.positivity_null_variance``
+    fits it, but on the library's stored unstained subsample unmixed by M2pg
+    exactly as *sample_key* is (its spectra set, AF library and settled
+    spread). The stored null variance is fitted on an unweighted projection
+    of the same events, which leaves the negatives wider than M2pg does.
+    *spread* is the spillover spread the score adds per event; its share of
+    the unstained events' variance is taken off before the fit.
+
+    The subsample is unmixed without the sample's noise-aware AF posterior
+    (a posterior belongs to one sample), so its AF abundance is the clamped
+    one. None when the sample is not unmixed by M2pg or its library has no
+    stored unstained subsample.
+    """
+    if state is None or af is None or not state.experiment_dir:
+        return None
+    if state.effective_method(af, sample_key) != M2PG:
+        return None
+    envelope = (af.precomputed or {}).get('envelope') or {}
+    name = str(envelope.get('unstained_file') or '')
+    if not name:
+        return None
+    from honeychrome.controller_components.autospectral_functions import AF_SUBDIR, fit_null_variance
+
+    path = Path(state.experiment_dir) / AF_SUBDIR / name
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    set_id = state.set_for(sample_key)
+    key = digest(str(path), stamp, state.fingerprint, set_id or '', np.asarray(af.spectra, dtype=np.float64),
+                 None if spread is None else np.asarray(spread, dtype=np.float64))
+    if key not in _null_var_cache:
+        try:
+            raw = np.load(path).astype(np.float64)
+        except (OSError, ValueError) as exc:
+            logger.warning('Positivity: the unstained subsample %s could not be read (%s).', path, exc)
+            return None
+        if raw.shape[1] != np.asarray(af.spectra).shape[1]:
+            return None
+        out = unmix_fluorescence(raw, state, replace(af, posterior=None), sample_key, method=M2PG)
+        n_fluors = len(state.fluor_names)
+        position = np.asarray(out['unmixed'], dtype=np.float64)[:, :n_fluors]
+        extra = None
+        if spread is not None and np.any(spread):
+            extra = np.maximum(position, 0.0) @ np.asarray(spread, dtype=np.float64)
+        if len(_null_var_cache) > 64:
+            _null_var_cache.clear()
+        _null_var_cache[key] = fit_null_variance(position, np.asarray(out['af_scale'], dtype=np.float64), extra)
+    return _null_var_cache[key]
 
 
 def assemble(raw_event_data, transfer_matrix, settings, fl_result: dict, spillover=None, af=None) -> dict:

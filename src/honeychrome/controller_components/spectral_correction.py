@@ -25,6 +25,10 @@ Run
     group's samples in the gate, takes an equal share of the group's event
     budget from each, unmixes every sample by per-cell AF with its own AF
     library (unpenalised, on the base spectra), and runs ``fix_my_unmix``.
+    Every cell sample, the groups' unstained samples included, must have AF
+    profiles that exist and fit the current spectra (``af_problems``); the
+    run is refused otherwise, so that no sample is silently unmixed without
+    its AF. Bead samples are unmixed without AF.
     Every run starts from the base spectra. With *Smooth updates* (the
     default, ``FixSettings.smooth_updates``) the group's raw events are kept
     and ``fix_my_unmix.smooth_fix`` runs instead: each round draws a fresh
@@ -66,6 +70,7 @@ import numpy as np
 
 from honeychrome.controller_components import fix_my_unmix as fm
 from honeychrome.controller_components import unmix_method
+from honeychrome.controller_components.spread_model import variance_terms
 
 logger = logging.getLogger(__name__)
 
@@ -218,8 +223,9 @@ def unstained_choices(controller) -> list:
     """(path, name, has_af) of every unstained cell sample: the candidates for a group's unstained."""
     from honeychrome.controller_components.gls_unmix import unstained_cell_samples
 
-    return [(p, n, bool(_unstained_profiles(controller, p))) for p, n in
-            unstained_cell_samples(controller.experiment.samples)]
+    choices = unstained_cell_samples(controller.experiment.samples)
+    problems = af_problems(controller, [], [p for p, _n in choices])
+    return [(p, n, p not in problems) for p, n in choices]
 
 
 def _unstained_profiles(controller, path: str) -> list:
@@ -232,6 +238,48 @@ def _unstained_profiles(controller, path: str) -> list:
         return assigned
     sources = reference_sources(controller.experiment.process.get('af_profiles') or {}, [path])
     return list(sources.get(path, []))
+
+
+def af_problems(controller, samples, unstained=()) -> dict:
+    """
+    {sample path: reason} for each cell sample that cannot be unmixed by
+    per-cell AF as assigned: one with no AF profile, or one whose profiles no
+    longer exist or do not fit the current spectra. ``unstained`` samples
+    that are not among ``samples`` may also use the profile extracted from
+    them. Bead samples are unmixed without AF and are not checked.
+    """
+    from honeychrome.controller_components.sample_loader import af_profile_names
+
+    exp = controller.experiment
+    stored = exp.process.get('af_profiles') or {}
+    samples = [str(p) for p in samples]
+    unstained = [str(p) for p in unstained]
+    out = {}
+    for path in dict.fromkeys(samples + unstained):
+        if 'beads' in sample_types(exp.samples, path):
+            continue
+        names = (_unstained_profiles(controller, path) if path in unstained and path not in samples
+                 else af_profile_names(controller, path))
+        if not names:
+            out[path] = 'no AF profile assigned'
+            continue
+        bad = []
+        for name in names:
+            try:
+                usable = name in stored and controller.precomputed_for_profile(name) is not None
+            except Exception:
+                usable = False
+            if not usable:
+                bad.append(name)
+        if bad:
+            out[path] = f'AF profile {", ".join(bad)} no longer exists or does not fit the current spectra'
+    return out
+
+
+def af_problem_text(samples: dict, problems: dict) -> str:
+    """The samples with AF problems and why, by sample name."""
+    names = samples.get('all_samples') or {}
+    return '; '.join(f'{names.get(p, p)}: {reason}' for p, reason in problems.items())
 
 
 def match_unstained(experiment_dir, groups: dict, references: list, pair, ceilings, progress=None) -> dict:
@@ -338,6 +386,11 @@ def correction_snapshot(controller, setup: CorrectionSetup, unstained: dict) -> 
     missing = [g for g in groups if not unstained.get(g)]
     if missing:
         raise ValueError(f'No unstained sample for {", ".join(missing)}: choose one.')
+    problems = af_problems(controller, paths, [unstained[g] for g in groups])
+    if problems:
+        raise ValueError('Per-cell AF needs AF profiles for every cell sample. '
+                         f'{af_problem_text(controller.experiment.samples, problems)}. '
+                         'Assign them on the Autofluorescence page.')
     gate = setup.gate
     if not gate:
         gate, _ = resolve_base_gate(controller.raw_gating, process.get('base_gate_priority_order', []))
@@ -401,6 +454,58 @@ def _project(snap: dict, path: str, raw: np.ndarray, spectra_fl: np.ndarray | No
     return fm.project_events(raw, spectra_fl, lib['precomputed'], lib['spectra'])
 
 
+def control_pair_noise(snap: dict, max_events: int = 20_000, min_events: int = 400) -> dict | None:
+    """
+    {'line', 'square'} (source x target over the panel's fluorophores): the
+    spread of each single-stain control in two terms (``variance_terms``),
+    read on the control's events unmixed as the samples are (cell controls
+    with per-cell AF from the first group's AF library, beads by least
+    squares), so that it is the noise the correction's own events carry.
+    A control's events are those within about two decades of its bright end
+    (own abundance above 2% of its 99th percentile), at most ``max_events``;
+    a fluorophore without a control of ``min_events`` such events keeps
+    zeros. None without controls.
+    """
+    from honeychrome.controller_components.spread_model import load_events
+
+    spread_snap = snap.get('spread_snapshot') or {}
+    controls = spread_snap.get('controls') or []
+    fl = list(snap['fl'])
+    spectra_fl = snap['spectra'][fl]
+    key = next((snap['af_of'].get(entry['unstained']) for entry in snap['groups'].values()
+                if snap['af_of'].get(entry['unstained']) is not None), None)
+    library = snap['libraries'].get(key) if key is not None else None
+    line, square = np.zeros((len(fl), len(fl))), np.zeros((len(fl), len(fl)))
+    rng = np.random.default_rng(int(snap.get('seed', 0)))
+    fitted = 0
+    for rec in controls:
+        if rec['fluor_idx'] not in fl:
+            continue
+        i = fl.index(rec['fluor_idx'])
+        try:
+            raw = np.asarray(load_events(spread_snap['experiment_dir'], rec['path'], spread_snap['base_gate'],
+                                         spread_snap['layout'], spread_snap['gating'])[0], dtype=np.float64)
+        except Exception as exc:
+            logger.warning('Spectral correction: control %s not loaded for its noise (%s)', rec['label'], exc)
+            continue
+        if len(raw) < min_events:
+            continue
+        if rec['is_cell'] and library is not None:
+            unmixed = fm.project_events(raw, spectra_fl, library['precomputed'], library['spectra'])['abundance']
+        else:
+            unmixed = fm.project_events(raw, spectra_fl)['abundance']
+        own = unmixed[:, i]
+        bright = np.flatnonzero(own > 0.02 * np.quantile(own, 0.99))
+        if bright.size > max_events:
+            bright = np.sort(rng.choice(bright, max_events, replace=False))
+        if bright.size < min_events:
+            continue
+        line[i], square[i] = variance_terms(own[bright], unmixed[bright])
+        line[i, i] = square[i, i] = 0.0
+        fitted += 1
+    return {'line': line, 'square': square} if fitted else None
+
+
 def run_group(snap: dict, group: str, progress, loader=None) -> dict:
     """Fix My Unmix on one group: its samples concatenated, its unstained sample's thresholds."""
     from honeychrome.controller_components.spread_model import load_events
@@ -457,6 +562,12 @@ def run_group(snap: dict, group: str, progress, loader=None) -> dict:
     run_kw = dict(spread=spread, variant_deltas=deltas, detector_names=list(snap['layout']['detectors']),
                   tandems=snap.get('tandems'),
                   progress=say)
+    if s.fitted_noise:
+        if snap.get('pair_noise') is None:
+            say('Fitting the noise of each control')
+            snap['pair_noise'] = control_pair_noise(snap)
+        if snap['pair_noise'] is not None:
+            run_kw['pair_noise'] = snap['pair_noise']
     started = time.perf_counter()
     if smooth:
         project = _smooth_projector(snap, entry['unstained'], u_raw, keys, raws, offsets_of, background,

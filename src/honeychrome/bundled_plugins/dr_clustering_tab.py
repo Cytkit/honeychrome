@@ -163,6 +163,8 @@ from honeychrome.view_components.ordered_multi_sample_picker import OrderedMulti
 from honeychrome.view_components.copyable_table_widget import CopyableTableWidget
 from honeychrome.view_components.help_toggle_widget import HelpToggleWidget
 from honeychrome.view_components.side_tab_widget import SideTabWidget
+from honeychrome.view_components.figure_dock import FigureDock
+from honeychrome.view_components.focus_mode import mark_focus_chrome
 from honeychrome.view_components.scalable_figure_widget import (
     figure_toolbar, report_saved, results_folder, save_figure, start_path,
 )
@@ -219,11 +221,12 @@ import drc_workspace_canvas
 import drc_workspace_export
 import drc_time_estimate
 import drc_run_align
+from ag_widgets import block_wheel
 import drc_umap_index
 import drc_gating_confirmation
 from transforms_panel import (
-    TransformInspector, pool_population_events, transform_from_params,
-    transform_params as _transform_params,
+    SampleSelector, TransformInspector, pool_population_events, skipped_channels_note,
+    split_by_counts, transform_from_params, transform_params as _transform_params,
 )
 
 _log = drc_logging.get_logger(__name__)
@@ -426,6 +429,11 @@ def _qs_int(settings, key: str, default=None):
         return int(raw)
     except (TypeError, ValueError):
         return default
+
+
+# Smallest height of the Stats results tabs; they otherwise take the height
+# of the page's viewport.
+RESULTS_MIN_HEIGHT = 500
 
 
 def _reports_folder(controller):
@@ -857,6 +865,8 @@ class PipelineState:
     #                 'id': int, 'limits': [float, float]}}
     saved_transforms: dict = field(default_factory=dict)
     # {channel_name: transforms_panel.transform_params() dict}
+    transform_sample_keys: list[str] = field(default_factory=list)
+    # Samples ticked for Auto-transform; empty = the training samples.
 
     # --- Dimensionality reduction ---
     trained_reducers: dict[str, Any] = field(default_factory=dict)
@@ -1694,25 +1704,6 @@ class RunManagementTable(CopyableTableWidget):
         return True
 
 
-def _make_scroll_guard(widget):
-    """
-    Return a ``wheelEvent`` handler that only scrolls when the widget
-    already has keyboard focus.
-
-    Assigning this to ``widget.wheelEvent`` prevents accidental value
-    changes when the user scrolls the panel without having clicked a field.
-    The widget must be clicked (or tabbed into) before scroll-wheel input
-    takes effect.
-    """
-    def _handler(event):
-        if widget.hasFocus():
-            # Delegate to the class-level handler so normal behaviour applies
-            type(widget).wheelEvent(widget, event)
-        else:
-            event.ignore()
-    return _handler
-
-
 class ConfigTab(QWidget):
     """
     Tab — Analysis Configuration
@@ -2315,18 +2306,16 @@ class ConfigTab(QWidget):
         self._cl_algo_group.buttonClicked.connect(self._on_cl_algo_changed)
         self._on_cl_algo_changed()   # set initial state
 
-        # Block scroll-wheel on all spinboxes and comboboxes so that
-        # accidental scrolling over a field doesn't silently change values.
-        # The widget must have explicit keyboard focus before wheel events act.
-        # PySide6 findChildren() accepts only a single type, not a tuple.
+        # Spin boxes and combo boxes ignore the mouse wheel, so scrolling the
+        # panel never changes a setting. PySide6 findChildren() accepts only a
+        # single type, not a tuple.
         _scroll_guarded = (
             self.findChildren(QSpinBox)
             + self.findChildren(QDoubleSpinBox)
             + self.findChildren(QComboBox)
         )
         for widget in _scroll_guarded:
-            widget.setFocusPolicy(Qt.StrongFocus)
-            widget.wheelEvent = _make_scroll_guard(widget)
+            block_wheel(widget)
 
     def set_run_lock(self, kind: str, running: bool):
         """
@@ -2812,6 +2801,14 @@ class TransformTab(TransformInspector):
         self.gate_tree.selectionChanged.connect(self._on_gate_tree_changed)
         gate_box_layout.addWidget(self.gate_tree)
         layout.addWidget(gate_box)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Auto-transform from:"))
+        self.sample_selector = SampleSelector(self.controller, "training samples")
+        self.sample_selector.changed.connect(
+            lambda keys: setattr(self.state, 'transform_sample_keys', list(keys)))
+        row.addWidget(self.sample_selector)
+        row.addStretch()
+        layout.addLayout(row)
 
     def _extend_toolbar(self, toolbar):
         self.reload_btn = QPushButton("↺ Reload from experiment")
@@ -2873,6 +2870,7 @@ class TransformTab(TransformInspector):
         hierarchy = self.controller.unmixed_gating.get_gate_hierarchy(output='dict')
         self.gate_tree.set_hierarchy(hierarchy)
         self.gate_tree.set_checked_names(self.state.selected_gates)
+        self.sample_selector.set_keys(self.state.transform_sample_keys)
 
         # Local copies of the controller's Transform objects, set to the saved
         # parameters.  Rebuilt on request or for a different experiment only,
@@ -2990,13 +2988,22 @@ class TransformTab(TransformInspector):
 
     def auto_transform_data(self):
         """
-        Events for Auto-transform, pooled across ALL selected training
-        samples (a more robust estimate than the currently loaded sample
-        alone, and appropriate for the whole dataset): about
-        TRANSFORM_TARGET_EVENTS gated events in all, an equal share from
-        each sample. The currently loaded sample when no training samples
-        are selected.
+        Events for Auto-transform from the samples ticked in the sample
+        selector, else ALL selected training samples (a more robust
+        estimate than the currently loaded sample alone, and appropriate
+        for the whole dataset): about TRANSFORM_TARGET_EVENTS gated events
+        in all, an equal share from each sample, kept per sample. The
+        currently loaded sample when neither is set.
         """
+        picked = self.sample_selector.keys()
+        if picked:
+            QApplication.setOverrideCursor(Qt.BusyCursor)
+            QApplication.processEvents()
+            try:
+                pooled = self._load_all_training_samples(picked)
+            finally:
+                QApplication.restoreOverrideCursor()
+            return pooled, f"{len(picked)} selected sample(s)"
         training_paths = self._get_training_sample_full_paths()
         if not training_paths:
             if self._raw_data:
@@ -3012,12 +3019,14 @@ class TransformTab(TransformInspector):
         QApplication.setOverrideCursor(Qt.BusyCursor)
         QApplication.processEvents()
         try:
-            pooled = self._load_all_training_samples(training_paths)
+            keys = [sample_key_for_path(self.controller.experiment_dir, path)
+                    for path in training_paths]
+            pooled = self._load_all_training_samples(keys)
         finally:
             QApplication.restoreOverrideCursor()
         return pooled, f"{len(training_paths)} training sample(s)"
 
-    def _after_auto_transform(self, n_updated: int, source_note: str):
+    def _after_auto_transform(self, n_updated: int, source_note: str, skipped=()):
         """Report the computed W values."""
         QMessageBox.information(
             self, "Auto-Transform",
@@ -3025,7 +3034,7 @@ class TransformTab(TransformInspector):
             f"using the Parks & Moore method (5th percentile of the negative events).\n\n"
             f"These transforms are kept with this analysis and are not written "
             f"to the experiment.  Reload from experiment restores the "
-            f"transforms defined in Unmixed Data."
+            f"transforms defined in Unmixed Data." + skipped_channels_note(skipped)
         )
 
     def _get_training_sample_full_paths(self) -> list[Path]:
@@ -3055,12 +3064,10 @@ class TransformTab(TransformInspector):
             print(f"[DR TransformTab] Could not resolve training sample paths: {e}")
             return []
 
-    def _load_all_training_samples(
-        self, full_paths: list[Path]
-    ) -> dict[str, list[np.ndarray]]:
+    def _load_all_training_samples(self, keys: list[str]) -> dict[str, list[np.ndarray]]:
         """
-        Gated, unmixed events pooled from the training samples, as
-        {channel: [pooled array]}.
+        Gated, unmixed events of the samples *keys* (sample keys), as
+        {channel: [one array per sample]}.
 
         Each sample contributes an equal share of about
         TRANSFORM_TARGET_EVENTS gated events (see
@@ -3082,7 +3089,6 @@ class TransformTab(TransformInspector):
             return result
 
         selected_gates = [g for g in (self.state.selected_gates or []) if g != 'root']
-        keys = [sample_key_for_path(self.controller.experiment_dir, path) for path in full_paths]
         try:
             snap = snapshot_unmix_state(self.controller, keys, include_qc=False)
             sample_gating = SampleGating.from_controller(self.controller) if selected_gates else None
@@ -3096,9 +3102,9 @@ class TransformTab(TransformInspector):
 
         for i, ch in enumerate(channel_names):
             if i < pooled.shape[1]:
-                result[ch].append(pooled[:, i])
+                result[ch] = split_by_counts(pooled[:, i], counts)
         print(f"[DR TransformTab] Auto-transform: {len(pooled):,} gated events from "
-              f"{len(counts)} training sample(s)")
+              f"{len(counts)} sample(s)")
         return result
 
 
@@ -3318,9 +3324,11 @@ class GroupsStatsTab(QWidget):
         self.add_column_btn.clicked.connect(self._add_covariate_column)
         self.suggest_groupings_btn = QPushButton("Suggest Groupings…")
         self.suggest_groupings_btn.setToolTip(
-            "Scan the sample names below for repeated, delimiter-separated "
-            "tokens (e.g. tissue, mouse/donor ID) and suggest a Group "
-            "column and/or covariate/pairing columns automatically."
+            "Scan the sample names below for repeated fields (e.g. tissue, "
+            "mouse/donor ID) and suggest a Group column and/or "
+            "covariate/pairing columns automatically. Fields are split at the "
+            "characters chosen under Sample name separators in Application "
+            "Configuration (spaces and underscores by default)."
         )
         self.suggest_groupings_btn.clicked.connect(self._suggest_groupings)
         self.remove_column_btn = QPushButton("Remove Column")
@@ -3398,7 +3406,7 @@ class GroupsStatsTab(QWidget):
         # Run selector row
         run_sel_row = QHBoxLayout()
         run_sel_row.addWidget(QLabel("Run:"))
-        self._run_combo = QComboBox()
+        self._run_combo = block_wheel(QComboBox())
         self._run_combo.setMinimumWidth(320)
         self._run_combo.setToolTip(
             "Select which run to use for statistics (DR runs are shown but "
@@ -3441,7 +3449,7 @@ class GroupsStatsTab(QWidget):
         contrast_row.addWidget(self.radio_pairwise)
         contrast_row.addSpacing(12)
         contrast_row.addWidget(QLabel("Reference:"))
-        self.reference_group_combo = QComboBox()
+        self.reference_group_combo = block_wheel(QComboBox())
         self.reference_group_combo.setMinimumWidth(140)
         self.reference_group_combo.currentTextChanged.connect(self._on_reference_group_changed)
         contrast_row.addWidget(self.reference_group_combo)
@@ -3458,7 +3466,7 @@ class GroupsStatsTab(QWidget):
         self.chk_paired.toggled.connect(self._on_paired_toggled)
         paired_row.addWidget(self.chk_paired)
         paired_row.addWidget(QLabel("Pairing variable:"))
-        self.pairing_variable_combo = QComboBox()
+        self.pairing_variable_combo = block_wheel(QComboBox())
         self.pairing_variable_combo.setMinimumWidth(140)
         self.pairing_variable_combo.setEnabled(False)
         self.pairing_variable_combo.setToolTip(
@@ -3469,7 +3477,7 @@ class GroupsStatsTab(QWidget):
         self.pairing_variable_combo.currentTextChanged.connect(self._on_pairing_variable_changed)
         paired_row.addWidget(self.pairing_variable_combo)
         paired_row.addWidget(QLabel("Individual effect:"))
-        self.pairing_mode_combo = QComboBox()
+        self.pairing_mode_combo = block_wheel(QComboBox())
         for text, key in (("Auto", 'auto'), ("Fixed (paired)", 'fixed'),
                           ("Random (repeated samples)", 'random')):
             self.pairing_mode_combo.addItem(text, key)
@@ -3561,7 +3569,7 @@ class GroupsStatsTab(QWidget):
 
         analysis_row = QHBoxLayout()
         analysis_row.addWidget(QLabel("Analysis:"))
-        self.stats_test_combo = QComboBox()
+        self.stats_test_combo = block_wheel(QComboBox())
         self.stats_test_combo.addItem("Compare groups", 'groups')
         self.stats_test_combo.addItem("Trend with a numeric covariate", 'trend')
         self.stats_test_combo.setToolTip(
@@ -3605,7 +3613,7 @@ class GroupsStatsTab(QWidget):
         config_row.addSpacing(20)
 
         config_row.addWidget(QLabel("FDR ≤"))
-        self.pval_spin = QDoubleSpinBox()
+        self.pval_spin = block_wheel(QDoubleSpinBox())
         self.pval_spin.setRange(0.001, 1.0)
         self.pval_spin.setSingleStep(0.01)
         self.pval_spin.setDecimals(3)
@@ -3618,7 +3626,7 @@ class GroupsStatsTab(QWidget):
         config_row.addWidget(self.pval_spin)
 
         config_row.addWidget(QLabel("Freq/Counts |log₂FC| ≥"))
-        self.fc_spin = QDoubleSpinBox()
+        self.fc_spin = block_wheel(QDoubleSpinBox())
         self.fc_spin.setRange(0.0, 10.0)
         self.fc_spin.setSingleStep(0.1)
         self.fc_spin.setDecimals(2)
@@ -3631,7 +3639,7 @@ class GroupsStatsTab(QWidget):
         config_row.addWidget(self.fc_spin)
 
         config_row.addWidget(QLabel("MFI |Δ| ≥"))
-        self.mfi_fc_spin = QDoubleSpinBox()
+        self.mfi_fc_spin = block_wheel(QDoubleSpinBox())
         self.mfi_fc_spin.setRange(0.0, 1.0e6)
         self.mfi_fc_spin.setSingleStep(0.01)
         self.mfi_fc_spin.setDecimals(3)
@@ -3647,7 +3655,7 @@ class GroupsStatsTab(QWidget):
 
         config_row.addSpacing(20)
         config_row.addWidget(QLabel("FDR:"))
-        self.fdr_scope_combo = QComboBox()
+        self.fdr_scope_combo = block_wheel(QComboBox())
         self.fdr_scope_combo.addItems(["Pooled (all comparisons)", "Per comparison"])
         self.fdr_scope_combo.setToolTip(
             "Which BH-FDR correction feeds the 'significant' flag on the "
@@ -3684,7 +3692,7 @@ class GroupsStatsTab(QWidget):
         method_row.addWidget(self.chk_mfi_hierarchical)
         method_row.addSpacing(20)
         method_row.addWidget(QLabel("Counts test:"))
-        self.counts_method_combo = QComboBox()
+        self.counts_method_combo = block_wheel(QComboBox())
         self.counts_method_combo.addItem(
             "Quasi-likelihood F (negative binomial, homogeneous designs)", 'ql')
         self.counts_method_combo.setToolTip(
@@ -3699,7 +3707,7 @@ class GroupsStatsTab(QWidget):
         method_row.addWidget(self.counts_method_combo)
         method_row.addSpacing(10)
         method_row.addWidget(QLabel("Library size:"))
-        self.normalisation_combo = QComboBox()
+        self.normalisation_combo = block_wheel(QComboBox())
         self.normalisation_combo.addItem("Total events", 'total')
         self.normalisation_combo.addItem("Robust (trimmed)", 'robust')
         self.normalisation_combo.setToolTip(
@@ -3715,19 +3723,19 @@ class GroupsStatsTab(QWidget):
 
         self.trend_box = QGroupBox("Trend")
         trend_form = QFormLayout(self.trend_box)
-        self.trend_var_combo = QComboBox()
+        self.trend_var_combo = block_wheel(QComboBox())
         self.trend_var_combo.setToolTip("Covariates ticked Numeric in the samples table.")
         self.trend_unit_edit = QLineEdit()
         self.trend_unit_edit.setPlaceholderText("e.g. weeks, days")
         self.trend_unit_edit.setToolTip("Unit of the covariate, for the slope and the axes.")
-        self.trend_question_combo = QComboBox()
+        self.trend_question_combo = block_wheel(QComboBox())
         self.trend_question_combo.addItem("Change with the covariate (groups together)", False)
         self.trend_question_combo.addItem("Does the change differ between two groups?", True)
         self.trend_question_combo.setToolTip(
             "The second asks whether the two groups ticked in Groups to Test change "
             "differently (group × trend), the reference group first. With pairing (e.g. "
             "two tissues of one donor) it tests the within-pair difference against the covariate.")
-        self.trend_shape_combo = QComboBox()
+        self.trend_shape_combo = block_wheel(QComboBox())
         for key, text in (('curve', "Smooth curve"), ('line', "Straight line"),
                           ('points', "Time points as groups")):
             self.trend_shape_combo.addItem(text, key)
@@ -3735,17 +3743,17 @@ class GroupsStatsTab(QWidget):
             "Smooth curve: any shape, one p-value for the covariate as a whole (an ANOVA-style "
             "F test). Straight line: a steady rise or fall. Time points as groups: each value is "
             "its own level, for designed time courses (day 0, 3, 7, 14).")
-        self.trend_df_spin = QSpinBox()
+        self.trend_df_spin = block_wheel(QSpinBox())
         self.trend_df_spin.setRange(1, 6)
         self.trend_df_spin.setToolTip(
             "How many bends the curve may make (1 = a straight line, 2 = one bend). Capped at "
             "one per 10 samples.")
-        self.trend_scale_combo = QComboBox()
+        self.trend_scale_combo = block_wheel(QComboBox())
         self.trend_scale_combo.addItem("Linear", 'linear')
         self.trend_scale_combo.addItem("Log2 (value + 1): slope per doubling", 'log2')
         self.trend_scale_combo.setToolTip(
             "Log2 suits time courses sampled on a doubling schedule (day 0, 1, 3, 7, 14, 28).")
-        self.trend_call_combo = QComboBox()
+        self.trend_call_combo = block_wheel(QComboBox())
         for key, text in (('either', "Curve or slope (each at FDR ÷ 2)"), ('curve', "Curve only"),
                           ('slope', "Slope only")):
             self.trend_call_combo.addItem(text, key)
@@ -3753,7 +3761,7 @@ class GroupsStatsTab(QWidget):
             "A cluster is called when the curve test or the slope test is significant, each at "
             "half the FDR so the combined error stays at the FDR set above; or by one test "
             "alone.")
-        self.trend_r2_spin = QDoubleSpinBox()
+        self.trend_r2_spin = block_wheel(QDoubleSpinBox())
         self.trend_r2_spin.setRange(0.0, 1.0)
         self.trend_r2_spin.setDecimals(2)
         self.trend_r2_spin.setSingleStep(0.05)
@@ -3761,7 +3769,7 @@ class GroupsStatsTab(QWidget):
             "Minimum partial R²: the share of the sample-to-sample variation the covariate "
             "explains, after groups and adjustment covariates. In large studies tiny trends "
             "become significant; this keeps them out.")
-        self.trend_patterns_spin = QSpinBox()
+        self.trend_patterns_spin = block_wheel(QSpinBox())
         self.trend_patterns_spin.setRange(0, 10)
         self.trend_patterns_spin.setSpecialValueText("Auto")
         self.trend_patterns_spin.setToolTip(
@@ -3913,7 +3921,7 @@ class GroupsStatsTab(QWidget):
         # ---- Viewing comparison ----
         viewing_row = QHBoxLayout()
         viewing_row.addWidget(QLabel("Viewing comparison:"))
-        self.viewing_comparison_combo = QComboBox()
+        self.viewing_comparison_combo = block_wheel(QComboBox())
         self.viewing_comparison_combo.setMinimumWidth(200)
         self.viewing_comparison_combo.setToolTip(
             "A single Run Statistics click can test several group "
@@ -3962,7 +3970,7 @@ class GroupsStatsTab(QWidget):
         pca_source_row.addWidget(self.pca_chk_loadings)
 
         pca_source_row.addWidget(QLabel("Top N"))
-        self.pca_n_loadings_spin = QSpinBox()
+        self.pca_n_loadings_spin = block_wheel(QSpinBox())
         self.pca_n_loadings_spin.setRange(1, 50)
         self.pca_n_loadings_spin.setValue(self.state.pca_n_loadings)
         self.pca_n_loadings_spin.setFixedWidth(60)
@@ -3991,14 +3999,14 @@ class GroupsStatsTab(QWidget):
 
         pca_appearance_row = QHBoxLayout()
         pca_appearance_row.addWidget(QLabel("Point size"))
-        self.pca_point_size_spin = QSpinBox()
+        self.pca_point_size_spin = block_wheel(QSpinBox())
         self.pca_point_size_spin.setRange(5, 500)
         self.pca_point_size_spin.setValue(int(self.state.pca_point_size))
         self.pca_point_size_spin.setFixedWidth(60)
         pca_appearance_row.addWidget(self.pca_point_size_spin)
 
         pca_appearance_row.addWidget(QLabel("Arrow width"))
-        self.pca_arrow_lw_spin = QDoubleSpinBox()
+        self.pca_arrow_lw_spin = block_wheel(QDoubleSpinBox())
         self.pca_arrow_lw_spin.setRange(0.1, 10.0)
         self.pca_arrow_lw_spin.setSingleStep(0.1)
         self.pca_arrow_lw_spin.setDecimals(1)
@@ -4014,7 +4022,7 @@ class GroupsStatsTab(QWidget):
         self._update_pca_arrow_color_btn()
 
         pca_appearance_row.addWidget(QLabel("Axis font size"))
-        self.pca_axis_fontsize_spin = QSpinBox()
+        self.pca_axis_fontsize_spin = block_wheel(QSpinBox())
         self.pca_axis_fontsize_spin.setRange(6, 24)
         self.pca_axis_fontsize_spin.setValue(self.state.pca_axis_fontsize)
         self.pca_axis_fontsize_spin.setFixedWidth(50)
@@ -4077,7 +4085,7 @@ class GroupsStatsTab(QWidget):
 
         pred_row = QHBoxLayout()
         pred_row.addWidget(QLabel("Comparison:"))
-        self.pred_comparison_combo = QComboBox()
+        self.pred_comparison_combo = block_wheel(QComboBox())
         self.pred_comparison_combo.setMinimumWidth(200)
         pred_row.addWidget(self.pred_comparison_combo)
         pred_row.addSpacing(12)
@@ -4101,7 +4109,7 @@ class GroupsStatsTab(QWidget):
         pred_row.addWidget(self.pred_chk_forest)
         pred_row.addSpacing(12)
         pred_row.addWidget(QLabel("Repeats"))
-        self.pred_repeats_spin = QSpinBox()
+        self.pred_repeats_spin = block_wheel(QSpinBox())
         self.pred_repeats_spin.setRange(1, 50)
         self.pred_repeats_spin.setValue(5)
         self.pred_repeats_spin.setFixedWidth(55)
@@ -4156,7 +4164,7 @@ class GroupsStatsTab(QWidget):
         age_layout.addWidget(age_hint)
         age_row = QHBoxLayout()
         age_row.addWidget(QLabel("Model on:"))
-        self.age_group_combo = QComboBox()
+        self.age_group_combo = block_wheel(QComboBox())
         self.age_group_combo.setMinimumWidth(160)
         self.age_group_combo.setToolTip(
             "The group the model is trained and judged on. Other groups of the trend run can be "
@@ -4176,13 +4184,13 @@ class GroupsStatsTab(QWidget):
             age_row.addWidget(w)
         age_row.addSpacing(12)
         age_row.addWidget(QLabel("Repeats"))
-        self.age_repeats_spin = QSpinBox()
+        self.age_repeats_spin = block_wheel(QSpinBox())
         self.age_repeats_spin.setRange(1, 50)
         self.age_repeats_spin.setValue(5)
         self.age_repeats_spin.setFixedWidth(55)
         age_row.addWidget(self.age_repeats_spin)
         age_row.addWidget(QLabel("Chance shuffles"))
-        self.age_perm_spin = QSpinBox()
+        self.age_perm_spin = block_wheel(QSpinBox())
         self.age_perm_spin.setRange(0, 2000)
         self.age_perm_spin.setSingleStep(50)
         self.age_perm_spin.setValue(drc_predictive.DEFAULT_AGE_PERMUTATIONS)
@@ -4212,14 +4220,22 @@ class GroupsStatsTab(QWidget):
         self._age_worker = None
         bottom_layout.addWidget(age_box)
 
-        # Results area: one tab per plot
+        # Results area: one tab per plot, one screen tall (the page's
+        # viewport), so that a figure fitted to it is seen whole once the
+        # page is scrolled to the results.
         self._results_tabs = QTabWidget()
         self._results_tabs.setTabsClosable(True)
         self._results_tabs.tabCloseRequested.connect(self._on_results_tab_close_requested)
-        self._results_tabs.setMinimumHeight(1400)
+        self._results_tabs.setMinimumHeight(RESULTS_MIN_HEIGHT)
+        self._outer_scroll.viewport().installEventFilter(self)
         bottom_layout.addWidget(self._results_tabs, stretch=1)
 
         content_layout.addWidget(bottom_widget, stretch=1)
+        # Focus mode leaves the results tabs, at the top of the page.
+        mark_focus_chrome(top_widget, stats_box, pca_box, pred_box, age_box)
+        if self.bus is not None and hasattr(self.bus, 'focusModeChanged'):
+            self.bus.focusModeChanged.connect(
+                lambda on: on and QTimer.singleShot(0, self, self._scroll_to_results_tabs))
 
         # Sentinel: cluster names snapshot at last _draw_results() call.
         self._last_drawn_cluster_names: dict[int, str] = {}
@@ -4975,7 +4991,7 @@ class GroupsStatsTab(QWidget):
             name_item.setToolTip(sample_path)
             self.table.setItem(row, 0, name_item)
 
-            combo = QComboBox()
+            combo = block_wheel(QComboBox())
             combo.addItems(opts)
             idx = combo.findText(group)
             combo.setCurrentIndex(max(0, idx))
@@ -5151,7 +5167,8 @@ class GroupsStatsTab(QWidget):
         display_names = self.controller.experiment.samples.get('all_samples', {})
         current = {sp: g for sp, g in self.state.sample_groups.items()
                    if sp in sample_paths and g in self.state.group_names}
-        result = suggest_groupings_from_names(sample_paths, display_names, current)
+        result = suggest_groupings_from_names(sample_paths, display_names, current,
+                                              separators=hc_settings.sample_name_separators_retrieved)
         if not result['suggestions']:
             QMessageBox.information(self, "Suggest Groupings", sgd.no_suggestion_message(result))
             return
@@ -5178,7 +5195,8 @@ class GroupsStatsTab(QWidget):
             return
         self._auto_groupings_key = key
         display_names = self.controller.experiment.samples.get('all_samples', {})
-        chosen = sgd.automatic_groupings(suggest_groupings_from_names(sample_paths, display_names))
+        chosen = sgd.automatic_groupings(suggest_groupings_from_names(
+            sample_paths, display_names, separators=hc_settings.sample_name_separators_retrieved))
         if not chosen:
             return
         st = self.state
@@ -7995,14 +8013,17 @@ class GroupsStatsTab(QWidget):
                       instead of appended — so re-clicking a button doesn't pile
                       up duplicate tabs. Every tab (keyed or not) can still be
                       closed manually via its close button.
+        values_table: optional callable returning the DataFrame behind the
+                      figure; the tab then offers it as CSV.
 
-        Extracted from the old _draw_results-local `_add_tab` closure so
-        it can add standalone result tabs (Composition Barplot,
-        Sample PCA) outside of _draw_results, using the same pop-out/
-        export machinery as the heatmap/volcano tabs.
+        The tab is the app's ScalableFigureWidget (Pop Out, Export Graphic,
+        Size, Fit and Options, as in the other analysis plugins), fitted to
+        the whole figure by default; Pop Out opens a fresh copy in a window
+        with the matplotlib toolbar and shows a note in the tab meanwhile.
         """
         from PySide6.QtWidgets import QDialog
         from honeychrome.view_components import figure_options as fo
+        from honeychrome.view_components.scalable_figure_widget import FIT_WHOLE, ScalableFigureWidget
 
         # Figure options (figure_options): this figure, its pop-out, export,
         # the report and the Layout all use the options kept for its key.
@@ -8019,195 +8040,73 @@ class GroupsStatsTab(QWidget):
                     self._results_tabs.removeTab(i)
                     break
 
-        dpi  = fig.get_dpi()
-        w_px = int(fig.get_figwidth()  * dpi)
-        h_px = int(fig.get_figheight() * dpi)
-        natural_inches = tuple(fig.get_size_inches())
+        widget = None
 
-        # these plots routinely overflowed the viewport at full
-        # size. The inline canvas now starts at roughly a third of the
-        # figure's natural size (DEFAULT_SCALE_PCT) and the slider added
-        # to btn_row below lets the user scale it back up. Fixed (not
-        # Expanding) so the canvas actually shrinks instead of the
-        # QScrollArea stretching it back out to fill the viewport. Pop
-        # Out / Export both call maker(**maker_kwargs) for a fresh
-        # full-size figure of their own, so neither is affected by this.
-        DEFAULT_SCALE_PCT = 100
-        canvas = _new_scrollable_canvas(fig)
-        canvas.setSizePolicy(
-            QSizePolicy.Policy.Fixed,
-            QSizePolicy.Policy.Fixed,
-        )
-        # Hover tooltips -- figure-makers that want them stash a
-        # handler on the Figure itself (fig._hover_handler), since no
-        # canvas exists yet when they run; connect it now that one does.
-        if hasattr(fig, '_hover_handler'):
-            canvas.mpl_connect('motion_notify_event', fig._hover_handler)
-        self._connect_value_menu(canvas, fig, key, maker_kwargs)
-
-        scroll = QScrollArea()
-        scroll.setWidget(canvas)
-        scroll.setWidgetResizable(True)
-
-        def _apply_canvas_scale(pct: int):
-            """Resize the inline canvas to pct% of the figure's natural
-            size; keeps this tab's own QScrollArea tall enough to show it
-            without a nested scrollbar."""
-            new_w = max(80, int(w_px * pct / 100))
-            new_h = max(80, int(h_px * pct / 100))
-            canvas.setFixedSize(new_w, new_h)
-            # Grows/shrinks with the slider -- no cap otherwise. This
-            # tab's own outer QScrollArea (GroupsStatsTab._build_ui)
-            # scrolls the whole page if that makes it taller than the
-            # viewport, rather than nesting a second scrollbar in here.
-            scroll.setMinimumHeight(new_h + 40)
-
-        _apply_canvas_scale(DEFAULT_SCALE_PCT)
-
-        # Placeholder shown while plot is popped out
-        placeholder = QLabel(f'"{tab_title}" is open in a separate window.\nClose that window to restore it here.')
-        placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        placeholder.setStyleSheet("color: grey; font-style: italic;")
-        placeholder.hide()
-
-        def _pop_out(checked=False):
-            # Generate a fresh figure for the dialog (avoids shared-canvas DPI issues)
+        def _pop_out():
+            # A fresh figure for the window (no shared canvas between the
+            # tab and the window, whose display densities can differ).
             try:
                 dlg_fig = maker(**maker_kwargs)
             except Exception as exc:
-                QMessageBox.warning(self, "Pop Out Error", str(exc))
+                QMessageBox.warning(self, "Pop Out failed", str(exc))
                 return
-
-            dlg_dpi  = dlg_fig.get_dpi()
-            dlg_w_px = int(dlg_fig.get_figwidth()  * dlg_dpi)
-            dlg_h_px = int(dlg_fig.get_figheight() * dlg_dpi)
-
-            dlg_canvas  = _new_scrollable_canvas(dlg_fig)
-            dlg_canvas.setSizePolicy(
-                QSizePolicy.Policy.Expanding,
-                QSizePolicy.Policy.Expanding,
-            )
-            # Hover tooltips -- dlg_fig is a fresh figure (from
-            # maker(**maker_kwargs) above), so its own handler needs
-            # connecting too.
+            dlg_dpi = dlg_fig.get_dpi()
+            dlg_canvas = _new_scrollable_canvas(dlg_fig)
+            dlg_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             if hasattr(dlg_fig, '_hover_handler'):
                 dlg_canvas.mpl_connect('motion_notify_event', dlg_fig._hover_handler)
             self._connect_value_menu(dlg_canvas, dlg_fig, key, maker_kwargs)
-            dlg_toolbar = figure_toolbar(dlg_canvas, None, _reports_folder(self.controller),
-                                         export_stem)
+            dlg_toolbar = figure_toolbar(dlg_canvas, None, _reports_folder(self.controller), export_stem)
 
             class _PlotDialog(QDialog):
                 def closeEvent(self_, event):
-                    # Disconnect toolbar before C++ objects are destroyed
+                    # Disconnect the toolbar before its canvas is destroyed.
                     try:
                         dlg_toolbar.canvas = None
                     except Exception:
                         pass
-                    # Restore tab view
-                    scroll.show()
-                    placeholder.hide()
-                    popout_btn.setEnabled(True)
                     super().closeEvent(event)
 
             dlg = _PlotDialog(self)
             dlg.setWindowTitle(tab_title)
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-            dlg.resize(dlg_w_px + 24, dlg_h_px + 80)
-
+            dlg.resize(int(dlg_fig.get_figwidth() * dlg_dpi) + 24, int(dlg_fig.get_figheight() * dlg_dpi) + 80)
             vb = QVBoxLayout(dlg)
             vb.setContentsMargins(4, 4, 4, 4)
             vb.setSpacing(4)
             vb.addWidget(dlg_toolbar)
             vb.addWidget(dlg_canvas, stretch=1)
             dlg.show()
+            widget.hold_while_open(
+                dlg, f'"{tab_title}" is open in a separate window.\nClose that window to restore it here.')
 
-            # Hide tab canvas, show placeholder
-            scroll.hide()
-            placeholder.show()
-            popout_btn.setEnabled(False)
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 0, 0, 0)
-        popout_btn = QPushButton("⤢ Pop Out")
-        popout_btn.setFixedWidth(80)
-        popout_btn.clicked.connect(_pop_out)
-        # values_table: callable -> DataFrame behind the figure; the tab then
-        # offers it as CSV beside the figure export.
-        export_btn = QPushButton("Export Figure" if values_table is not None
-                                 else f"Export {tab_title}")
-        export_btn.clicked.connect(lambda checked=False, f=fig, s=export_stem:
-                                   self._export_figure(f, s, natural_inches))
-        btn_row.addWidget(popout_btn)
-        btn_row.addWidget(export_btn)
+        widget = ScalableFigureWidget(
+            fig, title=tab_title, experiment_dir=_reports_folder(self.controller), pop_out=_pop_out,
+            options=options_ref, fit=FIT_WHOLE, fit_key=f'dr_clustering/{key or export_stem}')
+        widget.export_stem = export_stem
+        # Hover tooltips: figure makers that want them keep a handler on the
+        # Figure (fig._hover_handler), since no canvas exists when they run.
+        if hasattr(fig, '_hover_handler'):
+            widget.canvas.mpl_connect('motion_notify_event', fig._hover_handler)
+        self._connect_value_menu(widget.canvas, fig, key, maker_kwargs)
         if values_table is not None:
             csv_btn = QPushButton("Export Values (CSV)")
             csv_btn.setToolTip("Write each sample's value, with its group, as a CSV file.")
             csv_btn.clicked.connect(lambda checked=False, s=export_stem:
                                     self._export_values_csv(values_table(), s))
-            btn_row.addWidget(csv_btn)
-        btn_row.addSpacing(16)
+            widget.add_control(csv_btn)
 
-        # manual resize slider for the inline canvas.
-        btn_row.addWidget(QLabel("Size:"))
-        size_slider = QSlider(Qt.Horizontal)
-        size_slider.setRange(20, 200)
-        size_slider.setValue(DEFAULT_SCALE_PCT)
-        size_slider.setFixedWidth(120)
-        size_slider.setToolTip(
-            "Resize this plot. Pop Out and Export always use full size."
-        )
-        size_pct_label = QLabel(f"{DEFAULT_SCALE_PCT}%")
-        size_pct_label.setFixedWidth(36)
-
-        def _on_size_slider_changed(pct: int):
-            _apply_canvas_scale(pct)
-            size_pct_label.setText(f"{pct}%")
-
-        size_slider.valueChanged.connect(_on_size_slider_changed)
-        btn_row.addWidget(size_slider)
-        btn_row.addWidget(size_pct_label)
-        btn_row.addStretch()
-        options_panel = None
-        if options_ref is not None:
-            from honeychrome.view_components.figure_options_panel import (
-                FigureOptionsPanel, options_toggle_button,
-            )
-            options_panel = FigureOptionsPanel(options_ref)
-            btn_row.addWidget(options_toggle_button(options_panel))
-
-        container = QWidget()
         if key is not None:
-            container.setProperty('_tab_key', key)
+            widget.setProperty('_tab_key', key)
             self._results_registry[key] = dict(
                 title=tab_title, maker=maker, maker_kwargs=maker_kwargs,
             )
-        vbox = QVBoxLayout(container)
-        vbox.setContentsMargins(4, 4, 4, 4)
-        vbox.setSpacing(4)
-        # Pop Out/Export/Size row above the canvas so it's always visible
-        # without scrolling, whatever the canvas's current scale.
-        vbox.addLayout(btn_row)
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.addWidget(scroll, stretch=1)
-        body.addWidget(placeholder, stretch=1)
-        if options_panel is not None:
-            body.addWidget(options_panel)
-
-            def _on_options_changed(scope, f=fig, c=canvas, ref=options_ref):
-                if scope == ref.scope:
-                    ref.apply(f)
-                    c.draw_idle()
-            options_ref.store.subscribe(_on_options_changed)
-            container.destroyed.connect(lambda _obj=None, store=options_ref.store,
-                                        cb=_on_options_changed: store.unsubscribe(cb))
-        vbox.addLayout(body, stretch=1)
 
         if insert_at is not None:
-            self._results_tabs.insertTab(insert_at, container, tab_title)
+            self._results_tabs.insertTab(insert_at, widget, tab_title)
             self._results_tabs.setCurrentIndex(insert_at)
         else:
-            idx = self._results_tabs.addTab(container, tab_title)
+            idx = self._results_tabs.addTab(widget, tab_title)
             self._results_tabs.setCurrentIndex(idx)
 
     # Per-sample values behind the results figures that can show them:
@@ -8415,10 +8314,17 @@ class GroupsStatsTab(QWidget):
         # to the top of the tabs, where the new (small) figure is shown.
         QTimer.singleShot(0, self._scroll_to_results_tabs)
 
+    def eventFilter(self, obj, event):
+        if (obj is self._outer_scroll.viewport() and event.type() == QEvent.Type.Resize
+                and self.isAncestorOf(self._results_tabs)):
+            self._results_tabs.setMinimumHeight(max(RESULTS_MIN_HEIGHT, event.size().height()))
+        return super().eventFilter(obj, event)
+
     def _scroll_to_results_tabs(self):
-        """Scroll the Stats page so the results tab bar is at the top."""
+        """Scroll the Stats page so the results tab bar is at the top
+        (unless the results are in the separate figure window)."""
         content = self._outer_scroll.widget()
-        if content is None:
+        if content is None or not content.isAncestorOf(self._results_tabs):
             return
         y = self._results_tabs.mapTo(content, self._results_tabs.rect().topLeft()).y()
         self._outer_scroll.verticalScrollBar().setValue(y)
@@ -8961,29 +8867,6 @@ class GroupsStatsTab(QWidget):
             is_dark=_resolve_is_dark(self.state), run_label=run_label,
             family_label='cluster',
         )
-
-    def _export_figure(self, fig, stem: str, size_inches=None):
-        """Save a results-tab figure to the Honeycluster_Reports folder, at
-        its natural size (*size_inches*) whatever size the tab shows it at."""
-        fmt = getattr(hc_settings, 'graphics_export_format_retrieved', 'png')
-        folder = _reports_folder(self.controller)
-        if not folder:
-            QMessageBox.warning(self, "Export", "There is no experiment folder to export to.")
-            return
-        out_path = folder / f"{stem}.{fmt}"
-        shown = tuple(fig.get_size_inches())
-        if size_inches is not None:
-            fig.set_size_inches(*size_inches, forward=False)
-        try:
-            save_figure(fig, out_path)
-        except Exception as e:
-            QMessageBox.warning(self, "Export Error", str(e))
-            return
-        finally:
-            fig.set_size_inches(*shown, forward=False)
-            if fig.canvas is not None:
-                fig.canvas.draw_idle()
-        report_saved(self, out_path)
 
     def _export_results_csv(self):
         """Export all statistics results to a combined CSV."""
@@ -12992,7 +12875,7 @@ class ClusterAnnotationTab(QWidget):
         # ---- Clustering run selector (shared by both sub-tabs below) ----
         run_row = QHBoxLayout()
         run_row.addWidget(QLabel("Clustering run:"))
-        self.run_combo = QComboBox()
+        self.run_combo = block_wheel(QComboBox())
         self.run_combo.setMinimumWidth(280)
         self.run_combo.setToolTip("Archived clustering run to annotate.")
         self.run_combo.currentIndexChanged.connect(self._on_run_changed)
@@ -13052,7 +12935,7 @@ class ClusterAnnotationTab(QWidget):
 
         viewing_row = QHBoxLayout()
         viewing_row.addWidget(QLabel("Viewing:"))
-        self.violin_channel_combo = QComboBox()
+        self.violin_channel_combo = block_wheel(QComboBox())
         self.violin_channel_combo.setMinimumWidth(200)
         self.violin_channel_combo.setToolTip(
             "Which checked channel's violin plot is currently shown."
@@ -13090,7 +12973,7 @@ class ClusterAnnotationTab(QWidget):
 
         map_row = QHBoxLayout()
         map_row.addWidget(QLabel("DR run:"))
-        self.dr_run_combo = QComboBox()
+        self.dr_run_combo = block_wheel(QComboBox())
         self.dr_run_combo.setFixedWidth(180)
         self.dr_run_combo.setToolTip(
             "Archived DR run to map this clustering run's labels onto."
@@ -13152,7 +13035,7 @@ class ClusterAnnotationTab(QWidget):
 
         suggest_row = QHBoxLayout()
         suggest_row.addWidget(QLabel("MEM threshold:"))
-        self.mem_threshold_spin = QDoubleSpinBox()
+        self.mem_threshold_spin = block_wheel(QDoubleSpinBox())
         self.mem_threshold_spin.setRange(0.5, 10.0)
         self.mem_threshold_spin.setSingleStep(0.5)
         self.mem_threshold_spin.setValue(2.0)
@@ -13164,7 +13047,7 @@ class ClusterAnnotationTab(QWidget):
         suggest_row.addWidget(self.mem_threshold_spin)
 
         suggest_row.addWidget(QLabel("Species:"))
-        self.species_combo = QComboBox()
+        self.species_combo = block_wheel(QComboBox())
         self.species_combo.addItem("Human", "human")
         self.species_combo.addItem("Mouse", "mouse")
         self.species_combo.setToolTip(
@@ -13199,7 +13082,7 @@ class ClusterAnnotationTab(QWidget):
 
         reference_row = QHBoxLayout()
         reference_row.addWidget(QLabel("MEM reference:"))
-        self.mem_reference_combo = QComboBox()
+        self.mem_reference_combo = block_wheel(QComboBox())
         self.mem_reference_combo.addItem("Other clusters", drc_cluster_id.MEM_REFERENCE_CLUSTERS)
         self.mem_reference_combo.addItem("Anchor population", drc_cluster_id.MEM_REFERENCE_ANCHOR)
         self.mem_reference_combo.setToolTip(
@@ -13213,7 +13096,7 @@ class ClusterAnnotationTab(QWidget):
         reference_row.addWidget(self.mem_reference_combo)
         reference_row.addWidget(QLabel("Anchor:"))
         self._anchor_choice = ''
-        self.anchor_combo = QComboBox()
+        self.anchor_combo = block_wheel(QComboBox())
         self.anchor_combo.currentIndexChanged.connect(self._on_anchor_changed)
         self.anchor_combo.setToolTip(
             "The reference population: it must contain the clustered cells.\n"
@@ -13432,7 +13315,7 @@ class ClusterAnnotationTab(QWidget):
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QLabel("Size:"))
-        slider = QSlider(Qt.Horizontal)
+        slider = block_wheel(QSlider(Qt.Horizontal))
         slider.setRange(20, 200)
         slider.setValue(pct)
         slider.setFixedWidth(120)
@@ -15570,6 +15453,9 @@ class PluginWidget(QWidget):
         self.transform_tab = TransformTab(self.state, bus, controller)
         self.groups_stats_tab = GroupsStatsTab(self.state, bus, controller)
         self.groups_stats_tab.results_computed.connect(self.save_state)
+        # The Stats figures can move to a separate window.
+        self.figure_dock = FigureDock(self, 'honeycluster', f"{plugin_name} figures", bus=bus)
+        self.figure_dock.add(self.groups_stats_tab._results_tabs, "Stats")
         self.workspace_tab = WorkspaceTab(self.state, bus, controller)
         self.cluster_annotation_tab = ClusterAnnotationTab(self.state, bus, controller)
         self.gating_confirmation_tab = drc_gating_confirmation.GatingConfirmationTab(
@@ -16031,6 +15917,7 @@ class PluginWidget(QWidget):
             if self.state.saved_transforms:
                 import json
                 s.setValue('saved_transforms', json.dumps(self.state.saved_transforms))
+            s.setValue('transform_sample_keys', list(self.state.transform_sample_keys))
             # Config tab: DR algorithm and hyperparameters
             ct = self.config_tab
             if hasattr(ct, '_dr_algo_group'):
@@ -16460,6 +16347,7 @@ class PluginWidget(QWidget):
                 loaded_transforms = {}
             self.state.saved_transforms = (
                 loaded_transforms if isinstance(loaded_transforms, dict) else {})
+            self.state.transform_sample_keys = _qs_list(s, 'transform_sample_keys')
             # DR algorithm and hyperparameters
             self._pending_dr_algo          = s.value('dr_algo', '')
             self._pending_umap_n_neighbors = s.value('umap_n_neighbors', None)

@@ -38,6 +38,28 @@ def install_custom_gate(gating, gate_name, gate, sample_id):
     gating.add_gate(deepcopy(gate), gate_path=gate_path, sample_id=sample_id)
 
 
+BEAD_SCATTER_GATE = 'Cells'      # the scatter gate the import gives bead samples their own geometry for
+BEAD_SCATTER_LABEL = 'Beads'     # shown in its place on those samples
+
+
+def displayed_gate_name(gate_name, gating, data_for_cytometry_plots):
+    """The name shown on plots for ``gate_name`` with the loaded sample.
+
+    A bead sample whose scatter gate (BEAD_SCATTER_GATE) has its own geometry
+    shows it as BEAD_SCATTER_LABEL. Only the label changes: the gate keeps its
+    name in the hierarchy, so source gates, per-sample overrides and the base
+    gate used by the spectral process resolve as before.
+    """
+    data = data_for_cytometry_plots or {}
+    sample_id = data.get('sample_id')
+    if gate_name != BEAD_SCATTER_GATE or not sample_id or sample_id not in data.get('bead_samples', ()):
+        return gate_name
+    try:
+        return BEAD_SCATTER_LABEL if gating.is_custom_gate(sample_id, gate_name) else gate_name
+    except Exception:
+        return gate_name
+
+
 def copy_gate_geometry(src_gate, dst_gate):
     """Copy geometry (not name/hierarchy) from ``src_gate`` onto ``dst_gate``.
 

@@ -45,7 +45,8 @@ import warnings
 from pathlib import Path
 
 from PySide6.QtGui import QPalette, QIcon
-from PySide6.QtWidgets import QMessageBox, QWidget, QFileDialog, QApplication
+from PySide6.QtWidgets import (QMessageBox, QWidget, QFileDialog, QApplication, QDialog, QVBoxLayout,
+                               QHBoxLayout, QLabel, QScrollArea, QDialogButtonBox, QStyle, QFrame)
 from PySide6.QtCore import Signal, QObject, Slot, QTimer, Qt
 
 import honeychrome.settings as settings
@@ -128,17 +129,20 @@ class View(QObject):
         # update oscilloscope
 
         # instrument control
+        self.bus.findConnectInstrument.connect(self.controller.find_and_connect_instrument)
+        self.bus.initialiseInstrument.connect(self.controller.initialise_instrument)
+        self.bus.setSamplePumpFlowRate.connect(self.controller.set_sample_pump_flow_rate)
+        self.bus.setSamplePumpStepsPerMicrolitre.connect(self.controller.set_sample_pump_steps_per_microlitre)
+        self.bus.configPeakDetection.connect(self.controller.config_peak_detection)
         self.bus.startAcquisition.connect(self.controller.start_acquisition)
         self.bus.stopAcquisition.connect(self.controller.stop_acquisition)
-        # clear / restart recording
-        # flush
-        # backflush
+        self.bus.restartAcquisition.connect(self.controller.restart_acquisition)
+        self.bus.flushSip.connect(self.controller.flush_sip)
+        self.bus.backFlushSip.connect(self.controller.backflush_sip)
         self.bus.gainChanged.connect(self.controller.on_gain_change)
 
-        # update instrument configuration
         # update experiment preferences
         self.bus.resetAxisReloadSample.connect(self.controller.reset_axes_reload_sample)
-
         self.bus.modeChangeRequested.connect(self.controller.set_mode)
         # self.bus.tab_change_requested.connect(self.controller.on_tab_change, Qt.DirectConnection) # consider this if plots are refreshed before data is available
         self.bus.newPlotRequested.connect(self.controller.create_new_plot)
@@ -228,6 +232,10 @@ class View(QObject):
             else:
                 self.controller.load_experiment(experiment_file)
 
+            # The new window takes the size, screen and maximised/full-screen state of the
+            # one it replaces (saved now, since that window saves its state only on closing).
+            if isinstance(self.current_window, MainWindow) and isValid(self.current_window):
+                self.current_window.save_state()
             self.main_window = MainWindow(bus=self.bus, controller=self.controller, is_dark=self.is_dark)
             self.main_window.restore_state()
             if self.controller.cleaned_events:
@@ -320,18 +328,78 @@ class View(QObject):
 
 
     @Slot(str)
-    def popup_message(self, message):
-        QMessageBox.information(self.main_window, "Honeychrome by Cytkit", f"{message}")
+    def popup_message(self, message, deferrals=0):
+        # Opened as warning_message opens warnings: after a running job has finished,
+        # window-modal and attached to the main window (a sheet on macOS), so it
+        # appears over Honeychrome on whichever screen the main window is on.
+        if QApplication.overrideCursor() is not None and deferrals < 100:
+            QTimer.singleShot(100, lambda: self.popup_message(message, deferrals + 1))
+            return
+        box = QMessageBox(QMessageBox.Information, "Honeychrome by Cytkit", f"{message}", QMessageBox.Ok,
+                          self.main_window)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setWindowModality(Qt.WindowModal)
+        box.open()
 
     @Slot(str)
     def warning_message(self, message, deferrals=0):
-        # A modal dialog opened inside a busy-cursor job's nested event loop loses its
-        # modality when that loop ends and can drop behind the main window, so the
-        # warning waits until the job has finished (for at most about 10 s).
+        # A blocking dialog runs its own event loop; a busy-cursor job started from
+        # that loop (e.g. by a signal queued just before the warning) makes the
+        # dialog drop behind the main window when the job ends. So the warning
+        # waits until a running job has finished (for at most about 10 s), and is
+        # then opened window-modal without blocking, attached to the main window
+        # (a sheet on macOS), where later jobs cannot hide it.
         if QApplication.overrideCursor() is not None and deferrals < 100:
             QTimer.singleShot(100, lambda: self.warning_message(message, deferrals + 1))
             return
-        QMessageBox.warning(self.main_window, "Warning", f"{message}")
+        box = self._scrolling_warning_box(f"{message}")
+        if box is None:
+            box = QMessageBox(QMessageBox.Warning, "Warning", f"{message}", QMessageBox.Ok, self.main_window)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setWindowModality(Qt.WindowModal)
+        box.open()
+
+    WARNING_TEXT_WIDTH = 520         # px; width the warning text is wrapped to
+    WARNING_TEXT_MAX_HEIGHT = 360    # px; about one full warning (~22 lines); longer text scrolls
+
+    def _scrolling_warning_box(self, message: str):
+        """A warning dialog whose text scrolls, for messages taller than
+        WARNING_TEXT_MAX_HEIGHT when wrapped to WARNING_TEXT_WIDTH (typically several
+        warnings combined after a run); None when the message fits a plain message box."""
+        label = QLabel(message)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        if label.heightForWidth(self.WARNING_TEXT_WIDTH) <= self.WARNING_TEXT_MAX_HEIGHT:
+            label.deleteLater()
+            return None
+
+        dialog = QDialog(self.main_window)
+        dialog.setWindowTitle("Warning")
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(label)
+        scroll.setFixedSize(self.WARNING_TEXT_WIDTH + scroll.verticalScrollBar().sizeHint().width(),
+                            self.WARNING_TEXT_MAX_HEIGHT)
+
+        icon = QLabel()
+        icon.setPixmap(dialog.style().standardIcon(QStyle.SP_MessageBoxWarning).pixmap(48, 48))
+        icon.setAlignment(Qt.AlignTop)
+
+        row = QHBoxLayout()
+        row.addWidget(icon)
+        row.addWidget(scroll)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+        buttons.accepted.connect(dialog.accept)
+
+        layout = QVBoxLayout(dialog)
+        layout.addLayout(row)
+        layout.addWidget(buttons)
+        return dialog
 
     @Slot()
     def new_experiment(self):

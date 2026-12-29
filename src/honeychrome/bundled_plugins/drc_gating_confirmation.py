@@ -66,6 +66,7 @@ import drc_report
 import drc_run_align
 import drc_run_archive
 import drc_stats
+from ag_widgets import block_wheel
 from drc_logging import get_logger
 
 log = get_logger(__name__)
@@ -447,14 +448,14 @@ class GatingConfirmationTab(QWidget):
 
         top = QHBoxLayout()
         top.addWidget(QLabel('<b>Clustering run:</b>'))
-        self.run_combo = QComboBox()
+        self.run_combo = block_wheel(QComboBox())
         self.run_combo.currentIndexChanged.connect(lambda _i: self._on_run_changed())
         top.addWidget(self.run_combo, stretch=1)
         outer.addLayout(top)
 
         settings = QHBoxLayout()
         settings.addWidget(QLabel('Keep at least'))
-        self.recall_spin = QDoubleSpinBox()
+        self.recall_spin = block_wheel(QDoubleSpinBox())
         self.recall_spin.setRange(50.0, 100.0)
         self.recall_spin.setSuffix(' %')
         self.recall_spin.setDecimals(0)
@@ -462,7 +463,7 @@ class GatingConfirmationTab(QWidget):
                                     'gates must keep.')
         settings.addWidget(self.recall_spin)
         settings.addWidget(QLabel('of the cluster, with at least'))
-        self.purity_spin = QDoubleSpinBox()
+        self.purity_spin = block_wheel(QDoubleSpinBox())
         self.purity_spin.setRange(10.0, 100.0)
         self.purity_spin.setSuffix(' %')
         self.purity_spin.setDecimals(0)
@@ -470,7 +471,7 @@ class GatingConfirmationTab(QWidget):
                                     'that must belong to the cluster.')
         settings.addWidget(self.purity_spin)
         settings.addWidget(QLabel('of the gate from it, using at most'))
-        self.markers_spin = QSpinBox()
+        self.markers_spin = block_wheel(QSpinBox())
         self.markers_spin.setRange(1, 40)
         self.markers_spin.setToolTip('The most markers the gates may use (two per biaxial plot).')
         settings.addWidget(self.markers_spin)
@@ -480,7 +481,7 @@ class GatingConfirmationTab(QWidget):
 
         options = QHBoxLayout()
         options.addWidget(QLabel('Validate on:'))
-        self.holdout_combo = QComboBox()
+        self.holdout_combo = block_wheel(QComboBox())
         self.holdout_combo.addItem('Half of each sample\'s cells', gf.HOLDOUT_EVENTS)
         self.holdout_combo.addItem('Half of the samples', gf.HOLDOUT_SAMPLES)
         self.holdout_combo.setToolTip('The gates are found on one half and every number shown '
@@ -514,7 +515,7 @@ class GatingConfirmationTab(QWidget):
         ll.setContentsMargins(0, 0, 0, 0)
         frow = QHBoxLayout()
         frow.addWidget(QLabel('Show:'))
-        self.filter_combo = QComboBox()
+        self.filter_combo = block_wheel(QComboBox())
         self.filter_combo.addItem('All clusters', FILTER_ALL)
         self.filter_combo.addItem('Significant in Stats', FILTER_SIGNIFICANT)
         for status in (gf.CONFIRMED, gf.NOT_GATEABLE, gf.CONTINUUM):
@@ -563,7 +564,7 @@ class GatingConfirmationTab(QWidget):
         self.lbl_title = QLabel('')
         self.lbl_title.setWordWrap(True)
         head.addWidget(self.lbl_title, stretch=1)
-        self.view_combo = QComboBox()
+        self.view_combo = block_wheel(QComboBox())
         self.view_combo.addItem('Gating strategy', 'strategy')
         self.view_combo.addItem('Best compromise', 'compromise')
         self.view_combo.setToolTip('Best compromise: the gates that best balance recall and '

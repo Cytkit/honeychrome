@@ -134,6 +134,7 @@ def suggest_groupings_from_names(
     sample_rel_paths: list[str],
     display_names: dict[str, str] | None = None,
     current_groups: dict[str, str] | None = None,
+    separators: str = ' _',
 ) -> dict:
     """
     Scan sample names for repeated, delimiter-separated tokens that could
@@ -146,6 +147,12 @@ def suggest_groupings_from_names(
     FCS-keyword-derived when Settings -> Sample name source is
     'tubename'/'fil' -- see experiment_model.py) -- so no separate FCS
     keyword read is needed here.
+
+    ``separators`` holds the characters that split a name into fields (the
+    app passes Settings -> Sample name separators; spaces and underscores by
+    default). A space stands for any whitespace. Any other character stays
+    part of its field, so a mouse tag such as 'LSRB31.3a' is one field unless
+    '.' is a separator. With no separators each name is a single field.
 
     Names are compared position by position over their leading fields:
     the longest field count that at least 90% of the names reach (names
@@ -188,9 +195,14 @@ def suggest_groupings_from_names(
     import re
     from collections import Counter
 
+    split_chars = ''.join(r'\s' if c.isspace() else re.escape(c) for c in dict.fromkeys(separators or ''))
+    splitter = re.compile(f'[{split_chars}]+') if split_chars else None
+
     def _tokenize(name: str) -> list[str]:
         stem = re.sub(r'\.fcs$', '', Path(name).name, flags=re.IGNORECASE)
-        return [t for t in re.split(r'[^A-Za-z0-9]+', stem) if t]
+        if splitter is None:
+            return [stem] if stem else []
+        return [t for t in splitter.split(stem) if t]
 
     sources: list[tuple[str, dict[str, list[str]]]] = []
 

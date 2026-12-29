@@ -390,15 +390,15 @@ def _piece_for(dims, kind='rectangle', name='g'):
     return fj.build_gate_definitions(src, mapping, exp, native_display=True)[0][0]
 
 
-def test_single_gate_fluorescence_against_scatter_is_1dsep_on_fluorescence():
+def test_single_gate_fluorescence_against_scatter_is_2dsep_by_sign():
     g = _piece_for([('FSC-A', 0.2, 0.9), ('APC', 0.02, 0.3)])
-    assert g['gate_type'] == '1dsep' and g['proposed_algorithm'] == 'mixture'
-    assert (g['gate_marker_x'], g['gate_marker_y'], g['sep_axis']) == ('APC', 'FSC-A', 'y')
-    assert g['populations']['g']['region'] == ag_core.REGION_BELOW
+    assert g['gate_type'] == '2dsep' and g['proposed_algorithm'] == 'mixture'
+    assert (g['gate_marker_x'], g['gate_marker_y']) == ('FSC-A', 'APC')
+    assert g['populations']['g']['region'] == 'x+y-'
     assert ag_core.plot_channels(g) == ('FSC-A', 'APC')
     g = _piece_for([('APC', 0.4, 0.9), ('SSC-A', 0.0, 1.0)])
-    assert (g['gate_marker_x'], g['gate_marker_y'], g['sep_axis']) == ('APC', 'SSC-A', 'x')
-    assert g['populations']['g']['region'] == ag_core.REGION_ABOVE
+    assert (g['gate_marker_x'], g['gate_marker_y']) == ('APC', 'SSC-A')
+    assert g['populations']['g']['region'] == 'x+y-'
 
 
 def test_single_gate_on_two_fluorescence_channels_is_2dsep_by_sign():
@@ -485,10 +485,10 @@ def test_imported_algorithm_without_template_is_empty():
     assert ag_core.GateCalculator().calculate(np.zeros((50, 1)), g, {'A': 0}) == {}
 
 
-def test_imported_shape_needs_its_view_channel():
+def test_imported_shape_needs_both_its_channels():
     g = _piece_for([('FSC-A', 0.2, 0.9), ('APC', 0.02, 0.3)])
     assert ag_core.GateCalculator().calculate(np.zeros((50, 1)), g, {'APC': 0}) == {}
-    assert ag_core.referenced_channels(g) == ['APC', 'FSC-A']
+    assert ag_core.referenced_channels(g) == ['FSC-A', 'APC']
 
 
 def test_remap_model_converts_shape_templates(source, mapping):
@@ -613,10 +613,10 @@ def test_hierarchy_scatter_rectangles_keep_all_sides_and_names():
 
 def test_hierarchy_children_sit_in_the_drawn_population():
     by, _, _ = _kit_defs()
-    # viable is drawn on scatter x fluorescence: a 1dsep on APC, drawn on y.
+    # viable is drawn on scatter x fluorescence: a 2dsep, APC negative.
     viable = by['viable']
-    assert viable['gate_type'] == '1dsep' and viable['sep_axis'] == 'y'
-    assert viable['populations']['viable']['region'] == ag_core.REGION_BELOW
+    assert viable['gate_type'] == '2dsep'
+    assert viable['populations']['viable']['region'] == 'x+y-'
     assert (by['CD3']['parent_gate'], by['CD3']['parent_popul']) == ('viable', 'viable')
     assert (by['Singlets']['parent_gate'], by['Cells']['parent_gate']) == (None, 'Singlets')
     assert (by['viable']['parent_gate'], by['viable']['parent_popul']) == ('Cells', 'Cells')
@@ -848,12 +848,20 @@ def test_layout_gives_an_l_shape_three_quadrants():
         'NK': 'x+y-|x-y+|x+y+', 'non-NK': 'x-y-'}
 
 
-def test_layout_drops_a_parameter_that_separates_nothing():
+def test_layout_keeps_a_parameter_that_separates_no_two_shapes():
+    # Whether the APC threshold leaves out events is for the review sample.
     g = _siblings({'Pos': _box(0.35, 0.8, 0.25, 0.7), 'Neg': _box(0.05, 0.3, 0.05, 0.7)})
-    assert g['gate_type'] == '1dsep'
-    assert (g['gate_marker_x'], g['gate_marker_y'], g['sep_axis']) == ('PE', 'APC', 'x')
+    assert g['gate_type'] == '2dsep'
     assert {p: v['region'] for p, v in g['populations'].items()} == {
-        'Pos': ag_core.REGION_ABOVE, 'Neg': ag_core.REGION_BELOW}
+        'Pos': 'x+y+', 'Neg': 'x-y-|x-y+'}
+
+
+def test_layout_of_siblings_against_scatter_is_2dsep():
+    g = _siblings({'CD16+': _box(0.6, 0.9, 0.1, 0.4), 'CD16-': _box(0.05, 0.5, 0.2, 0.55)},
+                  x='APC', y='SSC-A')
+    assert g['gate_type'] == '2dsep'
+    assert (g['gate_marker_x'], g['gate_marker_y']) == ('APC', 'SSC-A')
+    assert {ag_core.region_sign(v['region'], 'x') for v in g['populations'].values()} == {'+', '-'}
 
 
 def test_layout_keeps_opposite_corners_two_dimensional():
@@ -871,3 +879,63 @@ def test_threshold_gates_follow_the_fraction_rule():
     old = dict(g)
     old.pop('proposal_rule')
     assert fj.upgrade_gate_definitions([old]) == 1 and old['proposal_rule'] == 'fraction'
+
+
+def _sibling_gates(shapes, x='PE', y='APC'):
+    """Every gate made from sibling polygons {name: [(x, y), ...]} in display
+    units, as {frozenset of population names: gate}."""
+    pops = [fj.FJPopulation(name=n, path=(n,), gate=fj.FJGate(kind='polygon', channels=[x, y],
+                                                             vertices=list(v)))
+            for n, v in shapes.items()]
+    src = fj.FJSource(kind='hierarchy', name='t', roots=pops)
+    defs = fj.build_gate_definitions(src, {x: x, y: y}, _exp(), native_display=True)[0]
+    return {frozenset(g['populations']): g for g in defs}
+
+
+def _regions(g):
+    return {p: v['region'] for p, v in g['populations'].items()}
+
+
+def test_single_marker_siblings_keep_their_double_positives():
+    gates = _sibling_gates({'CD25+': _box(0.45, 1.0, -0.02, 1.0),
+                            'CD69+': _box(-0.02, 1.0, 0.5, 1.0)})
+    assert len(gates) == 1
+    g = next(iter(gates.values()))
+    assert g['gate_type'] == '2dsep'
+    assert _regions(g) == {'CD25+': 'x+y-|x+y+', 'CD69+': 'x-y+|x+y+'}
+
+
+def test_overlapping_quadrant_siblings_form_one_gate():
+    t = (0.416, 0.31)
+    l_shape = [(-0.02, -0.02), (1.0, -0.02), (1.0, t[1]), (t[0], t[1]), (t[0], 1.0), (-0.02, 1.0)]
+    gates = _sibling_gates({'Tnaive': _box(t[0], 1.0, t[1], 1.0), 'Tcm': _box(-0.02, t[0], t[1], 1.0),
+                            'Tem': _box(-0.02, t[0], -0.02, t[1]), 'Temra': _box(t[0], 1.0, -0.02, t[1]),
+                            'Memory': l_shape})
+    assert len(gates) == 1
+    assert _regions(next(iter(gates.values()))) == {
+        'Tnaive': 'x+y+', 'Tcm': 'x-y+', 'Tem': 'x-y-', 'Temra': 'x+y-',
+        'Memory': 'x-y-|x+y-|x-y+'}
+
+
+def test_a_shape_with_another_edge_goes_to_its_own_gate():
+    gates = _sibling_gates({'PD1+': _box(-0.02, 1.0, 0.39, 1.0),
+                            'CXCR5+': _box(0.4, 1.0, -0.02, 1.0),
+                            'gcTfh': _box(0.4, 1.0, 0.669, 1.0),
+                            'mTfh': _box(0.4, 1.0, -0.02, 0.669)})
+    assert set(gates) == {frozenset({'PD1+'}), frozenset({'CXCR5+', 'gcTfh', 'mTfh'})}
+    assert _regions(gates[frozenset({'PD1+'})]) == {'PD1+': 'x-y+|x+y+'}
+    assert _regions(gates[frozenset({'CXCR5+', 'gcTfh', 'mTfh'})]) == {
+        'CXCR5+': 'x+y-|x+y+', 'gcTfh': 'x+y+', 'mTfh': 'x+y-'}
+
+
+def test_scatter_siblings_apart_on_one_channel_become_a_1dsep_gate():
+    gates = _sibling_gates({'Mono': _box(0.2, 0.8, 0.35, 0.7), 'Other': _box(0.15, 0.7, 0.05, 0.33)},
+                           x='FSC-A', y='SSC-A')
+    assert len(gates) == 1
+    g = next(iter(gates.values()))
+    assert (g['gate_type'], g['gate_marker_x'], g['gate_marker_y']) == ('1dsep', 'SSC-A', 'FSC-A')
+    assert g['sep_axis'] == 'y' and g['proposal_rule'] == 'fraction'
+    assert _regions(g) == {'Mono': ag_core.REGION_ABOVE, 'Other': ag_core.REGION_BELOW}
+    apart = _sibling_gates({'A': _box(0.2, 0.8, 0.2, 0.7), 'B': _box(0.3, 0.9, 0.3, 0.8)},
+                           x='FSC-A', y='SSC-A')
+    assert [g['gate_type'] for g in apart.values()] == ['free', 'free']

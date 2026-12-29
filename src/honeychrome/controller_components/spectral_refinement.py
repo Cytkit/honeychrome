@@ -26,6 +26,12 @@ The check only sees the part of a row error lying in the span of the panel
 regression in step 1 sees all of it. Step 2 therefore reports and does not
 update rows.
 
+Unmixed-space refinement (refine_row_unmixed) is a separate panel-level pass
+on the single-stained controls: each control is unmixed against the whole
+panel and its row is adjusted until the control's positive events read the
+same in every other fluorophore as its dim events of matching FSC/SSC (see
+its docstring).
+
 No Qt.
 
 Public API:
@@ -36,7 +42,8 @@ Public API:
     subsample_negative(negative, ...)
     make_check_pool(raw, row, negative=None, af_basis=None, ...)
     crosstalk_check(pool, spectra, labels, source, ...)
-    RefineSettings, RowRefinement, CheckPool
+    refine_row_unmixed(spectra, index, pos_events, pos_scatter, neg_events, neg_scatter, settings=None)
+    RefineSettings, UnmixedRefinementSettings, RowRefinement, CheckPool
 """
 
 from __future__ import annotations
@@ -75,6 +82,23 @@ class RefineSettings:
     unstained_margin: float = 1.3
     max_crosstalk: float = 0.1       # residual spillover slope reported as a warning
     max_check_events: int = 20_000
+
+
+@dataclass
+class UnmixedRefinementSettings:
+    """Settings of refine_row_unmixed."""
+    unstained_quantile: float = 0.995   # quantile of the unstained's abundance setting the boundary
+    unstained_margin: float = 1.3       # boundary = margin x that quantile
+    positive_multiple: float = 10.0     # positive events: above this multiple of the boundary
+    top_trim: float = 0.01              # brightest share of the positive events left out (stray, near-saturated)
+    min_positive: int = 60              # fewer positive events: the row is left as it is
+    n_bins: int = 6                     # log-spaced brightness bins over the positive events
+    min_bin_events: int = 20            # bins with fewer events are not used
+    n_neighbours: int = 25              # scatter-nearest dim events each positive event is compared with
+    min_own_dim: int = 500              # fewer of the control's own dim events: the unstained's events are used
+    tolerance: float = 1e-3             # stop once every slope is below this
+    max_passes: int = 20
+    chunk: int = 4096                   # positive events per block when comparing with their neighbours
 
 
 @dataclass
@@ -430,6 +454,130 @@ def refine_row(raw: np.ndarray, row: np.ndarray, settings: RefineSettings | None
             break
 
     return RowRefinement(row=current, accepted=accepted_any, log=log)
+
+
+def refine_row_unmixed(spectra: np.ndarray, index: int, pos_events: np.ndarray, pos_scatter: np.ndarray,
+                       neg_events: np.ndarray, neg_scatter: np.ndarray,
+                       settings: UnmixedRefinementSettings | None = None) -> RowRefinement:
+    """
+    Refine one row in unmixed space on its single-stained control.
+
+    In plain terms: a single-stained control carries one fluorophore, so once
+    it is unmixed against the whole panel, its positive events should read in
+    every other fluorophore what its dim events of the same size and
+    granularity read. A row error shows as a slope: another fluorophore rises
+    or falls in proportion to the control's own. The slope is read from the
+    positive events' medians, bin by bin of brightness, each event against
+    its own FSC/SSC neighbours among the dim events, so differences in
+    autofluorescence between cell types cancel and the dim,
+    autofluorescence-dominated majority of the control has no say in it. The
+    row is then adjusted as AutoSpill adjusts spillover, and the pass is
+    repeated until the slopes are gone.
+
+    spectra : (n, d) the panel's rows, peak 1; row *index* is refined, the
+        others are held fixed.
+    pos_events, pos_scatter : (m, d) gated raw events of the single-stained
+        control and their (m, 2) FSC/SSC.
+    neg_events, neg_scatter : the same for its unstained negative.
+
+    Each pass unmixes the control and the unstained by least squares with the
+    current rows. The unstained boundary is unstained_margin x the
+    unstained_quantile of the unstained's abundance of this fluorophore;
+    positive events are those above positive_multiple x the boundary, less
+    the brightest top_trim of them. The dim pool is the control's own events
+    below the boundary, or the unstained's events when the control has fewer
+    than min_own_dim (a control positive on most of its cells). For each
+    positive event and every other fluorophore, delta = its value less the
+    median of its n_neighbours scatter-nearest dim events. The positive
+    events are binned in n_bins log-spaced brightness bins; in each bin with
+    at least min_bin_events events the median delta is taken, and the slope
+    of each other fluorophore is the line through the origin and the bins'
+    (median brightness, median delta) points, weighted by event count:
+    E_j = sum n_b a_b delta_bj / sum n_b a_b^2. The row is updated as
+    row + E @ spectra (AutoSpill's update of one row) and L-inf normalised.
+    Passes stop once every |E_j| is below tolerance, after max_passes, or
+    when there are fewer than min_positive positive events or no usable bin
+    (the row is then left as it was).
+
+    Returns a RowRefinement with the final row, whether it changed, and one
+    log dict per pass (positive events, bins used, largest slope, dim pool).
+    """
+    from sklearn.neighbors import NearestNeighbors
+
+    s = settings or UnmixedRefinementSettings()
+    current = np.array(spectra, dtype=np.float64)
+    current /= np.maximum(current.max(axis=1, keepdims=True), _EPS)
+    pos = np.asarray(pos_events, dtype=np.float64)
+    neg = np.asarray(neg_events, dtype=np.float64)
+    pos_scatter = np.asarray(pos_scatter, dtype=np.float64)
+    neg_scatter = np.asarray(neg_scatter, dtype=np.float64)
+
+    def unmix(rows, raw):
+        return raw @ np.linalg.pinv(rows)
+
+    def boundary_for(rows):
+        return s.unstained_margin * float(np.quantile(unmix(rows, neg)[:, index], s.unstained_quantile))
+
+    boundary = boundary_for(current)
+    own_dim = unmix(current, pos)[:, index] < boundary
+    if own_dim.sum() >= s.min_own_dim:
+        dim_raw, dim_scatter, dim_source = pos[own_dim], pos_scatter[own_dim], 'own'
+    else:
+        dim_raw, dim_scatter, dim_source = neg, neg_scatter, 'unstained'
+    neighbours = NearestNeighbors(n_neighbors=min(s.n_neighbours, len(dim_raw))).fit(dim_scatter)
+
+    log = []
+    changed = False
+    for iteration in range(1, s.max_passes + 1):
+        values = unmix(current, pos)
+        dim_values = unmix(current, dim_raw)
+        abundance = values[:, index]
+        boundary = boundary_for(current)
+        positive = np.flatnonzero(abundance > s.positive_multiple * boundary)
+        entry = {'iter': iteration, 'n_events': int(len(positive)), 'dim_pool': dim_source}
+        if len(positive) < s.min_positive:
+            entry.update(n_bins=0, max_slope=None, stop='too_few_positive')
+            log.append(entry)
+            break
+        positive = positive[abundance[positive] < np.quantile(abundance[positive], 1.0 - s.top_trim)]
+
+        delta = np.empty((len(positive), current.shape[0]))
+        for start in range(0, len(positive), s.chunk):
+            block = positive[start:start + s.chunk]
+            nn = neighbours.kneighbors(pos_scatter[block], return_distance=False)
+            delta[start:start + len(block)] = values[block] - np.median(dim_values[nn], axis=1)
+
+        a = abundance[positive]
+        edges = np.geomspace(a.min(), a.max() * (1.0 + 1e-9), s.n_bins + 1)
+        numerator = np.zeros(current.shape[0])
+        denominator = 0.0
+        n_bins = 0
+        for low, high in zip(edges[:-1], edges[1:]):
+            in_bin = (a >= low) & (a < high)
+            n = int(in_bin.sum())
+            if n < s.min_bin_events:
+                continue
+            a_bin = float(np.median(a[in_bin]))
+            numerator += n * a_bin * np.median(delta[in_bin], axis=0)
+            denominator += n * a_bin * a_bin
+            n_bins += 1
+        if denominator <= 0:
+            entry.update(n_bins=0, max_slope=None, stop='no_bin')
+            log.append(entry)
+            break
+        slopes = numerator / denominator
+        slopes[index] = 0.0
+        largest = float(np.abs(slopes).max())
+        entry.update(n_bins=n_bins, max_slope=largest)
+        log.append(entry)
+
+        row = current[index] + slopes @ current
+        current[index] = row / max(row.max(), _EPS)
+        changed = True
+        if largest < s.tolerance:
+            break
+
+    return RowRefinement(row=current[index], accepted=changed, log=log)
 
 
 # ---------------------------------------------------------------------------

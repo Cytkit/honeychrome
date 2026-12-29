@@ -50,6 +50,7 @@ was not trained on. See its docstring.
 from __future__ import annotations
 
 import os
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -122,7 +123,9 @@ def build_feature_matrix(freq_df: pd.DataFrame | None, mfi_df: pd.DataFrame | No
 def _welch_abs_t(X: np.ndarray, y: np.ndarray) -> np.ndarray:
     """|Welch t| per column, ignoring NaNs; 0 where undefined."""
     a, b = X[y == 1], X[y == 0]
-    with np.errstate(invalid='ignore', divide='ignore'):
+    with np.errstate(invalid='ignore', divide='ignore'), warnings.catch_warnings():
+        # a population absent from every sample of one group has no mean there
+        warnings.simplefilter('ignore', RuntimeWarning)
         ma, mb = np.nanmean(a, axis=0), np.nanmean(b, axis=0)
         va, vb = np.nanvar(a, axis=0, ddof=1), np.nanvar(b, axis=0, ddof=1)
         na, nb = np.sum(np.isfinite(a), axis=0), np.sum(np.isfinite(b), axis=0)
@@ -324,7 +327,8 @@ def run_predictive(X: pd.DataFrame, groups: list[str], positive: str, negative: 
         mean_tpr[0] = 0.0
         roc_rows.append(pd.DataFrame({'model': MODEL_LABELS[m], 'fpr': _ROC_GRID, 'tpr': mean_tpr}))
 
-    with np.errstate(invalid='ignore'):
+    with np.errstate(invalid='ignore'), warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
         diff = np.nanmean(Xv[y == 1], axis=0) - np.nanmean(Xv[y == 0], axis=0)
     importance = pd.DataFrame({'feature': features, 'direction': np.sign(np.nan_to_num(diff))})
     if 'l1_logistic' in models and n_lasso_fits:

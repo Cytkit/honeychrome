@@ -86,13 +86,14 @@ import logging
 import os
 import re
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 from scipy.special import erfcx, log_ndtr
 
 from honeychrome.controller_components import af_shape_bend as asb
+from honeychrome.controller_components.af_contaminants import excluded_digest, excluded_for_sample, keep_mask
 
 logger = logging.getLogger(__name__)
 
@@ -554,7 +555,10 @@ class AFNoiseContext:
     What resolving a sample's noise-aware AF needs, read on the main thread
     (``noise_context``) and safe to hand to workers: the noise model per
     particle class, the bead samples, where each AF profile came from, and
-    how to read a sample's raw events.
+    how to read a sample's raw events. With ``scratch`` (a dict), priors and
+    bends that have to be fitted are kept there and not in the experiment's
+    store: for fits under an envelope that is being tried out, which would
+    otherwise push the experiment's own entries out of the store.
     """
     experiment_dir: str
     cell_noise: tuple                 # (sigma0_sq, g, c)
@@ -567,6 +571,21 @@ class AFNoiseContext:
     fl_ids_raw: tuple
     ssc_name: str | None
     shape_bend: bool = False
+    excluded: dict = field(default_factory=dict)   # {sample key: event indices its AF contaminant screen removed}
+    scratch: dict | None = None
+
+    def _kept(self, load, sample_key: str, fingerprint: str):
+        """The prior or bend with this fingerprint: from ``scratch`` when it is there, else from the store."""
+        if self.scratch is not None and (sample_key, fingerprint) in self.scratch:
+            return self.scratch[(sample_key, fingerprint)]
+        return load(self.experiment_dir, sample_key, fingerprint)
+
+    def _keep(self, store, sample_key: str, fitted) -> None:
+        """Keep a fitted prior or bend: in ``scratch`` when set, else in the store."""
+        if self.scratch is not None:
+            self.scratch[(sample_key, fitted.fingerprint)] = fitted
+        else:
+            store(self.experiment_dir, sample_key, fitted)
 
     def _noise_for(self, sample_key) -> tuple:
         return self.bead_noise if str(sample_key) in self.bead_samples else self.cell_noise
@@ -589,15 +608,25 @@ class AFNoiseContext:
         return _digest(PRIOR_VERSION, FIT_EVENTS, FIT_SEED, str(sample_key), [st.st_size, st.st_mtime_ns],
                        list(af.profile_names), np.asarray(af.spectra, dtype=np.float64),
                        np.asarray(af.precomputed['S_t'], dtype=np.float64), env_part, list(noise),
-                       self.noise_fingerprint, self.ssc_name)
+                       self.noise_fingerprint, self.ssc_name,
+                       *([excluded_digest(self.excluded.get(str(sample_key)))]
+                         if self.excluded.get(str(sample_key)) is not None else []))
 
     def _read_unsaturated(self, sample_key: str, af, n_events: int, seed: int) -> tuple | None:
-        """A seeded subsample's unsaturated raw fluorescence and log SSC; None with fewer than MIN_EVENTS."""
+        """
+        A seeded subsample's unsaturated raw fluorescence and log SSC, without
+        the events the sample's AF contaminant screen removed; None with fewer
+        than MIN_EVENTS.
+        """
+        from honeychrome.controller_components.fcs_preview import read_preview_metadata
         from honeychrome.controller_components.sample_loader import read_raw_subsample
 
+        path = Path(self.experiment_dir) / sample_key
         try:
-            raw, _index, _n_file, _n_kept = read_raw_subsample(Path(self.experiment_dir) / sample_key, self,
-                                                               sample_key, n_events, seed=seed)
+            excluded = self.excluded.get(str(sample_key))
+            keep = None if excluded is None else keep_mask(excluded, int(read_preview_metadata(str(path)).event_count))
+            raw, _index, _n_file, _n_kept = read_raw_subsample(path, self, sample_key, n_events, seed=seed,
+                                                               keep_mask=keep)
         except Exception as exc:
             logger.warning('AF priors: %s not read (%s)', sample_key, exc)
             return None
@@ -632,18 +661,18 @@ class AFNoiseContext:
         fingerprint = self._fingerprint(sample_key, af, noise)
         if fingerprint is None:
             return None
-        prior = load_prior(self.experiment_dir, sample_key, fingerprint)
+        prior = self._kept(load_prior, sample_key, fingerprint)
         if prior is not None:
             return prior
         key = (self.experiment_dir, sample_key, fingerprint)
         if key in _unfittable:
             return None
         with _fit_lock(key):
-            prior = load_prior(self.experiment_dir, sample_key, fingerprint)
+            prior = self._kept(load_prior, sample_key, fingerprint)
             if prior is None and key not in _unfittable:
                 prior = self._fit(sample_key, af, noise, fingerprint)
                 if prior is not None:
-                    store_prior(self.experiment_dir, sample_key, prior)
+                    self._keep(store_prior, sample_key, prior)
                 else:
                     _unfittable.add(key)
         return prior
@@ -659,14 +688,14 @@ class AFNoiseContext:
         if prior is None:
             return None
         fingerprint = _digest(asb.BEND_VERSION, asb.LEARN_EVENTS, asb.LEARN_SEED, prior.fingerprint)
-        bend = load_bend(self.experiment_dir, sample_key, fingerprint)
+        bend = self._kept(load_bend, sample_key, fingerprint)
         if bend is not None:
             return bend
         key = ('bend', self.experiment_dir, sample_key, fingerprint)
         if key in _unfittable:
             return None
         with _fit_lock(key):
-            bend = load_bend(self.experiment_dir, sample_key, fingerprint)
+            bend = self._kept(load_bend, sample_key, fingerprint)
             if bend is None and key not in _unfittable:
                 events = self._read_unsaturated(sample_key, af, asb.LEARN_EVENTS, asb.LEARN_SEED)
                 if events is not None:
@@ -677,7 +706,7 @@ class AFNoiseContext:
                                           fingerprint=fingerprint, source=str(sample_key))
                     logger.info('AF shape bend: learnt on %s (%d events; %d shapes; from AF %.1f)',
                                 sample_key, bend.n_events, len(bend.shapes), bend.from_k)
-                    store_bend(self.experiment_dir, sample_key, bend)
+                    self._keep(store_bend, sample_key, bend)
                 else:
                     _unfittable.add(key)
         return bend
@@ -760,12 +789,17 @@ def noise_context(controller, pnn_raw=None, whitelisted=None, fl_ids_raw=None) -
     beads = frozenset(str(k) for k in (samples.get('all_samples') or {}) if is_bead_sample(samples, k))
     references = {str(n): str(e.get('source_fcs')) for n, e in (process.get('af_profiles') or {}).items()
                   if e.get('source_fcs')}
+    excluded = {}
+    for key in set(references.values()):
+        idx = excluded_for_sample(controller.experiment_dir, process.get('af_profiles'), key)
+        if idx is not None:
+            excluded[key] = idx
     return AFNoiseContext(
         experiment_dir=str(controller.experiment_dir), cell_noise=_noise_arrays(noise.model_for(False)),
         bead_noise=_noise_arrays(noise.model_for(True)),
         noise_fingerprint=str(noise.entry.get('fingerprint')), bead_samples=beads, references=references,
         pnn_raw=tuple(pnn_raw), whitelisted=bool(whitelisted), fl_ids_raw=tuple(fl_ids_raw),
-        ssc_name=ssc_channel(raw, pnn_raw), shape_bend=asb.shape_bend_on(process))
+        ssc_name=ssc_channel(raw, pnn_raw), shape_bend=asb.shape_bend_on(process), excluded=excluded)
 
 
 def signature(context: AFNoiseContext | None) -> str | None:

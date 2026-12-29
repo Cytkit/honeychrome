@@ -47,9 +47,12 @@ __all__ = ['make_concertina', 'add_concertina_page', 'SquareHolder',
 # ---------------------------------------------------------------------------
 
 def make_concertina() -> QToolBox:
-    """An accordion that keeps one section open at a time."""
+    """An accordion that keeps one section open at a time; its section
+    headers are hidden in focus mode, leaving the open section."""
+    from honeychrome.view_components.focus_mode import mark_focus_headers
     toolbox = QToolBox()
     toolbox.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+    mark_focus_headers(toolbox)
     return toolbox
 
 
@@ -360,10 +363,12 @@ class PopulationTree(QTreeWidget):
     ``select_population`` does not emit. With *multi_select* several nodes
     can be selected (Ctrl/Shift-click); ``selected_populations`` lists them.
     ``expansionChanged`` is emitted when the user expands or collapses a
-    node.
+    node. ``populationActivated(gate, pop)`` is emitted when the user
+    double-clicks a node.
     """
 
     populationSelected = Signal(str, str)
+    populationActivated = Signal(str, str)
     expansionChanged = Signal()
 
     _KEY_ROLE = Qt.UserRole
@@ -383,6 +388,7 @@ class PopulationTree(QTreeWidget):
         self._labels: dict = {}
         self._tips: dict = {}
         self.itemSelectionChanged.connect(self._on_selection_changed)
+        self.itemDoubleClicked.connect(self._on_double_clicked)
         self.itemExpanded.connect(lambda _item: self.expansionChanged.emit())
         self.itemCollapsed.connect(lambda _item: self.expansionChanged.emit())
 
@@ -546,6 +552,11 @@ class PopulationTree(QTreeWidget):
                 self.scrollToItem(item)
         finally:
             self.blockSignals(False)
+
+    def _on_double_clicked(self, item, _column: int):
+        key = _decode(item.data(0, self._KEY_ROLE))
+        if key is not None:
+            self.populationActivated.emit(key[0], key[1])
 
     def _on_selection_changed(self):
         key = self.current_population()

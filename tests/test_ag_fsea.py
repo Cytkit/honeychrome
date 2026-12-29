@@ -217,6 +217,38 @@ def test_positivity_and_lineage_mapping():
     assert res[('T cells/T cells', 'shared')] == ('CD28', 'gate (descendant)')
 
 
+def test_parent_aware_names_and_marker_halves():
+    q = _gate('memory', '2dsep', 'CD4 & CD8', 'CD8+', ['Tcm', 'PD1+'], 'cx', 'cy')
+    q['populations']['Tcm']['region'] = 'x-y+'
+    q['populations']['PD1+']['region'] = 'x-y+|x+y+'
+    gates = [_gate('T cells', '2dsep', None, 'root', ['T cells'], 'c3', 'c19'),
+             _gate('CD4 & CD8', '2dsep', 'T cells', 'T cells', ['CD8+'], 'c8', 'c4'), q,
+             _gate('Treg', '1dsep', 'CD4 & CD8', 'CD8+', ['Treg'], 'cf'),
+             _gate('Helios', '1dsep', 'Treg', 'Treg', ['Helios+', 'Helios-'], 'ch')]
+    info = fl.population_info(gates)
+    assert info['memory/PD1+']['kind'] == 'positivity' and info['memory/PD1+']['channel'] == 'cy'
+    assert info['memory/Tcm']['kind'] == 'phenotype'
+    assert info['Helios/Helios+']['kind'] == 'positivity'
+    assert info['Helios/Helios-']['kind'] == 'complement'
+    pm = fl.map_populations(info)
+    assert pm['CD4 & CD8/CD8+']['cell_type'] == 'CD8 T cell'
+    assert pm['memory/Tcm']['cell_type'] == 'CD8 Tconv CM'
+    assert pm['memory/Tcm']['method'] == 'name (with parent)'
+    assert pm['Treg/Treg']['cell_type'] == 'CD8 Treg'
+
+
+def test_tconv_rows_fall_back_to_t_cells():
+    lib = pd.DataFrame({'immune_state': ['S', 'S'], 'cell_type_canonical': ['CD8 Tconv', 'CD4 Tconv'],
+                        'feature_kind': ['Abund', 'Abund'], 'marker_canonical': ['', ''],
+                        'direction': ['UP', 'UP'], 'weight': ['High', 'High'], 'citation': ['', '']})
+    feats = pd.DataFrame({'feature': ['abundance:g/CD8+'], 'type': ['abundance'], 'pop_key': ['g/CD8+'],
+                          'parent_key': ['T/T'], 'marker': [''], 'depth': [2], 'kept': ['abundance:g/CD8+'],
+                          'orientation': [1]})
+    m = fl.match_library(lib, feats, {'g/CD8+': {'cell_type': 'CD8 T cell'}})
+    assert list(m['status']) == ['matched', 'no population']
+    assert m['detail'].iloc[0].startswith('via CD8 T cell')
+
+
 # ---------------------------------------------------------------------------
 # End to end
 # ---------------------------------------------------------------------------
@@ -368,3 +400,27 @@ def test_run_trend_enrichment_on_gated_results(tmp_path):
     with pytest.raises(fs.FseaBlocked):
         fs.run_trend_enrichment(summaries, samples[:10], one_group, gates, lib, time=age,
                                 variable='age')
+
+
+def test_random_individual_effect_moves_labels_mouse_by_mouse():
+    mice = [f'm{i}' for i in range(8)]
+    samples = [f'{m}_{t}' for m in mice for t in ('blood', 'ln', 'spleen')]
+    groups = {s: 'KO' if int(s[1]) < 5 else 'WT' for s in samples}
+    pairing = {s: s.split('_')[0] for s in samples}
+    plans, _blocked, _u = fs.comparison_plans(samples, groups, group_order=['KO', 'WT'], reference='KO',
+                                              pairing=pairing, pairing_mode='auto', enforce_min_samples=False)
+    plan = plans[0]
+    assert plan['block_vec'] is not None and plan['pairing_vec'] is None and not plan['fast']
+    codes = plan['group_codes']
+    perms, total, exhaustive = fs.individual_relabellings(codes, plan['block_vec'], np.ones(codes.size, bool), 2000)
+    assert total == 56 and exhaustive and len(perms) == 55
+    block = np.array(plan['block_vec'])
+    relabelled = {tuple(codes[p]) for p in perms}
+    assert len(relabelled) == 55 and tuple(codes) not in relabelled
+    for p in perms:
+        new = codes[p]
+        assert all(len(set(new[block == m])) == 1 for m in mice)
+        assert (new == 1).sum() == (codes == 1).sum()
+    blocked = []
+    assert not fs.enough_relabellings([dict(plan)], blocked, 100) and '56 distinct' in blocked[0]['reason']
+    assert fs.enough_relabellings([dict(plan)], [], 50)

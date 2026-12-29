@@ -8,16 +8,21 @@ import re
 from PySide6.QtWidgets import (QApplication, QMainWindow, QPushButton, QWidget, QVBoxLayout, QHBoxLayout, QDialog, QScrollArea, QFormLayout, QLineEdit, QCheckBox, QSpinBox, QDoubleSpinBox, QDialogButtonBox, QComboBox, QLabel, QButtonGroup, QFileDialog, QFrame, QMessageBox)
 from PySide6.QtCore import Qt, QSettings
 
+from honeychrome.settings import appearance
+from honeychrome.view_components.appearance import APPEARANCES
 from honeychrome.settings import (colourmap_choice, graphics_export_formats, hist2dtype, colormap_name, graphics_export_format, cytometry_plot_width_target,
-                      tile_size_nxn_grid, subsample, max_display_events, hist_bins, density_cutoff, trigger_channel, adc_channels, width_channels, height_channels,
-                      use_dummy_instrument, magnitude_ceilings, magnitude_ceiling, raw_settings, unmixed_settings, experiments_folder,
-                      magnitude_ceilings_int, spectral_positive_gate_percent, spectral_negative_gate_percent, report_include_raw, report_include_unmixed, report_include_process, send_debug_data, detailed_log,
-                      heatmap_colourmap_name, heatmap_colourmap_choice, spectral_cleaning_n_candidates, spectral_cleaning_n_spectral,
-                      spectral_cleaning_refine, auto_clean_controls, unmixing_cache_gb)
+                                  tile_size_nxn_grid, subsample, max_display_events, hist_bins, density_cutoff, peak_detection_channel, adc_channels, height_channels,
+                                  use_dummy_instrument, sample_pump_steps_per_microlitre, magnitude_ceilings, magnitude_ceiling, raw_settings, unmixed_settings, experiments_folder,
+                                  magnitude_ceilings_int, spectral_positive_gate_percent, spectral_negative_gate_percent, report_include_raw, report_include_unmixed, report_include_process, send_debug_data, detailed_log,
+                                  heatmap_colourmap_name, heatmap_colourmap_choice, spectral_cleaning_n_candidates, spectral_cleaning_n_spectral,
+                                  width_channels, spectral_cleaning_refine, spectral_cleaning_unmixed_refinement, auto_clean_controls, unmixing_cache_gb,
+                                  sample_name_separators)
+
 import honeychrome.settings as settings
 from honeychrome.controller_components import experiment_paths
 from honeychrome.controller_components.job_gate import guard_while_busy
 from honeychrome.view_components.busy_cursor import with_busy_cursor
+from honeychrome.view_components.help_toggle_widget import WheelBlocker
 
 
 import numpy as np
@@ -196,10 +201,12 @@ class AppConfigDialog(QDialog):
         # --- Settings Widgets ---
 
         self.hist2dtype_combo = QComboBox()
+        self.hist2dtype_combo.installEventFilter(WheelBlocker(self.hist2dtype_combo))
         self.hist2dtype_combo.addItems(settings.hist2dtypes)
         form.addRow("2D plot type:", self.hist2dtype_combo)
 
         self.colourmap_combo = QComboBox()
+        self.colourmap_combo.installEventFilter(WheelBlocker(self.colourmap_combo))
         self.colourmap_combo.addItems(colourmap_choice)
         form.addRow("Colourmap (visit colorcet.com for definitions):", self.colourmap_combo)
 
@@ -208,6 +215,7 @@ class AppConfigDialog(QDialog):
         self.colourmap_combo.currentTextChanged.connect(self.set_swatch)
 
         self.heatmap_colourmap_combo = QComboBox()
+        self.heatmap_colourmap_combo.installEventFilter(WheelBlocker(self.heatmap_colourmap_combo))
         self.heatmap_colourmap_combo.addItems(heatmap_colourmap_choice)
         form.addRow("Heatmap colour palette (colorcet.com):", self.heatmap_colourmap_combo)
         self.heatmap_swatch = QLabel()
@@ -215,31 +223,68 @@ class AppConfigDialog(QDialog):
         self.heatmap_colourmap_combo.currentTextChanged.connect(self.set_heatmap_swatch)
 
         self.graphics_export_format_combo = QComboBox()
+        self.graphics_export_format_combo.installEventFilter(WheelBlocker(self.graphics_export_format_combo))
         self.graphics_export_format_combo.addItems(graphics_export_formats)
         form.addRow("Graphics Export Format:", self.graphics_export_format_combo)
 
+        self.appearance_combo = QComboBox()
+        self.appearance_combo.installEventFilter(WheelBlocker(self.appearance_combo))
+        for key, text in APPEARANCES.items():
+            self.appearance_combo.addItem(text, key)
+        self.appearance_combo.setToolTip("Light or dark for the whole application, including plots and exported "
+                                         "figures, or follow the operating system. Takes effect when Honeychrome "
+                                         "is next started.")
+        form.addRow("Appearance (after restart):", self.appearance_combo)
+
+        separators_row = QWidget()
+        separators_layout = QHBoxLayout(separators_row)
+        separators_layout.setContentsMargins(0, 0, 0, 0)
+        self.separator_cbs = {}
+        for char, label in ((' ', 'Space'), ('_', 'Underscore _'), ('-', 'Hyphen -'), ('.', 'Period .')):
+            cb = QCheckBox(label)
+            self.separator_cbs[char] = cb
+            separators_layout.addWidget(cb)
+        separators_layout.addWidget(QLabel('Other:'))
+        self.separator_other_edit = QLineEdit()
+        self.separator_other_edit.setMaxLength(10)
+        self.separator_other_edit.setFixedWidth(80)
+        self.separator_other_edit.setPlaceholderText('e.g. +,')
+        separators_layout.addWidget(self.separator_other_edit)
+        separators_layout.addStretch()
+        separators_row.setToolTip(
+            'Characters that split a sample name into fields when Suggest groupings looks for tissue, '
+            'mouse or donor fields (Automated Gating, Honeycluster, FlowCode, Phenotype Lattice). Any '
+            'other character stays part of its field, so leave Period unticked when mouse names such as '
+            'LSRB31.3a contain a full stop. Type any further characters under Other.')
+        form.addRow("Sample name separators (Suggest groupings):", separators_row)
+
         self.cytometry_plot_size_spin = QSpinBox()
+        self.cytometry_plot_size_spin.installEventFilter(WheelBlocker(self.cytometry_plot_size_spin))
         self.cytometry_plot_size_spin.setRange(100, 600)
         self.cytometry_plot_size_spin.setSingleStep(50)
         form.addRow("Cytometry Plot Size (pixels):", self.cytometry_plot_size_spin)
 
         self.nxn_tile_size_spin = QSpinBox()
+        self.nxn_tile_size_spin.installEventFilter(WheelBlocker(self.nxn_tile_size_spin))
         self.nxn_tile_size_spin.setRange(20, 300)
         self.nxn_tile_size_spin.setSingleStep(10)
         form.addRow("NxN plots tile size (pixels):", self.nxn_tile_size_spin)
 
         self.subsample_number_spin = QSpinBox()
+        self.subsample_number_spin.installEventFilter(WheelBlocker(self.subsample_number_spin))
         self.subsample_number_spin.setRange(1000, 1_000_000)
         self.subsample_number_spin.setSingleStep(1000)
         form.addRow("Number of events to export if 'Subsample' enabled (pixels):", self.subsample_number_spin)
 
         self.max_display_events_spin = QSpinBox()
+        self.max_display_events_spin.installEventFilter(WheelBlocker(self.max_display_events_spin))
         self.max_display_events_spin.setRange(10_000, 2_000_000)
         self.max_display_events_spin.setSingleStep(50_000)
         self.max_display_events_spin.setToolTip('Maximum events shown in cytometry display plots. Does not affect spectral process or unmixing.')
         form.addRow("Max display events:", self.max_display_events_spin)
 
         self.unmixing_cache_gb_spin = QSpinBox()
+        self.unmixing_cache_gb_spin.installEventFilter(WheelBlocker(self.unmixing_cache_gb_spin))
         self.unmixing_cache_gb_spin.setRange(1, 500)
         self.unmixing_cache_gb_spin.setSuffix(" GB")
         self.unmixing_cache_gb_spin.setToolTip('Disk space per experiment for temporary files Honeychrome can make again: unmixed '
@@ -268,33 +313,39 @@ class AppConfigDialog(QDialog):
         self._show_cache_size()
 
         self.histogram_resolution_spin = QSpinBox()
+        self.histogram_resolution_spin.installEventFilter(WheelBlocker(self.histogram_resolution_spin))
         self.histogram_resolution_spin.setRange(50, 400)
         self.histogram_resolution_spin.setSingleStep(50)
         form.addRow("Histogram resolution (bin count):", self.histogram_resolution_spin)
 
         self.density_cutoff_spin = QSpinBox()
+        self.density_cutoff_spin.installEventFilter(WheelBlocker(self.density_cutoff_spin))
         self.density_cutoff_spin.setRange(0, 1000)
         self.density_cutoff_spin.setSingleStep(10)
         form.addRow("Density cutoff (bin value):", self.density_cutoff_spin)
         self.density_cutoff_spin.setToolTip('Bin value threshold for first level of colourmap (below this level is transparent). Set to 0 for 1/255 of maximum value.')
 
         self.spectral_positive_gate_percent_spin = QSpinBox()
+        self.spectral_positive_gate_percent_spin.installEventFilter(WheelBlocker(self.spectral_positive_gate_percent_spin))
         self.spectral_positive_gate_percent_spin.setRange(0, 50)
         self.spectral_positive_gate_percent_spin.setSingleStep(1)
         form.addRow("Spectral control positive gate (brightest % of events):", self.spectral_positive_gate_percent_spin)
 
         self.spectral_negative_gate_percent_spin = QSpinBox()
+        self.spectral_negative_gate_percent_spin.installEventFilter(WheelBlocker(self.spectral_negative_gate_percent_spin))
         self.spectral_negative_gate_percent_spin.setRange(0, 50)
         self.spectral_negative_gate_percent_spin.setSingleStep(1)
         form.addRow("Spectral control negative gate (brightest % of events):", self.spectral_negative_gate_percent_spin)
 
         self.spectral_cleaning_n_candidates_spin = QSpinBox()
+        self.spectral_cleaning_n_candidates_spin.installEventFilter(WheelBlocker(self.spectral_cleaning_n_candidates_spin))
         self.spectral_cleaning_n_candidates_spin.setRange(50, 5000)
         self.spectral_cleaning_n_candidates_spin.setSingleStep(50)
         form.addRow("Control cleaning: candidate pool size (top-N by Major Channel):", self.spectral_cleaning_n_candidates_spin)
         self.spectral_cleaning_n_candidates_spin.setToolTip('Number of brightest events (by Major Channel) considered as cosine-similarity candidates during Clean Controls.')
 
         self.spectral_cleaning_n_spectral_spin = QSpinBox()
+        self.spectral_cleaning_n_spectral_spin.installEventFilter(WheelBlocker(self.spectral_cleaning_n_spectral_spin))
         self.spectral_cleaning_n_spectral_spin.setRange(10, 2000)
         self.spectral_cleaning_n_spectral_spin.setSingleStep(10)
         form.addRow("Control cleaning: events retained (least AF-similar):", self.spectral_cleaning_n_spectral_spin)
@@ -305,6 +356,15 @@ class AppConfigDialog(QDialog):
         self.spectral_cleaning_refine_cb.setToolTip(
             'After cleaning, re-measure each spectrum on the whole gated population of its control and '
             'check the full panel for residual spillover (robust fit).')
+
+        self.spectral_cleaning_unmixed_refinement_cb = QCheckBox()
+        form.addRow("Control cleaning: unmixed-space refinement of single-stained controls:", self.spectral_cleaning_unmixed_refinement_cb)
+        self.spectral_cleaning_unmixed_refinement_cb.setToolTip(
+            'After cleaning, unmix each single-stained control against the whole panel and refine its spectrum '
+            'until the control\'s positive events read, in every other fluorophore, what its dim events of '
+            'matching FSC/SSC read. Brightness bins of the positive events are compared by their medians, so '
+            'the dim, autofluorescence-dominated majority of the control has no say. Cell controls with an '
+            'unstained negative and at least 60 positive events only.')
 
         self.auto_clean_controls_cb = QCheckBox()
         form.addRow("Control cleaning: clean automatically after Auto generate (new experiments):", self.auto_clean_controls_cb)
@@ -390,6 +450,20 @@ class AppConfigDialog(QDialog):
         qimage = colormap_to_qimage(cmap_name)
         qpixmap = QPixmap.fromImage(qimage)
         self.heatmap_swatch.setPixmap(qpixmap)
+
+    def _show_separators(self, separators):
+        """Tick the boxes for the listed separator characters; any others go in the Other field."""
+        separators = separators or ''
+        for char, cb in self.separator_cbs.items():
+            cb.setChecked(char in separators)
+        self.separator_other_edit.setText(''.join(c for c in dict.fromkeys(separators)
+                                                  if c not in self.separator_cbs and not c.isspace()))
+
+    def _chosen_separators(self):
+        """The ticked separator characters followed by those typed under Other, each once."""
+        chosen = [c for c, cb in self.separator_cbs.items() if cb.isChecked()]
+        chosen += [c for c in self.separator_other_edit.text() if not c.isspace()]
+        return ''.join(dict.fromkeys(chosen))
     
     def load_settings(self):
         hist2dtype_retrieved = str(self.settings.value("hist2dtype", hist2dtype))
@@ -413,6 +487,10 @@ class AppConfigDialog(QDialog):
         if index >= 0:
             self.graphics_export_format_combo.setCurrentIndex(index)
 
+        self._appearance_loaded = str(self.settings.value("appearance", appearance))
+        self.appearance_combo.setCurrentIndex(max(self.appearance_combo.findData(self._appearance_loaded), 0))
+
+        self._show_separators(self.settings.value("sample_name_separators", sample_name_separators, type=str))
         self.cytometry_plot_size_spin.setValue(self.settings.value("cytometry_plot_size", cytometry_plot_width_target, type=int))
         self.nxn_tile_size_spin.setValue(self.settings.value("nxn_tile_size", tile_size_nxn_grid, type=int))
         self.subsample_number_spin.setValue(self.settings.value("subsample_number", subsample, type=int))
@@ -425,6 +503,7 @@ class AppConfigDialog(QDialog):
         self.spectral_cleaning_n_candidates_spin.setValue(self.settings.value("spectral_cleaning_n_candidates", spectral_cleaning_n_candidates, type=int))
         self.spectral_cleaning_n_spectral_spin.setValue(self.settings.value("spectral_cleaning_n_spectral", spectral_cleaning_n_spectral, type=int))
         self.spectral_cleaning_refine_cb.setChecked(self.settings.value("spectral_cleaning_refine", spectral_cleaning_refine, type=bool))
+        self.spectral_cleaning_unmixed_refinement_cb.setChecked(self.settings.value("spectral_cleaning_unmixed_refinement", spectral_cleaning_unmixed_refinement, type=bool))
         self.auto_clean_controls_cb.setChecked(self.settings.value("auto_clean_controls", auto_clean_controls, type=bool))
 
         self.report_include_raw_cb.setChecked(self.settings.value("report_include_raw", report_include_raw, type=bool))
@@ -446,6 +525,8 @@ class AppConfigDialog(QDialog):
         self.settings.setValue("colourmap", self.colourmap_combo.currentText())
         self.settings.setValue("heatmap_colourmap", self.heatmap_colourmap_combo.currentText())
         self.settings.setValue("graphics_export_format", self.graphics_export_format_combo.currentText())
+        self.settings.setValue("appearance", self.appearance_combo.currentData() or appearance)
+        self.settings.setValue("sample_name_separators", self._chosen_separators())
         self.settings.setValue("cytometry_plot_size", self.cytometry_plot_size_spin.value())
         self.settings.setValue("nxn_tile_size", self.nxn_tile_size_spin.value())
         self.settings.setValue("subsample_number", self.subsample_number_spin.value())
@@ -458,6 +539,7 @@ class AppConfigDialog(QDialog):
         self.settings.setValue("spectral_cleaning_n_candidates", self.spectral_cleaning_n_candidates_spin.value())
         self.settings.setValue("spectral_cleaning_n_spectral", self.spectral_cleaning_n_spectral_spin.value())
         self.settings.setValue("spectral_cleaning_refine", self.spectral_cleaning_refine_cb.isChecked())
+        self.settings.setValue("spectral_cleaning_unmixed_refinement", self.spectral_cleaning_unmixed_refinement_cb.isChecked())
         self.settings.setValue("auto_clean_controls", self.auto_clean_controls_cb.isChecked())
         self.settings.setValue("report_include_raw", self.report_include_raw_cb.isChecked())
         self.settings.setValue("report_include_unmixed", self.report_include_unmixed_cb.isChecked())
@@ -477,6 +559,9 @@ class AppConfigDialog(QDialog):
         gate = getattr(self.controller, 'job_gate', None)
         if gate is not None and gate.is_held():
             return
+        if (self.appearance_combo.currentData() or appearance) != self._appearance_loaded:
+            QMessageBox.information(self, "Appearance",
+                                    "The new appearance takes effect when Honeychrome is next started.")
         self.save_settings()
         self.accept()
         importlib.reload(settings)
@@ -546,6 +631,8 @@ class AppConfigDialog(QDialog):
         index = self.graphics_export_format_combo.findText(graphics_export_format)
         if index >= 0:
             self.graphics_export_format_combo.setCurrentIndex(index)
+        self.appearance_combo.setCurrentIndex(max(self.appearance_combo.findData(appearance), 0))
+        self._show_separators(sample_name_separators)
         self.cytometry_plot_size_spin.setValue(cytometry_plot_width_target)
         self.nxn_tile_size_spin.setValue(tile_size_nxn_grid)
         self.subsample_number_spin.setValue(subsample)
@@ -558,6 +645,7 @@ class AppConfigDialog(QDialog):
         self.spectral_cleaning_n_candidates_spin.setValue(spectral_cleaning_n_candidates)
         self.spectral_cleaning_n_spectral_spin.setValue(spectral_cleaning_n_spectral)
         self.spectral_cleaning_refine_cb.setChecked(spectral_cleaning_refine)
+        self.spectral_cleaning_unmixed_refinement_cb.setChecked(spectral_cleaning_unmixed_refinement)
         self.auto_clean_controls_cb.setChecked(auto_clean_controls)
         self.report_include_raw_cb.setChecked(report_include_raw)
         self.report_include_unmixed_cb.setChecked(report_include_unmixed)
@@ -574,9 +662,11 @@ class AppConfigDialog(QDialog):
 
 
 class InstrumentConfigDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, bus=None):
         super().__init__(parent)
-        self.setWindowTitle("Instrument Configuration: restart application for changes to take effect")
+        self.bus = bus
+
+        self.setWindowTitle("Instrument Configuration")
         self.resize(700, 700)
         self.settings = QSettings("honeychrome", "instrument_configuration")
 
@@ -591,20 +681,31 @@ class InstrumentConfigDialog(QDialog):
         form.setSpacing(10)
 
         # --- Settings Widgets ---
-        self.trigger_channel_combo = QComboBox()
-        self.trigger_channel_combo.addItems(adc_channels)
-        form.addRow("Trigger Channel:", self.trigger_channel_combo)
+        self.peak_detection_channel_combo = QComboBox()
+        self.peak_detection_channel_combo.installEventFilter(WheelBlocker(self.peak_detection_channel_combo))
+        self.peak_detection_channel_combo.addItems(adc_channels)
+        form.addRow("Peak Detection Channel:", self.peak_detection_channel_combo)
 
-        self.width_channel_combo = QComboBox()
-        self.width_channel_combo.addItems(adc_channels)
-        form.addRow("Width Channel:", self.width_channel_combo)
+        # self.width_channel_combo = QComboBox()
+        # self.width_channel_combo.addItems(adc_channels)
+        # form.addRow("Width Channel:", self.width_channel_combo)
 
         self.height_channel_combo = QComboBox()
+        self.height_channel_combo.installEventFilter(WheelBlocker(self.height_channel_combo))
         self.height_channel_combo.addItems(adc_channels)
         form.addRow("Height Channel:", self.height_channel_combo)
 
-        self.use_dummy_instrument = QCheckBox("Use Dummy Instrument:")
-        form.addRow(self.use_dummy_instrument)
+        # self.use_dummy_instrument = QCheckBox("Use Dummy Instrument:")
+        # form.addRow(self.use_dummy_instrument)
+
+        self.steps_per_microlitre_spin = QDoubleSpinBox(minimum=0, maximum=10000, decimals=1)
+        form.addRow("Volume calibration of the sample pump (steps per microlitre):", self.steps_per_microlitre_spin)
+
+        self.threshold_spin = QSpinBox(minimum=0, maximum=10000)
+        form.addRow("Peak detection threshold over baseline [mV]:", self.threshold_spin)
+
+        form.addRow(QLabel("Restart application for a change to the peak detection channel to be applied to the width channel"))
+        form.addRow(QLabel("Additional settings for Cytkit can be found in the plugin tab Cytkit Hardware"))
 
         scroll.setWidget(container)
         main_layout.addWidget(scroll)
@@ -628,44 +729,64 @@ class InstrumentConfigDialog(QDialog):
     # ----------------------------
 
     def load_settings(self):
-        trigger_channel_retrieved = str(self.settings.value("trigger_channel", trigger_channel)) # there can only be one trigger channel
-        index = self.trigger_channel_combo.findText(trigger_channel_retrieved)
+        peak_detection_channel_retrieved = str(self.settings.value("peak_detection_channel", peak_detection_channel)) # there can only be one peak_detection channel
+        index = self.peak_detection_channel_combo.findText(peak_detection_channel_retrieved)
         if index >= 0:
-            self.trigger_channel_combo.setCurrentIndex(index)
+            self.peak_detection_channel_combo.setCurrentIndex(index)
 
-        width_channel_retrieved = str(self.settings.value("width_channel", width_channels[0])) # there can be more than one width channel, but currently only allowing one
-        index = self.width_channel_combo.findText(width_channel_retrieved)
-        if index >= 0:
-            self.width_channel_combo.setCurrentIndex(index)
+        # width_channel_retrieved = str(self.settings.value("width_channel", width_channels[0])) # there can be more than one width channel, but currently only allowing one
+        # index = self.width_channel_combo.findText(width_channel_retrieved)
+        # if index >= 0:
+        #     self.width_channel_combo.setCurrentIndex(index)
 
         height_channel_retrieved = str(self.settings.value("height_channel", height_channels)) # there can be more than one height channel, but currently only allowing one
         index = self.height_channel_combo.findText(height_channel_retrieved)
         if index >= 0:
             self.height_channel_combo.setCurrentIndex(index)
 
-        self.use_dummy_instrument.setChecked(self.settings.value("use_dummy_instrument", use_dummy_instrument, type=bool))
+        sample_pump_steps_per_microlitre_retrieved = self.settings.value("sample_pump_steps_per_microlitre", sample_pump_steps_per_microlitre)
+        self.steps_per_microlitre_spin.setValue(float(sample_pump_steps_per_microlitre_retrieved))
+
+        threshold_retrieved = self.settings.value("threshold", settings.threshold, type=int)
+        self.threshold_spin.setValue(threshold_retrieved)
+
+        # self.use_dummy_instrument.setChecked(self.settings.value("use_dummy_instrument", use_dummy_instrument, type=bool))
 
     def save_settings(self):
-        self.settings.setValue("trigger_channel", self.trigger_channel_combo.currentText())
-        self.settings.setValue("width_channel", self.width_channel_combo.currentText())
-        self.settings.setValue("height_channel", self.height_channel_combo.currentText())
-        self.settings.setValue("use_dummy_instrument", self.use_dummy_instrument.isChecked())
+        peak_detection_channel = self.peak_detection_channel_combo.currentText()
+        self.settings.setValue("peak_detection_channel", peak_detection_channel)
+        # width_channel = self.width_channel_combo.currentText()
+        # self.settings.setValue("width_channel", width_channel)
+        height_channel = self.height_channel_combo.currentText()
+        self.settings.setValue("height_channel", height_channel)
+        sample_pump_steps_per_microlitre = self.steps_per_microlitre_spin.value()
+        self.settings.setValue("sample_pump_steps_per_microlitre", sample_pump_steps_per_microlitre)
+        threshold = self.threshold_spin.value()
+        self.settings.setValue("threshold", threshold)
+
+        if self.bus:
+            self.bus.configPeakDetection.emit({'peak_detection_channel':peak_detection_channel, 'threshold':threshold, 'height_channels':[height_channel]})
+            self.bus.setSamplePumpStepsPerMicrolitre.emit(sample_pump_steps_per_microlitre)
+
+        # self.settings.setValue("use_dummy_instrument", self.use_dummy_instrument.isChecked())
 
     def handle_accept(self):
         self.save_settings()
         self.accept()
 
     def reset_to_defaults(self):
-        index = self.trigger_channel_combo.findText(trigger_channel)
+        index = self.peak_detection_channel_combo.findText(peak_detection_channel)
         if index >= 0:
-            self.trigger_channel_combo.setCurrentIndex(index)
-        index = self.width_channel_combo.findText(width_channels[0])
-        if index >= 0:
-            self.width_channel_combo.setCurrentIndex(index)
+            self.peak_detection_channel_combo.setCurrentIndex(index)
+        # index = self.width_channel_combo.findText(width_channels[0])
+        # if index >= 0:
+        #     self.width_channel_combo.setCurrentIndex(index)
         index = self.height_channel_combo.findText(height_channels[0])
         if index >= 0:
             self.height_channel_combo.setCurrentIndex(index)
-        self.use_dummy_instrument.setChecked(use_dummy_instrument)
+        self.steps_per_microlitre_spin.setValue(sample_pump_steps_per_microlitre)
+        self.threshold_spin.setValue(settings.threshold)
+        # self.use_dummy_instrument.setChecked(use_dummy_instrument)
 
 
 class FolderSelectorLineEdit(QLineEdit):
@@ -741,6 +862,7 @@ class ExperimentSettings(QDialog):
         form.addRow("Unmixed Samples Folder:", self.unmixed_samples_subdirectory_lineedit)
 
         self.magnitude_ceiling_combo = QComboBox()
+        self.magnitude_ceiling_combo.installEventFilter(WheelBlocker(self.magnitude_ceiling_combo))
         self.magnitude_ceiling_combo.addItems(magnitude_ceilings)
         form.addRow("Magnitude Ceiling of Raw Channels (traditionally a large power of 2):", self.magnitude_ceiling_combo)
 

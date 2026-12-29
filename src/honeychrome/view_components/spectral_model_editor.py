@@ -1,24 +1,27 @@
 import json
 import sys
-import re
+from collections import Counter
+from pathlib import Path
 from typing import List, Any, Dict
 from PySide6 import QtCore
 from PySide6.QtCore import Qt, QModelIndex, QTimer, QThread, Slot, QObject, QEvent, QSize, Signal, QSettings
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (QApplication, QFrame, QVBoxLayout, QHBoxLayout, QTableView, QPushButton, QStyledItemDelegate, QComboBox, QLineEdit, QMessageBox, QHeaderView, QLabel, QWidget, QCheckBox, QMenu, QInputDialog)
 
 from honeychrome.controller_components.functions import raw_gates_list, resolve_base_gate, build_display_label_map
 from honeychrome.controller_components.job_gate import acquire_job
 from honeychrome.controller_components.spectral_controller import (
     SpectralAutoGenerator, ProfileUpdater, SpectralCleaner, LowEventLog, control_gating,
-    CLEANED_RESULT_KEYS, cleaned_result_matches, background_check_summary,
+    CLEANED_RESULT_KEYS, cleaned_result_matches, background_check_summary, unstained_check_summary,
 )
 from honeychrome.controller_components.spectral_reference_library import (
     cosine_similarity_to_reference, SpectralReferenceLibrary, compute_config_key, describe_profile,
     profile_id_from_description, cosine_qc_warning_threshold,
 )
 from honeychrome.view_components.cosine_qc_viewer import COSINE_QC_NOTE_BY_CYTOMETER
-from honeychrome.controller_components.spectral_functions import sanitise_control_in_place, _find_default_unstained
-from honeychrome.controller_components.particle_type import is_bead_sample, set_bead_sample, match_bead_unstained
+from honeychrome.controller_components.spectral_functions import sanitise_control_in_place
+from honeychrome.controller_components.unstained_selection import default_cell_unstained, is_unstained_name
+from honeychrome.controller_components.particle_type import is_bead_sample, set_bead_sample, match_bead_unstained, control_tube_path
 from honeychrome.view_components.icon_loader import icon
 from honeychrome.settings import spectral_model_column_labels, heading_style, INTERNAL_NEGATIVE_SENTINEL
 import honeychrome.settings as settings
@@ -32,13 +35,19 @@ logger = logging.getLogger(__name__)
 
 COLUMNS = list(spectral_model_column_labels.keys())
 SSC_CONTROL_TYPE = "Single Stained Spectral Control"
-CONTROL_TYPES = [SSC_CONTROL_TYPE, "Single Stained Spectral Control from Library", "Channel Assignment"]
+LIBRARY_CONTROL_TYPE = "Single Stained Spectral Control from Library"
+CONTROL_TYPES = [SSC_CONTROL_TYPE, LIBRARY_CONTROL_TYPE, "Channel Assignment"]
+WARNING_TEXT_COLOUR = QColor('#c62828')  # text of rows marked ⚠
+# text of rows marked ⚠ as looking unstained, by dark mode (light/dark theme)
+UNSTAINED_TEXT_COLOUR = {False: QColor('#9a7b00'), True: QColor('#f2c94c')}
 # Fields kept aside when a single stained control is switched to another type,
 # and put back if it is switched back.
-SSC_BACKUP_FIELDS = ("particle_type", "gate_channel", "gate_channel_locked", "sample_name", "sample_path",
+SSC_BACKUP_FIELDS = ("particle_type", "gate_channel", "gate_channel_locked", "sample_name", "sample_locked", "sample_path",
                      "gate_label", "neg_gate_label", "universal_negative_name", "use_cleaned")
 PARTICLE_TYPES = ["Beads", "Cells"]
 NEGATIVE_TYPES = ["Internal Negative", "Unstained Negative"]
+# item data of the bulk-negative entry that leaves the cell unstained to auto-generate
+AUTO_CELL_NEGATIVE = 'auto'
 
 
 
@@ -135,7 +144,8 @@ class ListTableModel(QtCore.QAbstractTableModel):
         self._data = data
         self.fluorescence_channels_pnn = fluorescence_channels_pnn
         self.has_cleaned = lambda control: False  # set by the editor; Use Cleaned is checkable only then
-        self.background_flag = lambda control: None  # set by the editor; tooltip text for a ⚠ label
+        self.warning_flag = lambda control: None  # set by the editor; tooltip text for a ⚠ label
+        self.warning_colour = lambda control: WARNING_TEXT_COLOUR  # set by the editor; text colour of a ⚠ row
 
     def rowCount(self, parent=QModelIndex()):
         return len(self._data)
@@ -152,11 +162,13 @@ class ListTableModel(QtCore.QAbstractTableModel):
         if role in (Qt.DisplayRole, Qt.EditRole):
             if key == "use_cleaned":
                 return None   # shown as a check state
-            if role == Qt.DisplayRole and key == "label" and self.background_flag(self._data[row]):
+            if role == Qt.DisplayRole and key == "label" and self.warning_flag(self._data[row]):
                 return f"⚠ {'' if val is None else val}"
             return "" if val is None else str(val)
         if role == Qt.ToolTipRole and key == "label":
-            return self.background_flag(self._data[row])
+            return self.warning_flag(self._data[row])
+        if role == Qt.ForegroundRole and self.warning_flag(self._data[row]):
+            return self.warning_colour(self._data[row])
         if role == Qt.CheckStateRole and key == "use_cleaned" and self.has_cleaned(self._data[row]):
             return Qt.Unchecked if val is False else Qt.Checked
         if role == Qt.ToolTipRole and key == "use_cleaned" and self.has_cleaned(self._data[row]):
@@ -296,7 +308,8 @@ class SpectralControlsEditor(QFrame):
         self.update_fluorescence_channels_pnn()
         self.model = ListTableModel(self.controller.experiment.process['spectral_model'], self.fluorescence_channels_pnn)
         self.model.has_cleaned = self._has_cleaned
-        self.model.background_flag = self._background_flag
+        self.model.warning_flag = self._warning_flag
+        self.model.warning_colour = self._warning_colour
         self.samples = self.controller.experiment.samples
         self.raw_gating = self.controller.raw_gating
 
@@ -429,6 +442,10 @@ class SpectralControlsEditor(QFrame):
         self.bulk_negative_combo = QComboBox()
         self.bulk_negative_combo.installEventFilter(WheelBlocker(self.bulk_negative_combo))
         self.bulk_negative_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        # A cell unstained picked here is auto-generate's preference; with the Auto
+        # entry, auto-generate chooses the best-matching unstained itself.
+        self._chosen_cell_negative = None
+        self.bulk_negative_combo.activated.connect(self._on_bulk_negative_chosen)
         bulk_neg_layout.addWidget(self.bulk_negative_combo)
 
         self.bulk_apply_btn = QPushButton("Apply to all")
@@ -603,11 +620,7 @@ class SpectralControlsEditor(QFrame):
         if self.negatives_combo.currentText() == 'Using unstained negative':
             self.controller.experiment.process['negative_type'] = 'unstained'
             self.negatives_combo.setToolTip('Negative set to "Neg Unstained" gate on Unstained sample')
-            default_unstained = _find_default_unstained(self.samples)
-            if not default_unstained:
-                unstained_paths = self.samples.get('unstained_samples', [])
-                if unstained_paths:
-                    default_unstained = self.samples['all_samples'].get(unstained_paths[0])
+            default_unstained = default_cell_unstained(self.samples, self.controller.experiment.process)
 
             for control in self.model._data:
                 if control.get('control_type') == 'Single Stained Spectral Control':
@@ -727,11 +740,7 @@ class SpectralControlsEditor(QFrame):
 
         options = []
         for p, tube_name in all_samples.items():
-            is_unstained = (
-                p in manually_tagged
-                or bool(re.search(r'unstained', tube_name, re.IGNORECASE))
-                or bool(re.search(r'unstained', p, re.IGNORECASE))
-            )
+            is_unstained = p in manually_tagged or is_unstained_name(tube_name, p)
             if not is_unstained:
                 continue
             is_bead = is_bead_sample(self.samples, p, tube_name)
@@ -744,17 +753,38 @@ class SpectralControlsEditor(QFrame):
         prev = self.bulk_negative_combo.currentText()
         self.bulk_negative_combo.blockSignals(True)
         self.bulk_negative_combo.clear()
-        self.bulk_negative_combo.addItems([INTERNAL_NEGATIVE_SENTINEL] + options)
-        # Restore previous selection if still available.
-        # On first population (or if prev was the sentinel), default to the
-        # first available unstained sample instead of Internal Negative.
-        idx = self.bulk_negative_combo.findText(prev) if prev and prev != INTERNAL_NEGATIVE_SENTINEL else -1
+        self.bulk_negative_combo.addItem(INTERNAL_NEGATIVE_SENTINEL)
+        if particle_type == 'Cells' and options:
+            # the unstained auto-generate chose, or before it has run, the default
+            # (the controls' own unstained when the single-stain controls hold one)
+            used = default_cell_unstained(self.samples, self.controller.experiment.process)
+            self.bulk_negative_combo.addItem(f'Auto: {used}' if used in options else 'Auto (best match)',
+                                             AUTO_CELL_NEGATIVE)
+        self.bulk_negative_combo.addItems(options)
+        # Cells: show the user's pick, else Auto.
+        # Beads: restore the previous selection if still available.
+        # Otherwise default to the first available unstained sample instead
+        # of Internal Negative.
+        if particle_type == 'Cells':
+            shown = self._chosen_cell_negative
+            idx = self.bulk_negative_combo.findText(shown) if shown else -1
+            if idx < 0:
+                idx = self.bulk_negative_combo.findData(AUTO_CELL_NEGATIVE)
+        else:
+            idx = self.bulk_negative_combo.findText(prev) if prev and prev != INTERNAL_NEGATIVE_SENTINEL else -1
         if idx >= 0:
             self.bulk_negative_combo.setCurrentIndex(idx)
         elif options:
             self.bulk_negative_combo.setCurrentIndex(1)   # first unstained entry
         # else: leave at 0 (sentinel) — no unstained samples available
         self.bulk_negative_combo.blockSignals(False)
+
+    def _on_bulk_negative_chosen(self):
+        """Remember a cell unstained the user picked, as auto-generate's preference;
+        the Auto entry clears it."""
+        if self.bulk_particle_type_combo.currentText() == 'Cells':
+            auto = self.bulk_negative_combo.currentData() == AUTO_CELL_NEGATIVE
+            self._chosen_cell_negative = None if auto else self.bulk_negative_combo.currentText()
 
     def _has_unstained_cell_sample(self) -> bool:
         """True if at least one loaded sample is tagged/named "unstained"
@@ -770,11 +800,7 @@ class SpectralControlsEditor(QFrame):
         all_samples = self.samples.get('all_samples', {})
         manually_tagged = set(self.samples.get('unstained_samples', []))
         for path, name in all_samples.items():
-            is_unstained = (
-                path in manually_tagged
-                or bool(re.search(r'unstained', name, re.IGNORECASE))
-                or bool(re.search(r'unstained', path, re.IGNORECASE))
-            )
+            is_unstained = path in manually_tagged or is_unstained_name(name, path)
             if not is_unstained:
                 continue
             if is_bead_sample(self.samples, path, name):
@@ -813,6 +839,8 @@ class SpectralControlsEditor(QFrame):
         """Set universal_negative_name for all controls matching the selected particle type."""
         particle_type = self.bulk_particle_type_combo.currentText()
         new_negative = self.bulk_negative_combo.currentText()
+        if self.bulk_negative_combo.currentData() == AUTO_CELL_NEGATIVE:
+            new_negative = default_cell_unstained(self.samples, self.controller.experiment.process)
         if not new_negative:
             return
 
@@ -863,7 +891,7 @@ class SpectralControlsEditor(QFrame):
         self._update_clean_controls_enabled()
 
     def _add_or_replace_combobox_if_enabled(self, idx, should_have_combobox, items,
-                                         searchable=False, row=None):
+                                         searchable=False, row=None, item_paths=None):
         proxy_index = self.proxy.mapFromSource(idx)
 
         # remove existing index widget (if any)
@@ -877,8 +905,13 @@ class SpectralControlsEditor(QFrame):
         if should_have_combobox:
             cb = QComboBox()
             cb.installEventFilter(WheelBlocker(cb))
-            cb.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-            cb.addItems(items)
+            if item_paths is None:
+                cb.addItems(items)
+            else:
+                # sample combo: each item carries its sample's path, so tubes
+                # sharing a name are told apart
+                for text, path in zip(items, item_paths):
+                    cb.addItem(text, path)
 
             if searchable:
                 from PySide6.QtWidgets import QCompleter
@@ -889,10 +922,17 @@ class SpectralControlsEditor(QFrame):
                 completer.setCaseSensitivity(Qt.CaseInsensitive)
                 cb.setCompleter(completer)
 
+            # Click-only focus, set after setEditable (which can reset the policy):
+            # a cell that takes focus also selects its row, so the scroll wheel
+            # must never focus one.
+            cb.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
             self.view.setIndexWidget(proxy_index, cb)
 
-            current_val = self.model.data(idx, Qt.EditRole)
-            i = cb.findText(str(current_val))
+            if item_paths is not None and row is not None:
+                current_path = control_tube_path(self.samples, self.model._data[row])
+                i = cb.findData(current_path) if current_path is not None else -1
+            else:
+                i = cb.findText(str(self.model.data(idx, Qt.EditRole)))
             if i >= 0:
                 cb.setCurrentIndex(i)
 
@@ -904,6 +944,16 @@ class SpectralControlsEditor(QFrame):
                     else:
                         self.model._data[r].pop('gate_channel_locked', None)
                 cb.currentTextChanged.connect(_on_gate_channel_changed)
+            elif item_paths is not None and row is not None:
+                def _on_sample_chosen(position, i=idx, r=row, box=cb):
+                    path = box.itemData(position)
+                    if not path:
+                        self.model._data[r]['sample_path'] = ''
+                        self.model.setData(i, '')
+                        return
+                    self.model._data[r]['sample_path'] = str(self.controller.experiment_dir / path)
+                    self.model.setData(i, self.samples['all_samples'][path])
+                cb.currentIndexChanged.connect(_on_sample_chosen)
             else:
                 cb.currentTextChanged.connect(lambda val, i=idx: self.model.setData(i, val))
 
@@ -946,16 +996,19 @@ class SpectralControlsEditor(QFrame):
 
     def _add_comboboxes_to_row(self, row):
         current_control_list = []
+        control_paths = None
         unused_raw_channels = []
         if self.model._data[row]['control_type'] == 'Single Stained Spectral Control':
             enable_particle_types_cb = True
             enable_gate_channel_cb = True # user may override the auto-detected major channel
-            if self.model._data[row]['particle_type'] == 'Cells':
-                current_control_list = [self.samples['all_samples'][sample_path] for sample_path in self.samples['single_stain_controls']]
-                enable_sample_name_cb = True
-                enable_gate_label_cb = True
-            elif self.model._data[row]['particle_type'] == 'Beads':
-                current_control_list = [self.samples['all_samples'][sample_path] for sample_path in self.samples['single_stain_controls']]
+            if self.model._data[row]['particle_type'] in ('Cells', 'Beads'):
+                # a name shared by several samples is shown with its folder
+                name_counts = Counter(self.samples['all_samples'].values())
+                control_paths = list(self.samples['single_stain_controls'])
+                current_control_list = [
+                    self.samples['all_samples'][sample_path] if name_counts[self.samples['all_samples'][sample_path]] == 1
+                    else f"{self.samples['all_samples'][sample_path]} ({Path(sample_path).parent.as_posix()})"
+                    for sample_path in control_paths]
                 enable_sample_name_cb = True
                 enable_gate_label_cb = True
             else:
@@ -996,11 +1049,7 @@ class SpectralControlsEditor(QFrame):
         # or regex-matched) and match the particle type of this control.
         unstained_options = []
         for p, tube_name in all_samples.items():
-            is_unstained = (
-                p in manually_tagged
-                or bool(re.search(r'unstained', tube_name, re.IGNORECASE))
-                or bool(re.search(r'unstained', p, re.IGNORECASE))
-            )
+            is_unstained = p in manually_tagged or is_unstained_name(tube_name, p)
             if not is_unstained:
                 continue
             is_bead = is_bead_sample(self.samples, p, tube_name)
@@ -1042,7 +1091,9 @@ class SpectralControlsEditor(QFrame):
                     searchable=is_ssc, row=row
                 )
             elif col_name == "sample_name":
-                self._add_or_replace_combobox_if_enabled(idx, enable_sample_name_cb, [""] + current_control_list)
+                self._add_or_replace_combobox_if_enabled(
+                    idx, enable_sample_name_cb, [""] + current_control_list, row=row,
+                    item_paths=None if control_paths is None else [None] + control_paths)
             elif col_name == "gate_label":
                 self._add_or_replace_combobox_if_enabled(idx, enable_gate_label_cb, [""] + raw_gates_list(self.raw_gating))
             elif col_name == "neg_gate_label":
@@ -1151,8 +1202,9 @@ class SpectralControlsEditor(QFrame):
         # Read bulk_negative_combo directly
         if self.bulk_particle_type_combo.currentText() != 'Cells':
             self.bulk_particle_type_combo.setCurrentText('Cells')
-        preferred = self.bulk_negative_combo.currentText()
-        if not preferred or preferred == INTERNAL_NEGATIVE_SENTINEL:
+        preferred = self._chosen_cell_negative
+        if (not preferred or preferred == INTERNAL_NEGATIVE_SENTINEL
+                or self.bulk_negative_combo.findText(preferred) < 0):
             preferred = None
         self.spectral_auto_generator = SpectralAutoGenerator(self.bus, self.controller,
                                                              preferred_unstained=preferred,
@@ -1263,6 +1315,7 @@ class SpectralControlsEditor(QFrame):
     def refresh_table_and_enable(self):
         # self.model.layoutChanged.emit() # consider refreshing at this point... but it may cause crash
         self.refresh_comboboxes()
+        self._refresh_bulk_negative_combo()
         self.setEnabled(True)
         # show the selected controls' profiles (all of them when none is selected)
         QTimer.singleShot(300, self._show_selected_profiles)
@@ -1392,6 +1445,9 @@ class SpectralControlsEditor(QFrame):
         if changed_col == 'particle_type' and control.get('control_type') == SSC_CONTROL_TYPE:
             self._sync_particle_type(control)
         if changed_col == 'sample_name' and control.get('control_type') == SSC_CONTROL_TYPE:
+            # A tube chosen here is kept: Clean Controls does not replace it
+            # when it shows no clear stain (see the row's context menu).
+            control['sample_locked'] = True
             self._sync_sample(control)
         reclean = (control.get('control_type') == SSC_CONTROL_TYPE
                    and changed_col in CLEANED_RESULT_KEYS
@@ -1424,22 +1480,44 @@ class SpectralControlsEditor(QFrame):
 
     def _has_cleaned(self, control: dict) -> bool:
         """Whether the control has a cleaned result made from its current sample,
-        particle type and negative (Use Cleaned is offered only then)."""
+        particle type, negative, major channel and files (Use Cleaned is offered
+        only then)."""
         cleaned = self.controller.cleaned_events.get(control.get('label') or '')
         return (control.get('control_type') == SSC_CONTROL_TYPE and bool(cleaned)
-                and cleaned_result_matches(control, cleaned))
+                and cleaned_result_matches(control, cleaned, self.controller.experiment_dir))
 
-    def _background_flag(self, control: dict) -> str | None:
-        """Tooltip for a control whose current cleaned result shows no clear
-        stain above its unstained (SpectralCleaner background check), else None."""
+    def _warning_flag(self, control: dict) -> str | None:
+        """Tooltip for a control marked ⚠, else None: Clean Controls replaced it
+        with the reference library profile it still uses, or its current
+        cleaned result looks like an unstained sample (SpectralCleaner stain
+        check) or shows no clear stain above its unstained (SpectralCleaner
+        background check)."""
+        if (control.get('fallback_warning') and control.get('control_type') == LIBRARY_CONTROL_TYPE
+                and control.get('sample_name') == control.get('fallback_profile')):
+            return control['fallback_warning']
         if not self._has_cleaned(control):
             return None
         label = control.get('label') or ''
-        return background_check_summary(label, self.controller.cleaned_events[label].get('background_check'))
+        cleaned = self.controller.cleaned_events[label]
+        unstained = unstained_check_summary(label, cleaned.get('unstained_check'))
+        if unstained:
+            return (unstained + '. If this sample is unstained, mark it as unstained: right-click it in '
+                    'the Sample panel and choose "Mark as Unstained".')
+        return background_check_summary(label, cleaned.get('background_check'))
+
+    def _warning_colour(self, control: dict) -> QColor:
+        """Text colour of a row marked ⚠: yellow when the control looks like an
+        unstained sample, red otherwise."""
+        cleaned = self.controller.cleaned_events.get(control.get('label') or '') or {}
+        if ((cleaned.get('unstained_check') or {}).get('verdict') == 'unstained'
+                and control.get('control_type') == SSC_CONTROL_TYPE):
+            dark = QApplication.palette().color(QPalette.ColorRole.Base).value() < 128
+            return UNSTAINED_TEXT_COLOUR[dark]
+        return WARNING_TEXT_COLOUR
 
     def _invalidate_cleaned(self, control: dict) -> bool:
-        """Drop the control's cleaned result once its sample, particle type or
-        negative no longer match it. Returns whether to clean again now (Show
+        """Drop the control's cleaned result once its sample, particle type,
+        negative or major channel no longer match it. Returns whether to clean again now (Show
         AutoSpectral Cleaning and Automatically Clean ticked)."""
         label = control.get('label') or ''
         cleaned = self.controller.cleaned_events.get(label)
@@ -1447,7 +1525,7 @@ class SpectralControlsEditor(QFrame):
             return False
         del self.controller.cleaned_events[label]
         control['use_cleaned'] = None
-        logger.info(f'SpectralModelEditor: cleaned result of "{label}" invalidated — sample, particle type or negative changed')
+        logger.info(f'SpectralModelEditor: cleaned result of "{label}" invalidated — sample, particle type, negative or major channel changed')
         if self.bus:
             self.bus.cleaningResultsReady.emit()
         return self.activate_cleaning_checkbox.isChecked() and self.auto_clean_checkbox.isChecked()
@@ -1459,7 +1537,7 @@ class SpectralControlsEditor(QFrame):
         else the default cell unstained), the major channel is found again on it
         (unless locked) as auto-generate finds it, and the Pos/Neg gates are re-placed."""
         name_to_path = {name: path for path, name in self.samples['all_samples'].items()}
-        path = name_to_path.get(control.get('sample_name'))
+        path = control_tube_path(self.samples, control)
         if path is None:
             return
         particle_type = 'Beads' if is_bead_sample(self.samples, path) else 'Cells'
@@ -1518,7 +1596,7 @@ class SpectralControlsEditor(QFrame):
         if particle_type not in ('Beads', 'Cells'):
             return
         name_to_path = {name: path for path, name in self.samples['all_samples'].items()}
-        path = name_to_path.get(control.get('sample_name'))
+        path = control_tube_path(self.samples, control)
         if path and set_bead_sample(self.samples, path, particle_type == 'Beads'):
             self.bus.sampleTreeUpdated.emit()
 
@@ -1534,9 +1612,9 @@ class SpectralControlsEditor(QFrame):
         """Bead control: the unstained bead sample matching its scatter; cell control:
         the default cell unstained; else the internal negative."""
         if control.get('particle_type') == 'Cells':
-            return _find_default_unstained(self.samples) or INTERNAL_NEGATIVE_SENTINEL
-        name_to_path = {name: path for path, name in self.samples['all_samples'].items()}
-        match = match_bead_unstained(self.samples, name_to_path.get(control.get('sample_name')))
+            return default_cell_unstained(self.samples, self.controller.experiment.process) or INTERNAL_NEGATIVE_SENTINEL
+        path = control_tube_path(self.samples, control)
+        match = match_bead_unstained(self.samples, path) if path is not None else None
         return self.samples['all_samples'][match] if match else INTERNAL_NEGATIVE_SENTINEL
 
     @Slot(str)
@@ -1544,11 +1622,10 @@ class SpectralControlsEditor(QFrame):
         """Mark/Unmark as Beads in the sample tree: set the Particle Type of the
         single-stain controls made from that sample to match."""
         particle_type = 'Beads' if is_bead_sample(self.samples, path) else 'Cells'
-        name = self.samples['all_samples'].get(path)
         col = COLUMNS.index('particle_type')
         for row, control in enumerate(self.model._data):
             if (control.get('control_type') == SSC_CONTROL_TYPE
-                    and control.get('sample_name') == name
+                    and control_tube_path(self.samples, control) == path
                     and control.get('particle_type') != particle_type):
                 self.model.setData(self.model.index(row, col), particle_type)
 
@@ -1583,8 +1660,7 @@ class SpectralControlsEditor(QFrame):
         base_gate_label, base_path = resolve_base_gate(raw_gating, self.controller.experiment.process.get('base_gate_priority_order', []))
 
         # Derive gate bounds from the control sample on the new channel
-        all_samples_reverse = {v: k for k, v in self.controller.experiment.samples['all_samples'].items()}
-        sample_rel_path = all_samples_reverse.get(control.get('sample_name', ''))
+        sample_rel_path = control_tube_path(self.controller.experiment.samples, control)
         try:
             if sample_rel_path is None:
                 logger.warning(f'SpectralModelEditor: _move_pos_neg_gates: sample "{control.get("sample_name")}" not in experiment samples — using fallback bounds')
@@ -1923,10 +1999,97 @@ class SpectralControlsEditor(QFrame):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.cleaner_thread.start()
 
+    def _apply_control_replacements(self) -> None:
+        """Act on the controls Clean Controls rescued or found to show no clear stain.
+
+        A control whose spectrum the cleaner recovered by narrowing the scatter
+        gate of its tube gets that gate as a per-sample gate on the tube (shown
+        in Raw Data, where it can be edited or reverted) and the unstained
+        negative that gave the best spectrum. A control the cleaner switched to another tube of its fluorophore
+        takes that tube, its particle type, negative and major channel, and its Pos/Neg gates
+        are placed on the new tube (the cleaned result is already stored).
+        A control with no such tube becomes a library control using the
+        reference library profile for its fluorophore on this detector set,
+        the user's own stored profile before the one shipped with Honeychrome,
+        marked ⚠; its tube settings are kept to switch back to, and the
+        warning names the other tubes of its fluorophore that were tried. A control with
+        neither, or whose tube was chosen by hand, keeps its own spectrum,
+        marked ⚠ by its background check.
+        """
+        cleaner = self.spectral_cleaner
+        by_label = {c.get('label'): c for c in self.model._data}
+        narrowed = []
+        for rescue in cleaner.gate_rescues:
+            control = by_label.get(rescue['label'])
+            if control is None or control.get('control_type') != SSC_CONTROL_TYPE:
+                continue
+            control['universal_negative_name'] = rescue['universal_negative_name']
+            path = rescue['sample_key']
+            self.controller.custom_sample_gates.setdefault('raw', {}).setdefault(path, {})[rescue['gate_name']] = rescue['gate']
+            if self.controller.current_sample_path == path:
+                self.controller.apply_custom_sample_gates('raw')
+                self.controller.refresh_custom_gates_on_current_tab_for_current_sample('raw')
+            x, y = rescue['gate'].dimensions
+            narrowed.append(
+                f'  \u2022 {rescue["label"]}: "{control.get("sample_name")}" {rescue["gate_name"]} gate set to '
+                f'{x.id} {x.min:.2f}\u2013{x.max:.2f}, {y.id} {y.min:.2f}\u2013{y.max:.2f} '
+                f'({rescue["n_events"]:,} events), negative "{rescue["universal_negative_name"]}": cosine '
+                f'similarity to the reference {rescue["cosine_before"]:.3f} \u2192 {rescue["cosine_after"]:.3f}')
+        if narrowed and self.controller.warning_collector is not None:
+            self.controller.warning_collector.append(
+                'These controls gave a spectrum closer to their reference spectrum within a narrower scatter '
+                'gate, where the stain stands out most above the unstained (bright autofluorescent cells in a '
+                'broad gate can outshine a dim stain). The narrower gate was set for the control tube only, as '
+                'a per-sample gate that can be edited or reverted in Raw Data:\n' + '\n'.join(narrowed))
+        for substitution in cleaner.substitutions:
+            control = by_label.get(substitution['label'])
+            if (control is None or control.get('control_type') != SSC_CONTROL_TYPE
+                    or control.get('sample_locked')):
+                continue
+            control.update({k: v for k, v in substitution.items() if k != 'label'})
+            self._move_pos_neg_gates_to_channel(control)
+
+        replaced = []
+        for label in cleaner.unresolved:
+            control = by_label.get(label)
+            if (control is None or control.get('control_type') != SSC_CONTROL_TYPE
+                    or control.get('sample_locked')):
+                continue
+            matches = self._reference_library_matches(label)
+            chosen = (next((p for p in matches if p.origin == 'user'), None)
+                      or next((p for p in matches if p.origin == 'honeychrome'), None))
+            if chosen is None:
+                continue
+            tube = control.get('sample_name')
+            source = 'your stored' if chosen.origin == 'user' else 'the Honeychrome'
+            tried = cleaner.tried.get(label, [])
+            if tried:
+                tried_text = '; '.join(f'"{name}" ({outcome})' for name, outcome in tried)
+                others = f'the other {label} controls in this experiment were tried: {tried_text}'
+            else:
+                others = f'there is no other {label} control in this experiment'
+            control['ssc_backup'] = {k: control[k] for k in SSC_BACKUP_FIELDS if k in control}
+            control['control_type'] = LIBRARY_CONTROL_TYPE
+            sanitise_control_in_place(control)
+            control['sample_name'] = describe_profile(chosen)
+            self._select_default_library_profile(control)
+            control['fallback_profile'] = control['sample_name']
+            control['fallback_warning'] = (
+                f'{label}: "{tube}" shows no clear stain and {others}, so {source} reference '
+                f'library profile is used. Switch the Control Type back to use the tube.')
+            replaced.append(f'  \u2022 {label}: {source} profile "{chosen.display_name}" '
+                            f'in place of "{tube}"; {others}')
+        if replaced and self.controller.warning_collector is not None:
+            self.controller.warning_collector.append(
+                'No single-stain control in this experiment shows a clear stain for these '
+                'fluorophores, so a reference library profile is used instead (marked \u26a0):\n'
+                + '\n'.join(replaced))
+
     @Slot()
     def _on_clean_controls_finished(self):
-        """After SpectralCleaner.run() completes: mark controls as use_cleaned=True,
-        recalculate profiles, refresh UI."""
+        """After SpectralCleaner.run() completes: apply its control replacements,
+        mark controls as use_cleaned=True, recalculate profiles, refresh UI."""
+        self._apply_control_replacements()
         for control in self.model._data:
             label = control.get('label') or ''
             if label in self.controller.cleaned_events:
@@ -1996,10 +2159,15 @@ class SpectralControlsEditor(QFrame):
     def _show_row_context_menu(self, position):
         """Right-click menu on a control row: save its spectrum to the Reference
         Library, carrying the antigen / particle type / major channel / source
-        sample across from this tab."""
+        sample across from this tab, or delete the selected rows. Right-clicking
+        a row outside the selection selects that row alone."""
         index = self.view.indexAt(position)
         if not index.isValid():
             return
+        selection_model = self.view.selectionModel()
+        if not selection_model.isRowSelected(index.row(), index.parent()):
+            selection_model.select(index, QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect
+                                   | QtCore.QItemSelectionModel.SelectionFlag.Rows)
         row = self.proxy.mapToSource(index).row()
         control = self.model._data[row]
         profile = (self.controller.experiment.process.get('profiles') or {}).get(control.get('label'))
@@ -2010,6 +2178,16 @@ class SpectralControlsEditor(QFrame):
         if not profile:
             action.setToolTip('Generate a profile for this control first')
         action.triggered.connect(lambda: self._save_control_to_reference_library(control, profile))
+        if control.get('control_type') == SSC_CONTROL_TYPE and control.get('sample_locked'):
+            unlock = menu.addAction('Let Clean Controls Choose the Tube')
+            unlock.setToolTip('This tube was chosen by hand, so Clean Controls keeps it even when it '
+                              'shows no clear stain. Allow Clean Controls to replace it with another '
+                              'tube of the same fluorophore, or a library profile.')
+            unlock.triggered.connect(lambda: control.pop('sample_locked', None))
+        menu.addSeparator()
+        n_selected = len(selection_model.selectedRows())
+        delete = menu.addAction(f'Delete {n_selected} Selected Rows' if n_selected > 1 else 'Delete Row')
+        delete.triggered.connect(self.delete_selected_rows)
         menu.exec(self.view.viewport().mapToGlobal(position))
 
     def _save_control_to_reference_library(self, control, profile):

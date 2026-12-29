@@ -132,9 +132,15 @@ positive population sits clearly to the right of it.</p>
 <li>Dragging an axis works as on the main cytometry plots: the lower half
 changes the logicle width W, the upper half zooms the display range.</li>
 <li><b>Auto-transform (all channels)</b> estimates W for every channel from
-the selected training samples pooled: about 30,000 events of the checked
-gates in all, an equal share from each sample, read without loading the
-whole file.</li>
+the samples chosen with <b>Auto-transform from</b> (tick single samples or
+whole folders), or by default the selected training samples: about 30,000
+events of the checked gates in all, an equal share from each sample (at
+least 2,000), read without loading the whole file. The spread of the
+negative events (5th percentile below zero) is measured in each sample and
+the median over the samples is used. A sample only counts when at least 1%
+of its events are below zero, so that a channel where nearly every cell is
+positive is not set from a few outliers; a channel with no such sample keeps
+its W.</li>
 <li>Add or remove <b>biplots</b> below the histogram to look at two channels
 together; drag either axis to adjust that channel.</li>
 <li>Your adjustments are kept, and saved between sessions, until you click
@@ -463,7 +469,10 @@ thresholds, and click <b>Run Statistics</b>.</li>
 <li>Read the result tabs: volcano plots, heatmaps and tables. Right-click a
 heatmap row, a volcano point or an MFI Clusters cell to see that feature's
 value in each sample as a dot and violin plot, in a window or as a results
-tab (which the Report lists).</li>
+tab (which the Report lists). The results area is one window tall; each figure
+has a <b>Fit</b> menu (<i>Whole figure</i> by default, so it is seen whole
+without scrolling; also <i>Width</i>, <i>Height</i> or <i>Off</i> to use the
+<b>Size</b> slider), remembered per figure.</li>
 <li>Optional: <b>Composition Barplot</b> (any time), <b>Show PCA</b> and
 <b>Run Predictive Analysis</b>.</li>
 <li>Export with <b>Export Results CSV</b> or <b>Export Tables…</b>.</li>
@@ -1077,7 +1086,7 @@ back to the settings that produced it.</li>
 <p>The items reflect what is currently shown elsewhere, so click
 <b>Refresh Items</b> after changing anything on the Layout, Cluster
 Annotation or Stats tabs.</p>
-<p>Single figures exported from the tabs (<b>Export Figure</b>, the save
+<p>Single figures exported from the tabs (<b>Export Graphic</b>, the save
 button of a popped-out figure, Layout exports) go to
 <tt>Honeycluster_Reports</tt> by default, at 300 dpi (Layout exports at the
 resolution chosen in their dialog); the status bar at the bottom of the
