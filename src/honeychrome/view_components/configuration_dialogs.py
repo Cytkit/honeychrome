@@ -21,6 +21,7 @@ from honeychrome.settings import (colourmap_choice, graphics_export_formats, his
 import honeychrome.settings as settings
 from honeychrome.controller_components import experiment_paths
 from honeychrome.controller_components.job_gate import guard_while_busy
+from honeychrome.experiment_model import input_folders
 from honeychrome.view_components.busy_cursor import with_busy_cursor
 from honeychrome.view_components.help_toggle_widget import WheelBlocker
 
@@ -836,7 +837,9 @@ class ExperimentSettings(QDialog):
         self.setWindowTitle("Experiment Settings")
         self.resize(900, 700)
         self.settings = experiment.settings
+        self.experiment_type = experiment.experiment_type
         self.bus = bus
+        unmixed = self.experiment_type == 'unmixed'
 
         main_layout = QVBoxLayout(self)
 
@@ -851,20 +854,26 @@ class ExperimentSettings(QDialog):
         # --- Settings Widgets ---
         experiment_path = Path(experiment.experiment_path)
         experiment_path = experiment_path.parent / experiment_path.stem
+        self.experiment_dir = experiment_path
 
         self.raw_samples_subdirectory_lineedit = FolderSelectorLineEdit(requirement='raw', experiment_path=str(experiment_path), current_path=str(experiment_path / self.settings['raw']['raw_samples_subdirectory']))
-        form.addRow("Raw Samples Folder", self.raw_samples_subdirectory_lineedit)
+        form.addRow("Unmixed Samples Folder:" if unmixed else "Raw Samples Folder", self.raw_samples_subdirectory_lineedit)
 
         self.single_stain_controls_subdirectory_lineedit = FolderSelectorLineEdit(requirement='single_stain_controls', experiment_path=str(experiment_path), current_path=str(experiment_path / self.settings['raw']['single_stain_controls_subdirectory']))
         form.addRow("Single Stain Controls Folder:", self.single_stain_controls_subdirectory_lineedit)
+        if unmixed:
+            self.single_stain_controls_subdirectory_lineedit.setEnabled(False)
+            self.single_stain_controls_subdirectory_lineedit.setToolTip('Not used for experiments made from unmixed FCS files')
 
         self.unmixed_samples_subdirectory_lineedit = FolderSelectorLineEdit(requirement='unmixed', experiment_path=str(experiment_path), current_path=str(experiment_path / self.settings['unmixed']['unmixed_samples_subdirectory']))
-        form.addRow("Unmixed Samples Folder:", self.unmixed_samples_subdirectory_lineedit)
+        self.unmixed_samples_subdirectory_lineedit.setToolTip('Exported unmixed FCS files are saved here; reports are saved in the Reports folder')
+        form.addRow("FCS Export Folder:", self.unmixed_samples_subdirectory_lineedit)
 
         self.magnitude_ceiling_combo = QComboBox()
         self.magnitude_ceiling_combo.installEventFilter(WheelBlocker(self.magnitude_ceiling_combo))
         self.magnitude_ceiling_combo.addItems(magnitude_ceilings)
-        form.addRow("Magnitude Ceiling of Raw Channels (traditionally a large power of 2):", self.magnitude_ceiling_combo)
+        ceiling_channels = 'Channels' if unmixed else 'Raw Channels'
+        form.addRow(f"Magnitude Ceiling of {ceiling_channels} (traditionally a large power of 2):", self.magnitude_ceiling_combo)
 
 
         scroll.setWidget(container)
@@ -908,6 +917,11 @@ class ExperimentSettings(QDialog):
         self.settings['unmixed']['magnitude_ceiling'] = magnitude_ceiling_choice
 
     def handle_accept(self):
+        if self._export_folder_is_scanned():
+            QMessageBox.warning(self, 'FCS Export Folder',
+                                'The FCS export folder cannot be a samples folder or a folder inside one: '
+                                'Honeychrome would read the exported files as new samples.')
+            return
         self.save_settings()
         if self.bus:
             self.bus.sampleTreeUpdated.emit()
@@ -918,9 +932,16 @@ class ExperimentSettings(QDialog):
             # self.bus.axesReset.emit([self.settings['raw']['event_channels_pnn'][index] for index in self.settings['raw']['scatter_channel_ids']])
         self.accept()
 
+    def _export_folder_is_scanned(self):
+        """True when exported files would land in a folder that is scanned for samples."""
+        export_folder = (self.experiment_dir / self.unmixed_samples_subdirectory_lineedit.text()).resolve()
+        scanned = (self.raw_samples_subdirectory_lineedit, self.single_stain_controls_subdirectory_lineedit)
+        return any(export_folder.is_relative_to((self.experiment_dir / field.text()).resolve()) for field in scanned)
+
     def reset_to_defaults(self):
-        self.raw_samples_subdirectory_lineedit.setText(raw_settings['raw_samples_subdirectory'])
-        self.single_stain_controls_subdirectory_lineedit.setText(raw_settings['single_stain_controls_subdirectory'])
+        folders = input_folders(self.experiment_type)
+        self.raw_samples_subdirectory_lineedit.setText(folders['raw_samples_subdirectory'])
+        self.single_stain_controls_subdirectory_lineedit.setText(folders['single_stain_controls_subdirectory'])
         self.unmixed_samples_subdirectory_lineedit.setText(unmixed_settings['unmixed_samples_subdirectory'])
 
         index = magnitude_ceilings_int.index(raw_settings['magnitude_ceiling'])

@@ -1,0 +1,924 @@
+{
+  "settings": {
+    "raw": {
+      "raw_samples_subdirectory": "Raw",
+      "single_stain_controls_subdirectory": "Raw/Single stain controls",
+      "area_channels": [
+        "FSC",
+        "SSC",
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5",
+        "D6",
+        "D7",
+        "D8",
+        "D9",
+        "D10",
+        "D11",
+        "D12"
+      ],
+      "height_channels": [],
+      "width_channels": [],
+      "scatter_channels": [
+        "FSC",
+        "SSC"
+      ],
+      "fluorescence_channels": [
+        "D11",
+        "D2",
+        "D5",
+        "D3",
+        "D1",
+        "D10",
+        "D7",
+        "D8",
+        "D6",
+        "D9",
+        "D4",
+        "D12"
+      ],
+      "event_channels_pnn": [
+        "Time",
+        "FSC-A",
+        "SSC-A",
+        "D1-A",
+        "D2-A",
+        "D3-A",
+        "D4-A",
+        "D5-A",
+        "D6-A",
+        "D7-A",
+        "D8-A",
+        "D9-A",
+        "D10-A",
+        "D11-A",
+        "D12-A"
+      ],
+      "width_ceiling": 50000,
+      "magnitude_ceiling": 262144.0,
+      "default_ceiling": 60,
+      "time_channel_id": 0,
+      "event_id_channel_id": null,
+      "scatter_channel_ids": [
+        1,
+        2
+      ],
+      "n_scatter_channels": 2,
+      "fluorescence_channel_ids": [
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14
+      ],
+      "n_fluorophore_channels": 12,
+      "cytometer": "Synthetic",
+      "cytometer_db_col": null,
+      "whitelisted_pnn": [
+        "Time",
+        "FSC-A",
+        "SSC-A",
+        "D1-A",
+        "D2-A",
+        "D3-A",
+        "D4-A",
+        "D5-A",
+        "D6-A",
+        "D7-A",
+        "D8-A",
+        "D9-A",
+        "D10-A",
+        "D11-A",
+        "D12-A"
+      ],
+      "channel_pnr": [
+        100.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0,
+        262144.0
+      ],
+      "scatter_display_ceiling": {}
+    },
+    "unmixed": {
+      "unmixed_samples_subdirectory": "Unmixed",
+      "area_channels": [
+        "FSC",
+        "SSC"
+      ],
+      "height_channels": [],
+      "width_channels": [],
+      "scatter_channels": [
+        "FSC-A",
+        "SSC-A"
+      ],
+      "fluorescence_channels": [
+        "F1",
+        "F2",
+        "F3"
+      ],
+      "event_channels_pnn": [
+        "Time",
+        "event_id",
+        "FSC-A",
+        "SSC-A",
+        "F1",
+        "F2",
+        "F3",
+        "AF Abundance",
+        "AF Index"
+      ],
+      "width_ceiling": 50000,
+      "magnitude_ceiling": 262144.0,
+      "time_channel_id": 0,
+      "event_id_channel_id": 1,
+      "scatter_channel_ids": [
+        2,
+        3
+      ],
+      "n_scatter_channels": 2,
+      "fluorescence_channel_ids": [
+        4,
+        5,
+        6
+      ],
+      "n_fluorophore_channels": 3,
+      "default_ceiling": 60,
+      "af_channel_ids": [
+        7,
+        8
+      ]
+    },
+    "unmixing_method": "OLS",
+    "auto_clean_controls": true
+  },
+  "samples": {
+    "single_stain_controls": [],
+    "all_samples": {
+      "Raw/af_sample.fcs": "af_sample",
+      "Raw/plain_sample.fcs": "plain_sample"
+    },
+    "all_sample_nevents": {
+      "Raw/af_sample.fcs": 1000,
+      "Raw/plain_sample.fcs": 1000
+    },
+    "sample_af_profiles": {
+      "Raw/af_sample.fcs": [
+        "AF profile"
+      ]
+    },
+    "unstained_samples": [],
+    "bead_samples": [],
+    "bead_checked_samples": [],
+    "bead_scatter_scores": {},
+    "bead_scatter_centres": {}
+  },
+  "process": {
+    "base_gate_priority_order": [
+      "Singlets",
+      "Cells",
+      "root"
+    ],
+    "fluorescence_channel_filter": "area_only",
+    "spectral_model": [
+      {
+        "label": "F1",
+        "antigen": "CD1",
+        "gate_channel": "D3-A",
+        "control_type": "Single Stained Spectral Control",
+        "particle_type": "Cells"
+      },
+      {
+        "label": "F2",
+        "antigen": "CD2",
+        "gate_channel": "D7-A",
+        "control_type": "Single Stained Spectral Control",
+        "particle_type": "Cells"
+      },
+      {
+        "label": "F3",
+        "antigen": "CD3",
+        "gate_channel": "D11-A",
+        "control_type": "Single Stained Spectral Control",
+        "particle_type": "Cells"
+      }
+    ],
+    "profiles": {
+      "F1": [
+        0.41111229050718745,
+        0.8007374029168081,
+        1.0,
+        0.8007374029168081,
+        0.41111229050718745,
+        0.1353352832366127,
+        0.028565500784550377,
+        0.003865920139472804,
+        0.00033546262790251185,
+        1.8664469113520537e-05,
+        6.658361469857315e-07,
+        1.522997974471263e-08
+      ],
+      "F2": [
+        0.00033546262790251185,
+        0.003865920139472804,
+        0.028565500784550377,
+        0.1353352832366127,
+        0.41111229050718745,
+        0.8007374029168081,
+        1.0,
+        0.8007374029168081,
+        0.41111229050718745,
+        0.1353352832366127,
+        0.028565500784550377,
+        0.003865920139472804
+      ],
+      "F3": [
+        2.2336314362031582e-10,
+        1.522997974471263e-08,
+        6.658361469857315e-07,
+        1.8664469113520537e-05,
+        0.00033546262790251185,
+        0.003865920139472804,
+        0.028565500784550377,
+        0.1353352832366127,
+        0.41111229050718745,
+        0.8007374029168081,
+        1.0,
+        0.8007374029168081
+      ]
+    },
+    "negative_type": "unstained",
+    "condition_number": 1.2864100275395964,
+    "similarity_matrix": [
+      [
+        1.0,
+        0.21129420113150094,
+        0.0008224397302151405
+      ],
+      [
+        0.21129420113150094,
+        1.0,
+        0.23936701819542827
+      ],
+      [
+        0.0008224397302151405,
+        0.23936701819542827,
+        1.0
+      ]
+    ],
+    "hotspot_matrix": [
+      [
+        1.024507998360959,
+        0.4848073395606742,
+        0.2353659623999399
+      ],
+      [
+        0.4848073395606742,
+        1.0551827010467445,
+        0.5160624521267075
+      ],
+      [
+        0.23536596239993993,
+        0.5160624521267076,
+        1.0313596716330968
+      ]
+    ],
+    "unmixing_matrix": [
+      [
+        0.16048535605209163,
+        0.3123642807601365,
+        0.38848120024392946,
+        0.3034221911472772,
+        0.13254907564395493,
+        -0.001580091536032464,
+        -0.05652207648927325,
+        -0.05132801096247432,
+        -0.022888602414079313,
+        0.0004307538638583964,
+        0.010082118278945609,
+        0.00936578661705141
+      ],
+      [
+        -0.027828981093761026,
+        -0.05291877175727611,
+        -0.056594999594934435,
+        -0.0003458103165063023,
+        0.1364154190382889,
+        0.3107270316879374,
+        0.3958795042802638,
+        0.31011766971160604,
+        0.1345114638218731,
+        -0.004057150673312841,
+        -0.061230007753800456,
+        -0.05663019855351574
+      ],
+      [
+        0.004919184376726246,
+        0.009347868453298538,
+        0.009949735204501441,
+        -0.00019601251416400436,
+        -0.02478487094842839,
+        -0.05493293680330632,
+        -0.06037014567859891,
+        -0.0015632089710767992,
+        0.14196916959184225,
+        0.32485417510669096,
+        0.41589748637221535,
+        0.33440562669588164
+      ]
+    ],
+    "spillover": [
+      [
+        1.0,
+        0.05,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.05
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "af_profiles": {
+      "AF profile": {
+        "spectra": [
+          [
+            0.8824969025845955,
+            0.9692332344763441,
+            1.0,
+            0.9692332344763441,
+            0.8824969025845955,
+            0.7548396019890073,
+            0.6065306597126334,
+            0.45783336177161427,
+            0.32465246735834974,
+            0.2162651668298873,
+            0.1353352832366127,
+            0.07955950871822769
+          ],
+          [
+            0.7261490370736908,
+            0.835270211411272,
+            0.9231163463866358,
+            0.9801986733067553,
+            1.0,
+            0.9801986733067553,
+            0.9231163463866358,
+            0.835270211411272,
+            0.7261490370736908,
+            0.6065306597126334,
+            0.4867522559599717,
+            0.37531109885139957
+          ],
+          [
+            0.23006629899380912,
+            0.360447788597821,
+            0.5204501210207021,
+            0.6925693242051978,
+            0.8493658165683124,
+            0.9600054412854777,
+            1.0,
+            0.9600054412854777,
+            0.8493658165683124,
+            0.6925693242051978,
+            0.5204501210207021,
+            0.360447788597821
+          ],
+          [
+            0.8989670691281666,
+            0.953765659060199,
+            0.9882354306130865,
+            1.0,
+            0.9882354306130865,
+            0.953765659060199,
+            0.8989670691281666,
+            0.8274975665783691,
+            0.7438930621376464,
+            0.6530931549698421,
+            0.5599646306480001,
+            0.46888560648317157
+          ]
+        ]
+      }
+    },
+    "cleaned_meta": {},
+    "unmixing_method": "OLS",
+    "unmixing_weights": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "autospectral_variants_data": {}
+  },
+  "cytometry": {
+    "raw_gating": "<gating:Gating-ML xmlns:gating=\"http://www.isac-net.org/std/Gating-ML/v2.0/gating\" xmlns:data-type=\"http://www.isac-net.org/std/Gating-ML/v2.0/datatypes\" xmlns:transforms=\"http://www.isac-net.org/std/Gating-ML/v2.0/transformations\">\n  <transforms:transformation transforms:id=\"FSC-A\">\n    <transforms:flin transforms:T=\"262144.0\" transforms:A=\"100.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"SSC-A\">\n    <transforms:flin transforms:T=\"262144.0\" transforms:A=\"100.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D1-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D2-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D3-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D4-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D5-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D6-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D7-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D8-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D9-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D10-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D11-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"D12-A\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <gating:RectangleGate gating:id=\"Cells\">\n    <gating:dimension gating:compensation-ref=\"uncompensated\" gating:transformation-ref=\"FSC-A\" gating:min=\"0.2\" gating:max=\"0.8\">\n      <data-type:fcs-dimension data-type:name=\"FSC-A\"/>\n    </gating:dimension>\n    <gating:dimension gating:compensation-ref=\"uncompensated\" gating:transformation-ref=\"SSC-A\" gating:min=\"0.2\" gating:max=\"0.8\">\n      <data-type:fcs-dimension data-type:name=\"SSC-A\"/>\n    </gating:dimension>\n  </gating:RectangleGate>\n</gating:Gating-ML>\n",
+    "raw_transforms": {
+      "ribbon": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "Time": {
+        "scale_t": 60,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": "default",
+        "limits": [
+          0,
+          100
+        ]
+      },
+      "FSC-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 0,
+        "limits": [
+          0,
+          1.0
+        ]
+      },
+      "SSC-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 0,
+        "limits": [
+          0,
+          1.0
+        ]
+      },
+      "D1-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D2-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D3-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D4-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D5-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D6-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D7-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D8-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D9-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D10-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D11-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "D12-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      }
+    },
+    "raw_plots": [
+      {
+        "type": "hist1d",
+        "channel_x": "Time",
+        "source_gate": "root",
+        "child_gates": []
+      },
+      {
+        "type": "hist2d",
+        "channel_x": "FSC-A",
+        "channel_y": "SSC-A",
+        "source_gate": "root",
+        "child_gates": [
+          "Cells"
+        ]
+      },
+      {
+        "type": "ribbon",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D1-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D2-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D3-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D4-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D5-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D6-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D7-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D8-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D9-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D10-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D11-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "D12-A",
+        "source_gate": "Cells",
+        "child_gates": []
+      }
+    ],
+    "gating": "<gating:Gating-ML xmlns:gating=\"http://www.isac-net.org/std/Gating-ML/v2.0/gating\" xmlns:data-type=\"http://www.isac-net.org/std/Gating-ML/v2.0/datatypes\" xmlns:transforms=\"http://www.isac-net.org/std/Gating-ML/v2.0/transformations\">\n  <transforms:transformation transforms:id=\"FSC-A\">\n    <transforms:flin transforms:T=\"262144.0\" transforms:A=\"100.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"SSC-A\">\n    <transforms:flin transforms:T=\"262144.0\" transforms:A=\"100.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"F1\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"F2\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"F3\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"AF Abundance\">\n    <transforms:logicle transforms:T=\"262144.0\" transforms:W=\"0.5\" transforms:M=\"4.5\" transforms:A=\"0.0\"/>\n  </transforms:transformation>\n  <transforms:transformation transforms:id=\"AF Index\">\n    <transforms:flin transforms:T=\"4\" transforms:A=\"0\"/>\n  </transforms:transformation>\n  <gating:RectangleGate gating:id=\"Cells\">\n    <gating:dimension gating:compensation-ref=\"uncompensated\" gating:transformation-ref=\"FSC-A\" gating:min=\"0.2\" gating:max=\"0.8\">\n      <data-type:fcs-dimension data-type:name=\"FSC-A\"/>\n    </gating:dimension>\n    <gating:dimension gating:compensation-ref=\"uncompensated\" gating:transformation-ref=\"SSC-A\" gating:min=\"0.2\" gating:max=\"0.8\">\n      <data-type:fcs-dimension data-type:name=\"SSC-A\"/>\n    </gating:dimension>\n  </gating:RectangleGate>\n  <gating:RectangleGate gating:id=\"F1+\" gating:parent_id=\"Cells\">\n    <gating:dimension gating:compensation-ref=\"uncompensated\" gating:transformation-ref=\"F1\" gating:min=\"0.5\" gating:max=\"1.0\">\n      <data-type:fcs-dimension data-type:name=\"F1\"/>\n    </gating:dimension>\n  </gating:RectangleGate>\n  <gating:RectangleGate gating:id=\"F2+ F3+\" gating:parent_id=\"Cells\">\n    <gating:dimension gating:compensation-ref=\"uncompensated\" gating:transformation-ref=\"F2\" gating:min=\"0.5\" gating:max=\"1.0\">\n      <data-type:fcs-dimension data-type:name=\"F2\"/>\n    </gating:dimension>\n    <gating:dimension gating:compensation-ref=\"uncompensated\" gating:transformation-ref=\"F3\" gating:min=\"0.5\" gating:max=\"1.0\">\n      <data-type:fcs-dimension data-type:name=\"F3\"/>\n    </gating:dimension>\n  </gating:RectangleGate>\n</gating:Gating-ML>\n",
+    "transforms": {
+      "ribbon": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "Time": {
+        "scale_t": 60,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": "default",
+        "limits": [
+          0,
+          100
+        ]
+      },
+      "event_id": {
+        "scale_t": 60,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": "default",
+        "limits": [
+          0,
+          100
+        ]
+      },
+      "FSC-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 0,
+        "limits": [
+          0,
+          1.0
+        ]
+      },
+      "SSC-A": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 0,
+        "limits": [
+          0,
+          1.0
+        ]
+      },
+      "F1": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "F2": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "F3": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "AF Abundance": {
+        "scale_t": 262144.0,
+        "linear_a": 100,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 1,
+        "limits": [
+          0,
+          1
+        ]
+      },
+      "AF Index": {
+        "scale_t": 4,
+        "linear_a": 0,
+        "logicle_w": 0.5,
+        "logicle_m": 4.5,
+        "logicle_a": 0,
+        "log_m": 6,
+        "id": 0,
+        "limits": [
+          0,
+          1
+        ]
+      }
+    },
+    "plots": [
+      {
+        "type": "hist1d",
+        "channel_x": "Time",
+        "source_gate": "root",
+        "child_gates": []
+      },
+      {
+        "type": "hist2d",
+        "channel_x": "FSC-A",
+        "channel_y": "SSC-A",
+        "source_gate": "root",
+        "child_gates": [
+          "Cells"
+        ]
+      },
+      {
+        "type": "hist1d",
+        "channel_x": "F1",
+        "source_gate": "Cells",
+        "child_gates": [
+          "F1+"
+        ]
+      },
+      {
+        "type": "hist2d",
+        "channel_x": "F2",
+        "channel_y": "F3",
+        "source_gate": "Cells",
+        "child_gates": [
+          "F2+ F3+"
+        ]
+      }
+    ],
+    "raw_custom_sample_gates": {},
+    "unmixed_custom_sample_gates": {}
+  },
+  "statistics": [],
+  "experiment_id": "6c4a342be02244dc861bfa8519d14dd2"
+}

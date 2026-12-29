@@ -429,7 +429,8 @@ class NxNGrid(QFrame):
                         histograms = self.controller.data_for_cytometry_plots_process['histograms']
                         if not histograms:
                             dummy_hist = np.zeros((settings.tile_size_nxn_grid_retrieved, settings.tile_size_nxn_grid_retrieved))
-                            histograms += [dummy_hist for plot in plots]
+                            # not stored: the controller would take them for calculated histograms
+                            histograms = [dummy_hist for plot in plots]
 
                         # build data arrays
                         # vertical headers are the unmixed filtered set

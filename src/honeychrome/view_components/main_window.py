@@ -81,6 +81,7 @@ class MainWindow(QMainWindow):
         self.destroyed.connect(lambda: self.controller.save_experiment())
 
         ##### build menus/buttons/widgets
+        unmixed = self.controller.experiment.experiment_type == 'unmixed'
         # left splitter
         self.sample_tree = SampleWidget(bus, parent=self, controller=self.controller)
         self.acquisition_widget = AcquisitionWidget(bus, parent=self)
@@ -114,7 +115,13 @@ class MainWindow(QMainWindow):
         self.cytometry_grid_unmixed = CytometryGridWidget(bus, parent=self, mode='unmixed', gating_tree=self.gating_tree_unmixed)
         self.tip_unmixed = QWidget()
         container_layout = QVBoxLayout(self.tip_unmixed)
-        container_layout.addWidget(QLabel('Unmixed data requires a spectral model.\nTo see unmixed data, first define the spectral controls (spectral process tab) and calculate the unmixing matrix.'))
+        if unmixed:
+            tip = ('This experiment analyses FCS files that are already unmixed.\n'
+                   'Put them in the Unmixed folder of the experiment, then use File > Import FCS Files.')
+        else:
+            tip = ('Unmixed data requires a spectral model.\nTo see unmixed data, first define the spectral controls '
+                   '(spectral process tab) and calculate the unmixing matrix.')
+        container_layout.addWidget(QLabel(tip))
         container_layout.addStretch(100)
         self.cytometry_toolbar_unmixed = CytometryToolbar(bus, parent=self.cytometry_grid_unmixed)
         self.cytometry_grid_unmixed.set_toolbar(self.cytometry_toolbar_unmixed)
@@ -363,6 +370,15 @@ class MainWindow(QMainWindow):
         self.process_layout.addStretch()
         self.process_tab.setLayout(self.process_layout)
         self.tabs.addTab(scroll_area, "Spectral Process")
+        if unmixed:
+            # files unmixed elsewhere only need their compensation fine-tuned;
+            # a hidden holder, as the heatmaps show themselves whenever they are refreshed
+            self._spectral_model_holder = QWidget(self)
+            self._spectral_model_holder.hide()
+            for part in (self.help_spectral_process, self.spectral_controls_editor, self.profiles_viewer,
+                         self.cleaning_section, self.similarity_viewer, self.hotspot_viewer, self.unmixing_viewer):
+                self.process_layout.removeWidget(part)
+                part.setParent(self._spectral_model_holder)
 
         # --- AutoSpectral tab ---
         self.autospectral_widget = AutoSpectralTab(bus, controller, parent=self)
@@ -373,6 +389,11 @@ class MainWindow(QMainWindow):
         autospectral_tab_widget.setLayout(autospectral_tab_layout)
         autospectral_tab_layout.addWidget(self.autospectral_widget)
         self.tabs.addTab(autospectral_tab_widget, AUTOSPECTRAL_TAB_NAME)
+        if unmixed:
+            # not used for experiments made from unmixed FCS files
+            for tab in (self.raw_tab, autospectral_tab_widget):
+                self.tabs.setTabVisible(self.tabs.indexOf(tab), False)
+            self.tabs.setTabEnabled(self.tabs.indexOf(autospectral_tab_widget), False)
 
         # --- Unmixed ---
         self.unmixed_tab = QWidget()
@@ -623,7 +644,7 @@ class MainWindow(QMainWindow):
         if not self.autospectral_widget.show_page(name):
             return
         index = self.tabs.indexOf(self.autospectral_widget.parentWidget())
-        if index >= 0:
+        if index >= 0 and self.tabs.isTabEnabled(index):
             self.tabs.setCurrentIndex(index)
 
     @Slot(bool)

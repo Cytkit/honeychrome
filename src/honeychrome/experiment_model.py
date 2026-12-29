@@ -43,8 +43,10 @@ import warnings
 import os
 import uuid
 from flowio import FlowData
+from packaging.version import InvalidVersion, Version
 from typing import Optional
 
+from honeychrome import __version__
 from honeychrome.controller_components.functions import generate_transformations, assign_default_transforms
 from honeychrome.controller_components.gml_functions_mod_from_flowkit import to_gml
 from honeychrome.controller_components.particle_type import update_bead_samples, control_tube_path
@@ -94,6 +96,65 @@ class ExperimentFileError(ValueError):
     """An experiment file that cannot be read as an experiment; the message is for the user."""
 
 
+def input_folders(experiment_type):
+    """Default samples and single-stain controls folders of an experiment of *experiment_type*."""
+    if experiment_type == 'unmixed':
+        # Unmixed/ holds the input files; exports go to Export/Unmixed
+        return {'raw_samples_subdirectory': 'Unmixed', 'single_stain_controls_subdirectory': 'Unmixed/Single stain controls'}
+    return {key: settings_default['raw'][key] for key in ('raw_samples_subdirectory', 'single_stain_controls_subdirectory')}
+
+
+def _is_link(path):
+    return path.is_symlink() or os.path.isjunction(path)
+
+
+def _discard_folder(folder, kept):
+    for entry in folder.iterdir():
+        if _is_link(entry):
+            # only the link goes, never the folder it points to
+            entry.unlink() if entry.is_symlink() else os.rmdir(entry)
+        elif entry.is_dir():
+            _discard_folder(entry, kept)
+        else:
+            kept.append(entry)
+    if not any(folder.iterdir()):
+        folder.rmdir()
+
+
+def discard_new_experiment(experiment_path):
+    """Delete a new experiment that was never opened: its .kit file, links to data folders and empty folders.
+
+    Files in the experiment folder, such as FCS files the user moved there, are kept and returned.
+    """
+    kit = Path(experiment_path).with_suffix('.kit')
+    experiment_dir = kit.parent / kit.stem
+    kit.unlink(missing_ok=True)
+    kept = []
+    if experiment_dir.is_dir() and not _is_link(experiment_dir):
+        _discard_folder(experiment_dir, kept)
+    return sorted(kept)
+
+
+def _add_experiment_type(file_data):
+    file_data['settings'].setdefault('experiment_type', 'raw')
+
+
+# (first Honeychrome version that saves the new format, upgrade for files saved before it).
+# An upgrade may run again on an upgraded file, as releases before 1.1 drop 'version' when they save.
+_UPGRADES = [
+    ('1.1.0', _add_experiment_type),
+]
+
+
+def _saved_version(file_data, experiment_path):
+    """The Honeychrome version that saved *file_data*; 0 when the file is from before versions were saved."""
+    try:
+        return Version(str(file_data.get('version') or '0'))
+    except InvalidVersion:
+        logger.warning(f'{experiment_path}: version {file_data.get("version")!r} not understood, read as 0')
+        return Version('0')
+
+
 class ExperimentModel:
     def __init__(self):
         ### experiment_path is file path and data directory (minus extension) ###
@@ -112,10 +173,17 @@ class ExperimentModel:
         # True for an experiment saved before ids existed: its plugin state
         # may still be in QSettings, to be moved to the folder once.
         self.legacy_plugin_state: bool = False
+        # The version that saved the experiment when it is newer than this one, else None.
+        self.saved_by_newer_version: Optional[str] = None
 
         self.progress_indicator = 0
 
-    def create(self, experiment_path):
+    @property
+    def experiment_type(self) -> str:
+        """'raw' (from raw detector data) or 'unmixed' (from already-unmixed files)."""
+        return self.settings.get('experiment_type', 'raw')
+
+    def create(self, experiment_path, experiment_type='raw'):
         self.experiment_path = str(experiment_path)
         ### copy defaults from experiment settings ###
         self.settings = deepcopy(settings_default)
@@ -124,6 +192,8 @@ class ExperimentModel:
         self.cytometry = deepcopy(cytometry_default)
         self.statistics = []
         self.new_identity()
+        self.settings['experiment_type'] = experiment_type
+        self.settings['raw'].update(input_folders(experiment_type))
 
         ### set up default raw gating, raw transforms, raw plots ---- check that this corresponds with default channels
         self.cytometry['raw_transforms'] = assign_default_transforms(self.settings['raw'])
@@ -199,6 +269,12 @@ class ExperimentModel:
                 f'downloading.') from e
         self.experiment_path = str(experiment_path)
 
+        saved_version = _saved_version(file_data, experiment_path)
+        for introduced_in, upgrade in _UPGRADES:
+            if saved_version < Version(introduced_in):
+                upgrade(file_data)
+        self.saved_by_newer_version = str(saved_version) if saved_version > Version(__version__) else None
+
         self.settings = file_data['settings']
         self.samples = file_data['samples']
         self.process = file_data['process']
@@ -231,6 +307,7 @@ class ExperimentModel:
         if self.experiment_path is None:
             raise ValueError("No file path set for saving")
         file_data = {
+            'version': __version__,
             'settings':self.settings,
             'samples':self.samples,
             'process':self.process,

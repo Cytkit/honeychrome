@@ -41,6 +41,7 @@ Cytometry panel is grid, each plot widget occupies one tile.
 Create list of icps, all share underlying data, so updated simultaneously. Icps have axes and rois. Icps can update gating and axes
 '''
 import os
+import logging
 import warnings
 from pathlib import Path
 
@@ -54,14 +55,15 @@ from honeychrome.view_components.busy_cursor import with_busy_cursor
 from honeychrome.view_components.event_bus import EventBus
 from honeychrome.view_components.splash_dialog import SplashScreen
 from honeychrome.view_components.main_window import MainWindow
+from honeychrome.view_components.import_fcs_files_widget import ImportFCSFilesWidget
 from honeychrome.controller_components.functions import add_recent_file
 from honeychrome.settings import experiments_folder, file_extension
-from honeychrome.view_components.new_file_dialog import NewFileDialog
+from honeychrome.view_components.new_file_dialog import NewExperimentDialog, NewFileDialog, new_experiment_file_problem
 from honeychrome import __version__
 
 import pyqtgraph as pg
 from shiboken6 import isValid
-from honeychrome.experiment_model import ExperimentFileError
+from honeychrome.experiment_model import ExperimentFileError, discard_new_experiment
 
 base_directory = str(Path.home() / experiments_folder)
 
@@ -74,6 +76,8 @@ def resource_path(relative_path):
         base_path = os.path.abspath(".")
 
     return os.path.join(base_path, relative_path)
+
+logger = logging.getLogger(__name__)
 
 logo_icon = resource_path(str(Path(__file__).resolve().parent / 'view_components' / 'assets' / 'cytkit_web_logo.ico'))
 
@@ -221,16 +225,23 @@ class View(QObject):
         self.load_main_window_with_experiment_and_template(self.controller.experiment.experiment_path)
 
     @Slot(str)
-    def load_main_window_with_experiment_and_template(self, experiment_file, new=False, template_path=None):
+    def load_main_window_with_experiment_and_template(self, experiment_file, new=False, template_path=None,
+                                                      experiment_type='raw'):
         if self._reload_refused():
-            return
+            return False
         try:
             self.current_window.blockSignals(True)
 
             if new:
-                self.controller.new_experiment(experiment_file, template_path=template_path)
+                self.controller.new_experiment(experiment_file, template_path=template_path,
+                                               experiment_type=experiment_type)
             else:
                 self.controller.load_experiment(experiment_file)
+            process = self.controller.experiment.process
+            unmixed = self.controller.experiment.experiment_type == 'unmixed'
+            if unmixed and process['spectral_model'] and not process['unmixing_matrix']:
+                # just imported: unmix with the channel assignment the import made, before the window is built
+                self.controller.refresh_spectral_process()
 
             # The new window takes the size, screen and maximised/full-screen state of the
             # one it replaces (saved now, since that window saves its state only on closing).
@@ -242,8 +253,16 @@ class View(QObject):
                 QTimer.singleShot(0, self.bus.cleaningResultsReady.emit)
             self.current_window.close() #used to crash on this line complaining Internal C++ object (MainWindow) already deleted, cytometry_grid_widget.py line 245, in init_grid, 'NoneType' object is not subscriptable
 
+            if unmixed:
+                # before the plots are made: plots made on a visible tab and laid out once it is hidden stay hidden
+                self.main_window.tabs.blockSignals(True)
+                self.main_window.tabs.setCurrentWidget(self.main_window.unmixed_tab)
+                self.main_window.tabs.blockSignals(False)
             self.init_plot_grids_and_gating_trees()
-            self.controller.set_mode('Raw Data')
+            if unmixed:
+                self.controller.set_mode('Unmixed Data')
+            else:
+                self.controller.set_mode('Raw Data')
             self.current_window = self.main_window
 
             self.bus.setMainWindowTitle.emit(str(self.controller.experiment_dir))
@@ -253,12 +272,14 @@ class View(QObject):
                 status = 'Experiment ready.'
             self.bus.statusMessage.emit(status)
             # QTimer.singleShot(0, lambda: self.bus.statusMessage.emit(f'Failed to load sample.'))
+            return True
 
         except (FileNotFoundError, ExperimentFileError) as e:
             warnings.warn(f'{e}')
             self.current_window.blockSignals(False)
             if self.bus:
                 self.bus.warningMessage.emit(f'{e}')
+            return False
 
 
     @Slot(str)
@@ -342,19 +363,21 @@ class View(QObject):
         box.open()
 
     @Slot(str)
-    def warning_message(self, message, deferrals=0):
+    def warning_message(self, message, deferrals=0, parent=None):
         # A blocking dialog runs its own event loop; a busy-cursor job started from
         # that loop (e.g. by a signal queued just before the warning) makes the
         # dialog drop behind the main window when the job ends. So the warning
         # waits until a running job has finished (for at most about 10 s), and is
         # then opened window-modal without blocking, attached to the main window
-        # (a sheet on macOS), where later jobs cannot hide it.
+        # (a sheet on macOS), where later jobs cannot hide it. *parent* is a dialog
+        # open over the main window, or before there is one.
         if QApplication.overrideCursor() is not None and deferrals < 100:
-            QTimer.singleShot(100, lambda: self.warning_message(message, deferrals + 1))
+            QTimer.singleShot(100, lambda: self.warning_message(message, deferrals + 1, parent))
             return
-        box = self._scrolling_warning_box(f"{message}")
+        parent = parent or self.main_window
+        box = self._scrolling_warning_box(f"{message}", parent)
         if box is None:
-            box = QMessageBox(QMessageBox.Warning, "Warning", f"{message}", QMessageBox.Ok, self.main_window)
+            box = QMessageBox(QMessageBox.Warning, "Warning", f"{message}", QMessageBox.Ok, parent)
         box.setAttribute(Qt.WA_DeleteOnClose)
         box.setWindowModality(Qt.WindowModal)
         box.open()
@@ -362,7 +385,7 @@ class View(QObject):
     WARNING_TEXT_WIDTH = 520         # px; width the warning text is wrapped to
     WARNING_TEXT_MAX_HEIGHT = 360    # px; about one full warning (~22 lines); longer text scrolls
 
-    def _scrolling_warning_box(self, message: str):
+    def _scrolling_warning_box(self, message: str, parent):
         """A warning dialog whose text scrolls, for messages taller than
         WARNING_TEXT_MAX_HEIGHT when wrapped to WARNING_TEXT_WIDTH (typically several
         warnings combined after a run); None when the message fits a plain message box."""
@@ -374,7 +397,7 @@ class View(QObject):
             label.deleteLater()
             return None
 
-        dialog = QDialog(self.main_window)
+        dialog = QDialog(parent)
         dialog.setWindowTitle("Warning")
 
         scroll = QScrollArea()
@@ -405,13 +428,55 @@ class View(QObject):
     def new_experiment(self):
         if self._reload_refused():
             return
-        # Modal: the experiment is loaded only after the native save panel has
-        # fully closed, because loading closes the window that owns the dialog.
-        new_file_dialog = NewFileDialog(self.current_window)
-        if new_file_dialog.exec() == QFileDialog.Accepted:
+        start = NewExperimentDialog(self.current_window)
+        if start.exec() != QDialog.Accepted:
+            return
+        while True:
+            # Modal: the experiment is loaded only after the native save panel has
+            # fully closed, because loading closes the window that owns the dialog.
+            new_file_dialog = NewFileDialog(self.current_window)
+            if new_file_dialog.exec() != QFileDialog.Accepted:
+                return
             file = Path(new_file_dialog.selectedFiles()[0]).with_suffix('.kit')
+            problem = new_experiment_file_problem(file)
+            if problem is None:
+                break
+            QMessageBox.warning(self.current_window, 'New Experiment', problem)
+        if start.import_files:
+            self._new_experiment_from_files(file, start.experiment_type)
+        else:
             add_recent_file(file)
-            self.load_main_window_with_experiment_and_template(file, new=True)
+            self.load_main_window_with_experiment_and_template(file, new=True, experiment_type=start.experiment_type)
+
+    def _new_experiment_from_files(self, file, experiment_type):
+        """Import FCS files into a new experiment, then open it; cancelling the import discards it."""
+        try:
+            experiment = self.controller.prepare_experiment(file, experiment_type)
+        except OSError as e:
+            logger.exception(f'View: cannot create {file}')
+            QMessageBox.warning(self.current_window, 'New Experiment', f'Cannot create the experiment:\n{e}')
+            return
+        dialog = ImportFCSFilesWidget(self.current_window, self.bus, self.controller, new_experiment=experiment)
+        dialog.refused.connect(lambda text: self.warning_message(text, parent=dialog))
+        if dialog.exec() != QDialog.Accepted:
+            self._discard_new_experiment(file)
+            return
+        text, is_warning = dialog.import_fcs_controller.reload_message
+        add_recent_file(file)
+        if self.load_main_window_with_experiment_and_template(file):
+            (self.bus.warningMessage if is_warning else self.bus.popupMessage).emit(text)
+
+    def _discard_new_experiment(self, file):
+        try:
+            kept = discard_new_experiment(file)
+        except OSError as e:
+            logger.exception(f'View: cannot discard {file}')
+            QMessageBox.warning(self.current_window, 'New Experiment', f'Cannot remove the new experiment:\n{e}')
+            return
+        if kept:
+            QMessageBox.information(self.current_window, 'New Experiment',
+                                    f'The new experiment was discarded. The {len(kept)} file(s) in its folder were kept:\n'
+                                    f'{file.with_suffix("")}')
 
     @Slot()
     def open_experiment(self):

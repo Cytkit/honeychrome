@@ -201,6 +201,6 @@ def read_fcs(path):
     return list(sample.pnn_labels), np.asarray(sample.get_events(source='raw'), dtype=np.float64), sample.get_metadata()
 
 
-def exported_path(experiment_dir, sample_key):
+def exported_path(experiment_dir, sample_key, folder='Unmixed'):
     name = Path(sample_key).stem
-    return Path(experiment_dir) / 'Unmixed' / f'{name} (Unmixed).fcs'
+    return Path(experiment_dir) / folder / f'{name} (Unmixed).fcs'
