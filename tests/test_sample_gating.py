@@ -251,7 +251,7 @@ def _statistics(controller, monkeypatch):
                                          'statistic': statistic, 'depth': 1, 'data': None}
                                         for gate, statistic in wanted]
     calculator = sc.StatisticsCalculator(None, controller)
-    sc.StatisticsCalculator.run.__wrapped__(calculator)
+    calculator._calculate()
     return {(c['gate'], c['statistic']): dict(zip(c['data']['Sample'], c['data'][c['statistic']]))
             for c in controller.experiment.statistics}
 
@@ -322,7 +322,7 @@ def test_dr_loader_gates_each_sample_with_its_own_gates(tmp_path, monkeypatch):
     load('Raw/B.fcs')
     assert len(loads) == 3
 
-    _override(controller, 'Raw/B.fcs', 'Cells', 30, 90)
+    _override(controller, str(Path('Raw', 'B.fcs')), 'Cells', 30, 90)   # the key load_unmixed_gated derives
     b = SAMPLES['Raw/B.fcs']
     np.testing.assert_array_equal(load('Raw/B.fcs'), b[_expected(b, cells=(30, 90))['Cells']].astype(np.float32))
     assert len(loads) == 4

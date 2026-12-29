@@ -9,7 +9,7 @@ import csv
 from pathvalidate import sanitize_filename
 
 from honeychrome.controller import base_directory
-from honeychrome.controller_components.exporter import ReportGenerator
+from honeychrome.view_components.report_generator import ReportGenerator
 from honeychrome.controller_components.functions import get_all_subfolders_recursive
 from honeychrome.controller_components.job_gate import acquire_job
 from honeychrome.controller_components.particle_type import is_bead_sample, set_bead_sample

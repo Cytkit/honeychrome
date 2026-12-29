@@ -14,6 +14,8 @@ Usage:
 
 from types import SimpleNamespace
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -207,6 +209,7 @@ def test_analysis_keys_exclude_controls_by_default():
 
 
 @pytest.mark.numpy_only
-def test_sample_key_for_path():
-    assert sl.sample_key_for_path('/exp', '/exp/Raw/a.fcs') == 'Raw/a.fcs'
-    assert sl.sample_key_for_path('/exp', 'Raw/a.fcs') == 'Raw/a.fcs'
+def test_sample_key_for_path(tmp_path):
+    key = str(Path('Raw', 'a.fcs'))   # sample keys use the system's separator
+    assert sl.sample_key_for_path(tmp_path, tmp_path / 'Raw' / 'a.fcs') == key
+    assert sl.sample_key_for_path(tmp_path, key) == key
