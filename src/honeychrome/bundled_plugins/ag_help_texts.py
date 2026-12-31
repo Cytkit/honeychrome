@@ -1136,9 +1136,55 @@ refitting.</li>
 <li><b>Restore defaults</b>, at the top of the settings, puts the tests and
 their options, the thresholds, TREAT, the FDR correction and <i>Leave out
 flagged samples</i> back to their defaults. Comparisons, reference group,
-pairing and covariates are kept.</li>
+mixed chimera settings, pairing and covariates are kept.</li>
 <li>The same framework has been used in systems-immunology studies of flow
 cytometry cohorts [6, 7].</li>
+</ul>
+
+<h4>Details: mixed chimeras (CD45.1 and CD45.2)</h4>
+<p>In a mixed chimera every mouse holds cells of two donors, for example
+CD45.1 wild-type cells and CD45.2 knockout cells. Both grew in the same
+mouse, so the wild-type cells are the control for everything that differs
+from mouse to mouse: infection, engraftment, staining.</p>
+<ul>
+<li><b>Mixed chimera</b> is set to <i>Automatic</i>: it switches on when the
+model has a CD45.1/CD45.2 gate below the cell types and at least three
+samples hold both donors (2% of either or more). The reference donor is the
+CD45.1+ one until you choose another. Cells positive for both are left
+out unless you choose them.</li>
+<li>Each donor's cells are counted on their own. For CD4 Treg cells the
+question is: what share of the knockout donor's CD4 T cells are Treg cells,
+against the share of the wild-type donor's CD4 T cells in the same tube? A mouse
+in which one donor engrafted better does not count as a difference.</li>
+<li><b>Knockout chimeras against control chimeras</b>, listed first and
+written like <i>KO (CD45.1- over CD45.1+) vs WT (CD45.1- over CD45.1+)</i>:
+is the difference between the two donors larger or smaller than in control
+chimeras made from two wild-type donors? This is the comparison to report
+where there are control chimeras. The two donors differ in more than the
+knocked-out gene, because the CD45.1 strain carries other linked genes and
+the marrow was prepared separately; the control chimeras have the same
+differences, so they cancel.</li>
+<li><b>One donor against the other in one group</b>, written like <i>KO CD45.1- vs
+KO CD45.1+</i>: do the donors differ within these mice? In the control
+chimeras it shows which cell types differ between the strains without any
+knockout.</li>
+<li>If a mouse gave several samples, such as several tissues, add a
+covariate that names the mouse and choose it under <b>Pair samples by</b>.
+Otherwise each tissue counts as a separate mouse and the p-values are too
+small.</li>
+<li><b>The statistics</b>: each sample gives one value per population, the
+log2 odds in the compared donor minus the log2 odds in the reference donor
+(for markers, the difference in medians). One moderated linear model [1, 2]
+with a mean per group is fitted to these values, with the covariates and
+with the mouse as a random effect. The tests are of each mean against zero
+and of the differences between the means. The parent of a population is the
+nearest one above it that has a donor gate, and it needs <b>Min. parent
+events</b> cells of both donors. Counts always use the moderated log
+odds.</li>
+<li>Whether one donor's cells are a larger part of a cell type in knockout
+than in control chimeras is a different question, answered with
+<b>Mixed chimera</b> <i>Off</i>. That result includes how well each donor
+engrafted.</li>
 </ul>
 
 <h4>Details: trends with a numeric variable</h4>

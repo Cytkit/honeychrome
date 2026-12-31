@@ -114,6 +114,7 @@ if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
 
 import ag_builder  # noqa: E402
+import ag_chimera
 import ag_core  # noqa: E402
 import ag_coherence  # noqa: E402
 import ag_fsea  # noqa: E402
@@ -238,6 +239,8 @@ TREND_SCALE_LABELS = {'linear': 'Linear', 'log2': 'Log2 (value + 1): slope per d
 TREND_CALL_LABELS = {'either': 'Curve or slope (each at FDR ÷ 2)', 'curve': 'Curve only',
                      'slope': 'Slope only'}
 TREND_MAX_DF = 6
+PREDICTIVE_TOOLTIP = ('Find out how well the groups can be told apart, and by which features. '
+                      'It is always judged on samples the model has not seen.')
 # Statistics settings put back by the Restore defaults button. The design
 # (comparisons, reference group, pairing, adjustment covariates) is kept.
 STATS_DEFAULT_KEYS = ('run_freq', 'run_counts', 'counts_method', 'counts_reference',
@@ -330,8 +333,18 @@ def _group_colours(state) -> dict:
     else differential_plots.GROUP_COLOURS in group order, so a group has the
     same colour in every figure."""
     from honeychrome.view_components.differential_plots import GROUP_COLOURS
-    return {g: state.group_colors.get(g) or GROUP_COLOURS[i % len(GROUP_COLOURS)]
-            for i, g in enumerate(state.group_names)}
+    colours = {g: state.group_colors.get(g) or GROUP_COLOURS[i % len(GROUP_COLOURS)]
+               for i, g in enumerate(state.group_names)}
+    chimera = (state.stats or {}).get('chimera')
+    if chimera:
+        # A donor has the same colour in every group; the difference between
+        # the donors has the colour of its group.
+        free = [c for c in GROUP_COLOURS if c not in colours.values()] or list(GROUP_COLOURS)
+        donors = {chimera['reference']: free[0], chimera['compared']: free[1 % len(free)]}
+        for name, (group, donor) in chimera['groups'].items():
+            colours[name] = donors[donor] if donor else colours.get(group, free[0])
+        colours = {**donors, **colours}
+    return colours
 
 
 def _population_labels(gate_defs: list[dict]) -> dict:
@@ -507,6 +520,9 @@ class GatingRunState:
     # The unstained controls' level of each marker channel (see
     # measure_unstained_background), with the gating run it was measured for.
     unstained_background: dict = field(default_factory=dict)
+    chimera_mode: str = 'auto'       # a key of ag_chimera.MODES
+    chimera_reference: str = ''      # donor populations; '' = chosen from their names
+    chimera_compared: str = ''
     stats_test: str = 'groups'
     trend_variable: str = ''
     trend_unit: str = ''
@@ -596,6 +612,7 @@ _PERSISTED_FIELDS = (
     'markers_population_first', 'use_stats_parent',
     'exclude_gating_markers', 'exclude_background_markers', 'unstained_background',
     'min_marker_events', 'exclude_flagged', 'pca_use_freq', 'pca_use_counts', 'pca_use_markers', 'pca_n_loadings',
+    'chimera_mode', 'chimera_reference', 'chimera_compared',
     'stats_test', 'trend_variable', 'trend_unit', 'trend_groups', 'trend_interaction',
     'trend_shape', 'trend_df', 'trend_scale', 'trend_call', 'trend_min_r2', 'trend_patterns',
     'pred_use_freq', 'pred_use_markers', 'pred_lasso', 'pred_forest', 'pred_repeats',
@@ -2227,11 +2244,17 @@ def build_result_figures(stats: dict, base: str, other: str, pval_threshold: flo
 
     counts_x = ('log2 odds ratio' if stats.get('counts_method', 'wald') == 'moderated'
                 else 'log2 fold change')
+    freq_x, marker_x, value_labels = 'log2 odds ratio', 'Δ median', ('% of parent', 'Events')
+    if ag_chimera.is_difference(stats, base):
+        # Each value is the difference between the two donors of one sample.
+        value_labels = (ag_chimera.DIFFERENCE_LABEL,) * 2
+        freq_x = counts_x = 'change in log2 odds ratio'
+        marker_x = 'change in Δ median'
     specs = (
         ('freq', 'Frequency', stats.get('freq'), stats.get('freq_values'),
-         '% of parent', 'log2 odds ratio', fc_threshold),
+         value_labels[0], freq_x, fc_threshold),
         ('counts', 'Counts', stats.get('counts'), stats.get('counts_values'),
-         'Events', counts_x, fc_threshold),
+         value_labels[1], counts_x, fc_threshold),
     )
     for key, name, res, values, value_label, x_label, thr in specs:
         view = _comparison_view(res, label)
@@ -2257,13 +2280,13 @@ def build_result_figures(stats: dict, base: str, other: str, pval_threshold: flo
         _add('marker_summary', "Marker summary", dp.make_marker_summary_figure,
              results_df=mview, title=f"Marker medians by population: {label}",
              channel_names=names, is_dark=is_dark, run_label=run_label,
-             family_label='population', value_label='Δ median, transformed (● significant)')
+             family_label='population', value_label=f'{marker_x}, transformed (● significant)')
         mlabels = [f"{r['cluster']} {names.get(r['channel'], r['channel'])}"
                    for _i, r in mview.iterrows()]
         _add('marker_volcano', "Marker volcano", dp.make_volcano_figure, results=mview,
              results_df=mview, title=f"Marker volcano: {label}", pval_threshold=pval_threshold,
              fc_threshold=marker_threshold, is_dark=is_dark, fdr_scope=fdr_scope,
-             feature_labels=mlabels, x_label='Δ median (transformed units)', run_label=run_label,
+             feature_labels=mlabels, x_label=f'{marker_x} (transformed units)', run_label=run_label,
              group_a=base, group_b=other, group_colours=group_colours)
     return out
 
@@ -3062,8 +3085,8 @@ class ResultsTab(QWidget):
         self.btn_stats_defaults.setToolTip(
             "Put the tests, minimum parent events, counts reference and model, marker options, "
             "thresholds, TREAT, FDR correction and 'Leave out flagged samples' back to their "
-            "default values. Comparisons, reference group, pairing and adjustment covariates "
-            "are kept.")
+            "default values. Comparisons, reference group, mixed chimera settings, pairing and "
+            "adjustment covariates are kept.")
         self.btn_stats_defaults.clicked.connect(self._restore_stats_defaults)
         defaults_row = QHBoxLayout()
         defaults_row.addWidget(self.btn_stats_defaults)
@@ -3269,6 +3292,34 @@ class ResultsTab(QWidget):
         self.list_adjust.setMaximumHeight(80)
         form.addRow("Comparisons:", self.cb_mode)
         form.addRow("Reference group:", self.cb_reference)
+
+        self.chimera_box = QGroupBox("Mixed chimera")
+        chimera_form = QFormLayout(self.chimera_box)
+        self.cb_chimera = block_wheel(QComboBox())
+        for key, text in ag_chimera.MODES.items():
+            self.cb_chimera.addItem(text, key)
+        self.cb_chimera.setToolTip(
+            "In a mixed chimera each mouse holds cells of two donors, told apart by CD45.1 and "
+            "CD45.2. When on, each donor's cells are counted separately and the two donors are "
+            "compared inside each sample: is a cell type a larger share of one donor's cells "
+            "than of the other's? With two or more groups of mice, that difference is also "
+            "compared between the groups (for example knockout chimeras against wild-type "
+            "chimeras). Automatic: on when the model gates CD45.1/CD45.2 below the cell types "
+            "and the samples hold both donors.")
+        self.cb_chimera_reference = block_wheel(QComboBox())
+        self.cb_chimera_reference.setToolTip(
+            "The donor the other one is compared with, usually the wild-type competitor.")
+        self.cb_chimera_compared = block_wheel(QComboBox())
+        self.cb_chimera_compared.setToolTip(
+            "The donor of interest, usually the knockout. In control chimeras it is the "
+            "wild-type donor with the same CD45 allele.")
+        self.lbl_chimera = QLabel("")
+        self.lbl_chimera.setWordWrap(True)
+        chimera_form.addRow("Compare donors:", self.cb_chimera)
+        chimera_form.addRow("Reference donor:", self.cb_chimera_reference)
+        chimera_form.addRow("Compared donor:", self.cb_chimera_compared)
+        chimera_form.addRow(self.lbl_chimera)
+        form.addRow(self.chimera_box)
         form.addRow("Pair samples by:", self.cb_pairing)
         form.addRow("Individual effect:", self.cb_pairing_mode)
         form.addRow("Adjust for:", self.list_adjust)
@@ -3344,6 +3395,8 @@ class ResultsTab(QWidget):
             lambda _i: self._filling or setattr(self.state, 'reference_group',
                                                 self.cb_reference.currentData() or ''))
         self.cb_pairing.currentIndexChanged.connect(self._on_pairing_changed)
+        for combo in (self.cb_chimera, self.cb_chimera_reference, self.cb_chimera_compared):
+            combo.currentIndexChanged.connect(self._on_chimera_changed)
         self.cb_pairing_mode.currentIndexChanged.connect(
             lambda _i: self._filling or setattr(self.state, 'pairing_mode',
                                                 self.cb_pairing_mode.currentData() or 'auto'))
@@ -3409,6 +3462,7 @@ class ResultsTab(QWidget):
         st = self.state
         trend = self._trend_mode()
         self.trend_box.setVisible(trend)
+        self._load_chimera_controls()
         for w in (self.cb_mode, self.sb_fc, self.sb_marker, self.chk_treat, self.cb_fdr,
                   self.chk_marker_pop_first):
             w.setEnabled(not trend)
@@ -3658,7 +3712,6 @@ class ResultsTab(QWidget):
             self.cb_pairing.setCurrentIndex(max(self.cb_pairing.findData(st.pairing), 0))
             self.cb_pairing_mode.setCurrentIndex(
                 max(self.cb_pairing_mode.findData(st.pairing_mode), 0))
-            self.cb_pairing_mode.setEnabled(bool(st.pairing))
             self.list_adjust.clear()
             for c in st.covariates:
                 it = QListWidgetItem(c)
@@ -3672,7 +3725,59 @@ class ResultsTab(QWidget):
         if self._filling:
             return
         self.state.pairing = self.cb_pairing.currentData() or ''
-        self.cb_pairing_mode.setEnabled(bool(self.state.pairing))
+        self._load_chimera_controls()
+
+    def _chimera(self, samples: list[str]) -> dict:
+        """ag_chimera.detect for the settings and *samples*."""
+        st = self.state
+        return ag_chimera.detect(st.gate_defs(), _antigen_map(self.controller), st.summaries,
+                                 samples, st.chimera_mode, st.chimera_reference,
+                                 st.chimera_compared)
+
+    def _load_chimera_controls(self):
+        """Fill the Mixed chimera settings, shown when the model has a
+        CD45.1/CD45.2 gate, and grey out the settings that comparing donors
+        within samples does not use."""
+        st = self.state
+        found = self._chimera(self._stats_samples())
+        active = found['active'] and not self._trend_mode()
+        names = found['layout']['populations']
+        self.chimera_box.setVisible(found['donors'] is not None and not self._trend_mode())
+        filling, self._filling = self._filling, True
+        try:
+            self.cb_chimera.setCurrentIndex(max(self.cb_chimera.findData(st.chimera_mode), 0))
+            for cb, chosen in zip((self.cb_chimera_reference, self.cb_chimera_compared),
+                                  found['donors'] or ('', '')):
+                cb.clear()
+                for name in names:
+                    cb.addItem(name, name)
+                cb.setCurrentIndex(max(cb.findData(chosen), 0))
+                cb.setEnabled(st.chimera_mode != 'off')
+        finally:
+            self._filling = filling
+        text = found['reason']
+        if active and not st.pairing:
+            text += (" If a mouse gave several samples, choose the covariate that names the "
+                     "mouse under Pair samples by.")
+        self.lbl_chimera.setText(text)
+        self.chk_stats_parent.setEnabled(not active)
+        self.cb_counts_method.setEnabled(not active)
+        self.cb_pairing_mode.setEnabled(bool(st.pairing) and not active)
+
+    def _on_chimera_changed(self, _i):
+        if self._filling:
+            return
+        st = self.state
+        reference = self.cb_chimera_reference.currentData() or ''
+        compared = self.cb_chimera_compared.currentData() or ''
+        if reference == compared:
+            # The donor just chosen replaces the other one: exchange them.
+            before = self._chimera([])['donors'] or ('', '')
+            reference, compared = ((before[1], compared) if compared == before[0]
+                                   else (reference, before[0]))
+        st.chimera_mode = self.cb_chimera.currentData() or 'auto'
+        st.chimera_reference, st.chimera_compared = reference, compared
+        self._load_chimera_controls()
 
     def _on_mode_changed(self, _i):
         if self._filling:
@@ -3818,11 +3923,17 @@ class ResultsTab(QWidget):
         summaries = {k: st.summaries[k] for k in samples}
         gate_defs = deepcopy(st.gate_defs())
         background = self._background_job(gate_defs)
+        chimera = self._chimera(samples)
 
         def _run():
             bg = background() if background is not None else {}
-            result = ag_results.run_statistics(summaries, samples, groups, gate_defs,
-                                               background=bg.get('rule'), **kwargs)
+            if chimera['active']:
+                result = ag_chimera.run_chimera_statistics(
+                    summaries, samples, groups, gate_defs, chimera['layout'], chimera['donors'],
+                    background=bg.get('rule'), **kwargs)
+            else:
+                result = ag_results.run_statistics(summaries, samples, groups, gate_defs,
+                                                   background=bg.get('rule'), **kwargs)
             if bg.get('note'):
                 result['notes'].append(bg['note'])
             if bg.get('record'):
@@ -3982,8 +4093,11 @@ class ResultsTab(QWidget):
         """One-line summary of a statistics run, with its notes."""
         n_sig = sum(int(result[k]['significant'].sum()) for k in ('freq', 'counts', 'markers')
                     if result.get(k) is not None)
-        text = (f"{len(result['samples'])} samples, {len(result['comparisons'])} comparison(s), "
-                f"{n_sig} significant result(s).")
+        text = (f"{len(ag_chimera.row_samples(result))} samples, "
+                f"{len(result['comparisons'])} comparison(s), {n_sig} significant result(s).")
+        if result.get('chimera'):
+            info = result['chimera']
+            text += f" {info['compared']} compared with {info['reference']} cells in each sample."
         if result.get('notes'):
             text += "<br>" + "<br>".join(result['notes'])
         return text
@@ -4662,9 +4776,7 @@ class ResultsTab(QWidget):
             "samples alone. No effect without a pairing variable.")
         orow.addWidget(self.chk_pred_donors)
         self.btn_pred = QPushButton("Run Predictive Analysis")
-        self.btn_pred.setToolTip(
-            'Find out how well the groups can be told apart, and by which features. It is always judged on '
-            'samples the model has not seen.')
+        self.btn_pred.setToolTip(PREDICTIVE_TOOLTIP)
         self.btn_pred.clicked.connect(self._on_run_predictive)
         orow.addWidget(self.btn_pred)
         orow.addStretch()
@@ -4804,7 +4916,11 @@ class ResultsTab(QWidget):
         self.chk_pred_freq.setEnabled(stats.get('freq_values') is not None)
         self.chk_pred_markers.setEnabled(stats.get('marker_values') is not None)
         self.btn_pca.setEnabled(bool(pca_source))
-        self.btn_pred.setEnabled(bool(stats) and self._predictive_worker is None)
+        chimera = bool(stats.get('chimera'))
+        self.btn_pred.setEnabled(bool(stats) and not chimera and self._predictive_worker is None)
+        self.btn_pred.setToolTip(
+            "The statistics compared two donors within each sample; predicting groups needs "
+            "statistics run with Mixed chimera off." if chimera else PREDICTIVE_TOOLTIP)
         self._show_predictive_table()
         trend = st.trend or {}
         self.chk_age_freq.setEnabled(trend.get('freq_values') is not None)
@@ -4822,7 +4938,7 @@ class ResultsTab(QWidget):
     def _on_show_pca(self):
         st = self.state
         trend_mode = self._trend_mode()
-        source = st.trend if trend_mode else st.stats
+        source = st.trend if trend_mode else ag_chimera.donor_rows(st.stats)
         if not source:
             QMessageBox.information(self, "Sample PCA",
                                     "Run the trend test first." if trend_mode
@@ -4900,7 +5016,7 @@ class ResultsTab(QWidget):
 
     def _on_predictive_finished(self, ok: bool, error: str, result: object):
         self._predictive_worker = None
-        self.btn_pred.setEnabled(bool(self.state.stats))
+        self.btn_pred.setEnabled(bool(self.state.stats) and not self.state.stats.get('chimera'))
         if not ok:
             self.lbl_pred.setText(f"<span style='color:#b00020'>{error}</span>")
             return
@@ -5278,7 +5394,7 @@ class ResultsTab(QWidget):
     def _other_tests_text(self, pop_key: str, data: dict) -> str:
         """The line under a population's p-value naming the tests that make
         it significant besides the one shown; '' when there are none."""
-        shown = 'counts' if data['value_label'] == 'Events' else 'frequency'
+        shown = 'counts' if self._pop_measure() == 'counts' else 'frequency'
         tests = [t for t in (self._significant_populations() or {}).get(pop_key, []) if t != shown]
         return f"<br>★ Significant: {escape(', '.join(tests))}" if tests else ''
 
@@ -5456,6 +5572,12 @@ class ResultsTab(QWidget):
             return None
         eff = ag_core.effective_gate_def(gdef, by_name)
         groups, comp, measure = request if request is not None else self._population_request()
+        chimera = (st.stats or {}).get('chimera') if comp else None
+        if chimera and pop_key in chimera['donor_gates']:
+            return self._donor_population_data(pop_key, eff, pop, comp, measure)
+        if chimera:
+            # The donor gates are not tested: show the compared groups of samples.
+            groups = list(dict.fromkeys(chimera['groups'][g][0] for g in comp))
         panels = []
         for g in groups:
             samples = [k for k in st.gated_samples() if st.sample_groups.get(k) == g]
@@ -5487,21 +5609,66 @@ class ResultsTab(QWidget):
                 'value_suffix': value_suffix, 'result': result, 'label': label, 'title': title, 'p_text': p_text,
                 'trend': trend, 'trend_percent': trend_percent}
 
+    def _donor_population_data(self, pop_key: str, eff: dict, pop: str, comp: tuple,
+                               measure: str) -> dict:
+        """_population_data of a comparison of the donors within samples: a
+        panel of each donor's cells in each group compared, and the values
+        tested. For the donor difference between groups these are each
+        sample's log2 odds ratio, otherwise each donor's % of parent (or
+        events)."""
+        st = self.state
+        chimera = st.stats['chimera']
+        members = chimera['donor_gates']
+        above = chimera['parents'].get(pop_key)
+        difference = ag_chimera.is_difference(st.stats, comp[0])
+        shown = list(comp) if not difference else [
+            name for g in comp for name, (group, donor) in chimera['groups'].items()
+            if donor and group == chimera['groups'][g][0]]
+        panels = []
+        for name in shown:
+            group, donor = chimera['groups'][name]
+            samples = [k for k in ag_chimera.row_samples(st.stats)
+                       if st.sample_groups.get(k) == group]
+            panels.append(self._pooled_group(eff, pop, name, samples,
+                                             within=members[above][donor] if above else None,
+                                             member_key=members[pop_key][donor]))
+        values = ag_chimera.population_values(st.stats, pop_key, 'freq')
+        plot_values = ag_chimera.population_values(st.stats, pop_key, measure)
+        if difference:
+            value_label, value_suffix = ag_chimera.DIFFERENCE_LABEL, ''
+        else:
+            value_label, value_suffix = (('Events', '') if measure == 'counts'
+                                         else ('% of parent', '%'))
+        # The comparison is in the title, so the columns name only what differs.
+        columns = {g: chimera['groups'][g][0 if difference else 1] for g in comp}
+        label = _population_labels(st.gate_defs()).get(pop_key, pop_key)
+        result = ag_results.population_result(st.stats, pop_key, _comparison_label(*comp),
+                                              st.fdr_scope, kind=measure)
+        return {'gate_def': eff, 'pop': pop, 'panels': panels,
+                'values': {g: values.get(g, []) for g in shown}, 'groups': list(columns.values()),
+                'plot_values': {name: plot_values.get(g, []) for g, name in columns.items()},
+                'value_label': value_label, 'value_suffix': value_suffix, 'result': result,
+                'label': label, 'title': f"{label} — {_comparison_label(*comp)}",
+                'p_text': ag_report.p_value_text(result), 'trend': None, 'trend_percent': None}
+
     _POP_CACHE_SIZE = 32
 
-    def _pooled_group(self, gate_def: dict, pop: str, group: str, samples: list[str]) -> dict:
+    def _pooled_group(self, gate_def: dict, pop: str, group: str, samples: list[str],
+                      within: str | None = None, member_key: str | None = None) -> dict:
         """One group's pooled panel of a population (ag_report.pooled_population),
         its events cut to the channels the gate is plotted on, which is all
-        its figures use. Kept for the current results."""
+        its figures use. *within* and *member_key* restrict them to one
+        donor's cells. Kept for the current results."""
         st = self.state
         gate_name = gate_def['gate_name']
-        key = (gate_name, pop, group, tuple(samples), st.results_revision)
+        key = (gate_name, pop, group, tuple(samples), within, member_key, st.results_revision)
         with self._pop_cache_lock:
             hit = self._pop_cache.get(key)
         if hit is not None:
             return hit
         events, parent, member, channels = ag_report.pooled_population(
-            st.display, samples, gate_def, pop, max_events=GROUP_PLOT_EVENTS, seed=DISPLAY_SEED)
+            st.display, samples, gate_def, pop, max_events=GROUP_PLOT_EVENTS, seed=DISPLAY_SEED,
+            within=within, member_key=member_key)
         boundary = st.reference_boundaries().get(gate_name, {})
         keep = [c for c in ag_core.boundary_plot_channels(gate_def, boundary) if c and c in channels]
         if events is not None and keep:
@@ -6026,6 +6193,10 @@ class ResultsTab(QWidget):
                 "Statistics:",
                 "  Comparisons: " + ", ".join(_comparison_label(b, o) for b, o in st.stats['comparisons']),
                 f"  Contrast mode: {st.contrast_mode}; reference: {st.reference_group}",
+                "  Mixed chimera: " + (
+                    f"{st.stats['chimera']['compared']} compared with "
+                    f"{st.stats['chimera']['reference']} cells within each sample"
+                    if st.stats.get('chimera') else "off"),
                 f"  Pairing: {st.pairing or 'none'}; adjusted for: "
                 + (', '.join(f"{c} (numeric)" if c in st.numeric_covariates else c
                              for c in st.adjust_covariates) or 'none'),
@@ -6246,7 +6417,8 @@ class _StateLoader(QThread):
             return
         stats = ag_results.stats_from_jsonable(sp['stats'])
         summaries = payload.get('summaries') or {}
-        if not stats.get('samples') or any(k not in summaries for k in stats['samples']):
+        if not stats.get('samples') or any(k not in summaries
+                                           for k in ag_chimera.row_samples(stats)):
             return
         t = job['thresholds']
         out['stats'] = ag_results.reapply_thresholds(

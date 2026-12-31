@@ -116,17 +116,20 @@ def pooled_tissue(display: dict, samples: list[str]) -> np.ndarray | None:
 
 
 def pooled_population(display: dict, samples: list[str], gate_def: dict, pop: str,
-                      max_events: int | None = None, seed: int = 0):
+                      max_events: int | None = None, seed: int = 0,
+                      within: str | None = None, member_key: str | None = None):
     """Parent-population events of one gate pooled over *samples*, with the
     membership of population *pop* (as each sample was gated).
 
     With *max_events*, each sample contributes an equal share of at most
-    that many parent events in all (a seeded subsample).
+    that many parent events in all (a seeded subsample). *within* keeps only
+    the parent events that are also in that population, and *member_key*
+    names the population that marks membership in place of *pop*.
 
     Returns (events, parent mask, population mask, channels) over the pooled
     events; events is None when no sample has display data.
     """
-    key = ag_core.population_key(gate_def['gate_name'], pop)
+    key = member_key or ag_core.population_key(gate_def['gate_name'], pop)
     have = [s for s in samples if display.get(s)]
     if not have:
         return None, None, None, []
@@ -140,6 +143,9 @@ def pooled_population(display: dict, samples: list[str], gate_def: dict, pop: st
             channels = disp['channels']
         parent = ag_results.display_parent_mask(disp, gate_def['gate_name'], gate_def)
         member = ag_results.display_population_mask(disp, key)
+        if parent is not None and within is not None:
+            kept = ag_results.display_population_mask(disp, within)
+            parent = None if kept is None else parent & kept
         if parent is None:
             continue
         idx = np.flatnonzero(parent)

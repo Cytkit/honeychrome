@@ -1339,6 +1339,89 @@ def run_moderated(data_df: pd.DataFrame | None, group_vec: list[str],
     return combined
 
 
+def run_sample_differences(diff_df: pd.DataFrame, group_vec: list[str], group_names: list[str],
+                           contrasts: list[tuple[str, str]], *, between_label, within_label,
+                           pval_threshold: float, fc_threshold: float,
+                           block_vec: list[str] | None = None, block_name: str = 'individual',
+                           covariates: pd.DataFrame | None = None, fdr_scope: str = 'global',
+                           use_treat: bool = True, feature_meta: pd.DataFrame | None = None,
+                           hierarchical: bool = False) -> pd.DataFrame:
+    """
+    Moderated test of a difference measured inside each sample, such as one
+    donor's cells minus the other's in a mixed chimera.
+
+    diff_df     : rows = samples, columns = features; NaN = not measured.
+    group_names : the groups whose mean difference is tested against zero.
+    contrasts   : (baseline, other) groups whose mean differences are
+                  compared with each other; may be empty.
+    between_label, within_label : functions giving the comparison's name for
+                  (baseline, other) and for one group.
+    block_vec   : the individual of each sample, a random effect, when an
+                  individual gave several samples.
+    covariates  : adjustment covariates (covariate_frame()), centred, so each
+                  group's mean is that at the average of the covariates.
+                  Samples without a value are left out, with a note.
+
+    One linear model with a mean per group is fitted to all samples. Every
+    test is read from it, so they share the residual variance, the variance
+    prior and the correlation within individuals. The groups' means are read
+    by writing the same model with each group in turn as the baseline.
+
+    Returns the table of run_moderated(), 'between' comparisons first.
+    """
+    groups = np.asarray(group_vec, dtype=object)
+    keep = np.ones(len(groups), dtype=bool)
+    notes = []
+    if covariates is not None and len(covariates.columns):
+        missing = covariates.isna().to_numpy().any(axis=1)
+        if missing.any():
+            keep &= ~missing
+            notes.append(f"{int(missing.sum())} sample(s) without a value for every adjustment "
+                         "covariate were left out.")
+        covariates = covariates.loc[keep]
+    vec = list(groups[keep])
+    small = [g for g in group_names if vec.count(g) < MIN_COMPARISON_SAMPLES]
+    if small:
+        raise AnalysisInputError(f"Fewer than {MIN_COMPARISON_SAMPLES} samples are left in "
+                                 f"{', '.join(map(str, small))}.")
+    expr = diff_df.to_numpy(dtype=float)[keep].T
+    if expr.shape[0] < 3:
+        raise AnalysisInputError(f"Only {expr.shape[0]} feature(s) could be measured in both "
+                                 "parts of enough samples; at least three are needed.")
+    block = _subset_rows(block_vec, keep)
+    correlation, block_notes, fits = 0.0, [], {}
+    for base in group_names:
+        X, _names, group_cols = build_design(vec, base, None, covariates)
+        first_covariate = 1 + len(group_cols)
+        X[:, first_covariate:] -= X[:, first_covariate:].mean(axis=0)
+        if block is not None and not fits:
+            found = ms.block_correlation(expr, X, block)
+            correlation = found.consensus if np.isfinite(found.consensus) else 0.0
+            block_notes.append(block_note(found.consensus, found.n_estimated, name=block_name))
+        try:
+            fit = ms.e_bayes(ms.lm_fit(expr, X) if block is None
+                             else ms.gls_lm_fit(expr, X, block, correlation))
+        except ValueError as exc:
+            raise AnalysisInputError(
+                f"{exc} Too few features have enough samples to fit.") from exc
+        fits[base] = fit, group_cols
+
+    def table(base, column, label):
+        out = ms.top_table(fits[base][0], column)
+        out.insert(0, 'feature', list(diff_df.columns))
+        out['comparison'] = label
+        return out
+    frames = [table(b, fits[b][1][o], between_label(b, o)) for b, o in contrasts]
+    frames += [table(g, 0, within_label(g)) for g in group_names]
+    combined = pd.concat(frames, ignore_index=True)
+    if feature_meta is not None:
+        combined = combined.merge(feature_meta, on='feature', how='left', sort=False)
+    combined = apply_significance(combined, pval_threshold, fc_threshold, fdr_scope=fdr_scope,
+                                  use_treat=use_treat, hierarchical=hierarchical)
+    combined.attrs['notes'], combined.attrs['block_notes'] = notes, block_notes
+    return combined
+
+
 # ---------------------------------------------------------------------------
 # Negative-binomial GLM on counts
 # ---------------------------------------------------------------------------
