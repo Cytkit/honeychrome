@@ -6592,7 +6592,8 @@ class PluginWidget(QWidget):
             design_fn=lambda samples: statistics_design(self.state, samples),
             antigens_fn=lambda: _antigen_map(self.controller),
             experiment_dir_fn=lambda: str(self._loaded_experiment_dir or ''),
-            trend_fn=self.results_tab.trend_enrichment_inputs)
+            trend_fn=self.results_tab.trend_enrichment_inputs,
+            chimera_fn=self.results_tab._chimera)
         # The Results and Enrichment figures can move to one separate window.
         self.figure_dock = FigureDock(self, 'automated_gating', f"{plugin_name} figures", bus=bus)
         self.figure_dock.add(self.results_tab.figures_tabs, "Figures")

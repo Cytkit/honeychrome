@@ -685,7 +685,9 @@ def enrichment_report_items(result: dict, fdr_threshold: float) -> list[ReportIt
         get_figure=lambda: fp.make_dot_plot(result['states'], comps, fdr_threshold, False),
         get_tables=lambda: ag_fsea.result_tables(result))]
     states = result['states']
-    sig = states[states['FDR'] < fdr_threshold]
+    sig = [part[part[ag_fsea.reading_columns(part)['fdr']] < fdr_threshold]
+           for _comp, part in states.groupby('comparison')]
+    sig = pd.concat(sig) if sig else states
     for _i, row in sig.iterrows():
         comp, name = row['comparison'], row['immune_state']
         members = result['members']

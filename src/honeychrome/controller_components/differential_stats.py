@@ -1339,6 +1339,18 @@ def run_moderated(data_df: pd.DataFrame | None, group_vec: list[str],
     return combined
 
 
+def difference_design(group_vec: list[str], base: str,
+                      covariates: pd.DataFrame | None = None) -> tuple[np.ndarray, dict]:
+    """(design, {group: column}) of the model for differences measured inside
+    each sample: the first column's coefficient is the mean of *base* at the
+    average of the covariates, the other groups' are their differences from
+    it."""
+    X, _names, group_cols = build_design(group_vec, base, None, covariates)
+    first_covariate = 1 + len(group_cols)
+    X[:, first_covariate:] -= X[:, first_covariate:].mean(axis=0)
+    return X, group_cols
+
+
 def run_sample_differences(diff_df: pd.DataFrame, group_vec: list[str], group_names: list[str],
                            contrasts: list[tuple[str, str]], *, between_label, within_label,
                            pval_threshold: float, fc_threshold: float,
@@ -1391,9 +1403,7 @@ def run_sample_differences(diff_df: pd.DataFrame, group_vec: list[str], group_na
     block = _subset_rows(block_vec, keep)
     correlation, block_notes, fits = 0.0, [], {}
     for base in group_names:
-        X, _names, group_cols = build_design(vec, base, None, covariates)
-        first_covariate = 1 + len(group_cols)
-        X[:, first_covariate:] -= X[:, first_covariate:].mean(axis=0)
+        X, group_cols = difference_design(vec, base, covariates)
         if block is not None and not fits:
             found = ms.block_correlation(expr, X, block)
             correlation = found.consensus if np.isfinite(found.consensus) else 0.0

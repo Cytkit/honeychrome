@@ -1185,6 +1185,7 @@ and of the differences between the means. The parent of a population is the
 nearest one above it that has a donor gate, and it needs <b>Min. parent
 events</b> cells of both donors. Counts always use the moderated log
 odds.</li>
+<li>The Enrichment page then compares the donors in the same way.</li>
 <li>Whether one donor's cells are a larger part of a cell type in knockout
 than in control chimeras is a different question, answered with
 <b>Mixed chimera</b> <i>Off</i>. That result includes how well each donor
@@ -1438,7 +1439,8 @@ the Results page.</p>
 <h4>What to do here</h4>
 <ol>
 <li>Make sure the Results page has your groups. A comparison needs at least
-<b>30 samples</b> in its two groups and <b>10 in each</b>.</li>
+<b>30 samples</b> in its two groups and <b>10 in each</b>. Mixed chimeras
+need three mice in each group (see <i>Details: mixed chimeras</i>).</li>
 <li>Keep the bundled library, or click <b>Choose library…</b> for your
 own.</li>
 <li>Click <b>Check matching</b> to see how each population maps to a
@@ -1545,6 +1547,45 @@ score and the self-contained statistic each gave 4–7% of states below 0.05
 size the share of members in the leading edge, ringed when FDR is below the
 threshold. The leading edge is the set of members that drive the
 score.</li>
+</ul>
+
+<h4>Details: mixed chimeras (CD45.1 and CD45.2)</h4>
+<p>When the Results page compares the two donors inside each sample, so does
+this page, with the same comparisons. Every feature becomes a donor
+difference: its value in the compared donor's cells minus its value in the
+reference donor's cells from the same tube.</p>
+<ul>
+<li><b>Lost</b> in <i>KO (CD45.1- over CD45.1+) vs WT (CD45.1- over
+CD45.1+)</i> means that the knockout cells have less of the state than the
+wild-type cells beside them, beyond any difference between the donors in the
+control chimeras.</li>
+<li>Abundance is the share of that donor's cells in the anchor population, so
+engraftment does not count. CD45.1 and CD45.2 themselves are left out.</li>
+<li><b>With enough mice</b>, the p-values come from shuffling, as for other
+experiments, but mouse by mouse. Between groups, whole mice change group.
+Within one group the two donors change places in a random choice of mice: if
+the donors do not differ, it does not matter which one is called the
+knockout. This gives 2 to the power of the number of mice arrangements, so
+seven mice reach the 100 that <i>Least distinct labellings</i> asks for.</li>
+<li><b>With fewer mice</b>, only the competitive test (CAMERA [5]) is made,
+and the NES, p, FDR and self-contained columns are hidden. It asks whether
+the state's features changed more than the other features. It needs no
+shuffling, because it takes the correlation between the features from the
+variation left within the groups. It trusts the statistical model more than
+shuffling does, so look at the members of a state before you believe
+it.</li>
+<li>Several tissues of a mouse are not separate evidence: the mouse is a
+random effect in the model of each feature, and the degrees of freedom of
+CAMERA are the number of mice less the number of groups. In experiments
+simulated from 8 mice with six tissues each, without any donor effect, 3% of
+states were below 0.05 (5% expected; 10% when samples were counted instead
+of mice). When the donors were exchanged at random in the mice themselves it
+was 8%, and none of those passed the FDR.</li>
+<li>When nearly everything differs between the donors, few states change
+more than the rest, so CAMERA can miss a state that has clearly changed. The
+<i>Mean t</i> column shows how strongly its members changed.</li>
+<li>Coherence is not calculated for donor differences, and a trend with a
+numeric variable uses whole samples.</li>
 </ul>
 
 <h4>Details: enrichment with a numeric variable (age, time)</h4>

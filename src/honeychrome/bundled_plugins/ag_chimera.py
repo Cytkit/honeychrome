@@ -312,7 +312,22 @@ def difference_group(group: str, donors: tuple[str, str]) -> str:
     return f"{group} ({donors[1]} over {donors[0]})"
 
 
-def _difference(values: pd.DataFrame, keys: dict, samples: list[str],
+def donor_comparisons(names: list[str], donors: tuple[str, str], contrast_mode: str = 'reference',
+                      reference: str = '') -> tuple[list[tuple], list[tuple]]:
+    """The (baseline, other) pairs of sample groups whose donor differences
+    are compared, and the named comparisons: one for each of those pairs,
+    then in each group the compared donor against the reference donor."""
+    from honeychrome.controller_components import differential_stats as ds
+
+    several = len(names) > 1
+    contrasts = ds.build_contrasts(names, contrast_mode, reference) if several else []
+    named = [(difference_group(b, donors), difference_group(o, donors)) for b, o in contrasts]
+    named += [(donor_group(g, donors[0], several), donor_group(g, donors[1], several))
+              for g in names]
+    return contrasts, named
+
+
+def donor_difference(values: pd.DataFrame, keys: dict, samples: list[str],
                 donors: tuple[str, str]) -> pd.DataFrame:
     """samples × features: the compared donor's value minus the reference's."""
     ref = values.loc[[keys[s, donors[0]] for s in samples]].to_numpy(dtype=float)
@@ -394,11 +409,7 @@ def run_chimera_statistics(summaries: dict, samples: list[str], groups: dict,
     rows = [keys[s, d] for d in donors for s in used]
     split = {keys[s, d]: records[s, d] for s in used for d in donors}
 
-    contrasts = ds.build_contrasts(names, contrast_mode, reference) if several else []
-    comparisons = [(difference_group(b, donors), difference_group(o, donors))
-                   for b, o in contrasts]
-    comparisons += [(donor_group(g, ref_donor, several), donor_group(g, cmp_donor, several))
-                    for g in names]
+    contrasts, comparisons = donor_comparisons(names, donors, contrast_mode, reference)
     row_groups = [donor_group(groups[s], d, several) for d in donors for s in used]
     out = {
         'samples': rows + used,
@@ -471,7 +482,7 @@ def run_chimera_statistics(summaries: dict, samples: list[str], groups: dict,
                          f"({names_of.get(anchor, anchor)}).")
         keep = [k for k in counts.columns if k not in top]
         counts, denom = counts[keep], denom[keep]
-        diff = _difference(ds.logit_proportions(counts, denom), keys, used, donors)
+        diff = donor_difference(ds.logit_proportions(counts, denom), keys, used, donors)
         keep = measured(diff)
         left = [k for k in dict.fromkeys(dropped + list(counts.columns))
                 if k not in keep and k not in top]
@@ -500,7 +511,7 @@ def run_chimera_statistics(summaries: dict, samples: list[str], groups: dict,
                          "tests: " + ag_results._name_list([names_of.get(k, k) for k in dropped]))
         # The donors differ on the alleles by definition.
         meta = meta[~meta['channel'].isin(layout['channels'])]
-        diff = _difference(values[list(meta['feature'])], keys, used, donors)
+        diff = donor_difference(values[list(meta['feature'])], keys, used, donors)
         keep = measured(diff)
         meta = meta[meta['feature'].isin(keep)].reset_index(drop=True)
         diff = diff[keep]
