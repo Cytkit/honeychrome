@@ -13268,6 +13268,7 @@ class ClusterAnnotationTab(QWidget):
         self.scoring_combo = block_wheel(QComboBox())
         self.scoring_combo.addItem("Definitions", drc_cluster_id.SCORING_DEFINITIONS)
         self.scoring_combo.addItem("Definitions + expression", drc_cluster_id.SCORING_EXPRESSION)
+        self.scoring_combo.setCurrentIndex(self.scoring_combo.findData(drc_cluster_id.DEFAULT_SCORING))
         self.scoring_combo.setToolTip(
             "How Suggested Type is chosen.\n"
             "Definitions: the markers each cell type should and should not have.\n"
@@ -16073,7 +16074,7 @@ class PluginWidget(QWidget):
                         s.setValue('cluster_id_tissue', cat.tissue_combo.currentData() or '')
                     if hasattr(cat, 'scoring_combo'):
                         s.setValue('cluster_id_scoring', cat.scoring_combo.currentData()
-                                   or drc_cluster_id.SCORING_DEFINITIONS)
+                                   or drc_cluster_id.DEFAULT_SCORING)
                     if hasattr(cat, 'mem_reference_combo'):
                         s.setValue('cluster_id_mem_reference',
                                    cat.mem_reference_combo.currentData()
@@ -16523,7 +16524,7 @@ class PluginWidget(QWidget):
                 s, 'annotation_channels_checked')
             self._pending_cluster_id_species = s.value('cluster_id_species', 'human')
             self._pending_cluster_id_tissue = s.value('cluster_id_tissue', '')
-            self._pending_cluster_id_scoring = s.value('cluster_id_scoring', drc_cluster_id.SCORING_DEFINITIONS)
+            self._pending_cluster_id_scoring = s.value('cluster_id_scoring', drc_cluster_id.DEFAULT_SCORING)
             self._pending_cluster_id_mem_reference = s.value(
                 'cluster_id_mem_reference', drc_cluster_id.MEM_REFERENCE_CLUSTERS)
             self._pending_cluster_id_anchor = s.value('cluster_id_anchor', '')

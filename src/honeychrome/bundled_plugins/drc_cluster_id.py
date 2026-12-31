@@ -90,6 +90,7 @@ MEM_REFERENCE_CLUSTERS = 'clusters'
 # by these and the expected percentages of positive cells.
 SCORING_DEFINITIONS = 'definitions'
 SCORING_EXPRESSION = 'expression'
+DEFAULT_SCORING = SCORING_EXPRESSION
 
 # The pooled reference population is capped at ANCHOR_MAX_EVENTS events.
 # Each training sample contributes a seeded subsample of about twice its
@@ -1667,7 +1668,7 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
                                     live_mode: str = drc_run_align.JOIN_NONE,
                                     anchor: str | None = None,
                                     mem_reference: str = MEM_REFERENCE_CLUSTERS,
-                                    scoring: str = SCORING_DEFINITIONS):
+                                    scoring: str = DEFAULT_SCORING):
     """
     One-call pipeline for the Cluster Annotation tab's controls.
 

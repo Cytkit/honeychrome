@@ -365,7 +365,7 @@ biology.
 Kupffer cell. <i>Any</i> compares with every cell type of the species.</li>
 <li><b>Score by</b> chooses what is compared. <i>Definitions</i> uses only
 which markers each cell type should and should not have. <i>Definitions +
-expression</i> also compares the percentage of positive cells in the cluster,
+expression</i>, the default, also compares the percentage of positive cells in the cluster,
 marker by marker, with the percentage expected of each cell type, measured
 by CITE-seq, AbSeq and flow cytometry. The markers that define a cell type
 count double. In comparisons with hand-gated and model-gated human cells it
