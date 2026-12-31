@@ -32,6 +32,8 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
+from html import escape
+from itertools import combinations
 from pathlib import Path
 
 import pandas as pd
@@ -727,9 +729,15 @@ class EnrichmentTab(QWidget):
                          f"not run. Run tests: {tested}.</span>") + extra
             self.lbl_gate.setText(f"Samples per group — {text}. {need}.{extra}")
         else:
+            # The sample numbers can suffice while something else rules the
+            # comparison out, such as too few individuals behind the samples.
+            enough = any(a + b >= ag_fsea.MIN_TOTAL_SAMPLES and min(a, b) >= ag_fsea.MIN_GROUP_SAMPLES
+                         for a, b in combinations(counts.values(), 2))
+            why = (" ".join(escape(b['reason']) for b in blocked) if enough and blocked else
+                   f"{need}; with fewer, the permutation null is too coarse and set results are "
+                   "not reliable.")
             self.lbl_gate.setText(
-                f"<span style='color:#b00020'>Samples per group — {text}. {need}; with fewer, "
-                "the permutation null is too coarse and set results are not reliable.</span>")
+                f"<span style='color:#b00020'>Samples per group — {text}. {why}</span>")
         self.btn_run.setEnabled(bool(plans) and self._worker is None and bool(st.summaries))
         self._update_estimate()
         self._update_coherence_model()

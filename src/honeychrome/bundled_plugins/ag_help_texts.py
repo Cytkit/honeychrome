@@ -1168,6 +1168,10 @@ differences, so they cancel.</li>
 KO CD45.1+</i>: do the donors differ within these mice? In the control
 chimeras it shows which cell types differ between the strains without any
 knockout.</li>
+<li>In the figures each group keeps its colour: the compared donor in the
+full colour and the reference donor in a light tint of it. The sample PCA
+also draws the compared donor as triangles and the reference donor as
+circles.</li>
 <li>If a mouse gave several samples, such as several tissues, add a
 covariate that names the mouse and choose it under <b>Pair samples by</b>.
 Otherwise each tissue counts as a separate mouse and the p-values are too

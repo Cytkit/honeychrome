@@ -172,3 +172,29 @@ def test_enrichment_page_keeps_group_and_trend_results(qtbot):
     tab.cb_comparison.setCurrentIndex(texts.index('Spleen vs Blood'))
     assert tab._selected() == ('groups', 'Spleen vs Blood')
     assert tab.tbl_results.rowCount() == 1 and state.fsea['comparisons'] == [['Blood', 'Spleen']]
+
+
+def test_enrichment_says_which_number_is_too_small(qtbot):
+    """Enough samples from too few mice: the message is about the mice. Too
+    few samples: it is about the samples."""
+    import ag_fsea_ui
+    import automated_gating_tab as agt
+    from honeychrome.view_components.event_bus import EventBus
+    keys = [f'm{m}_t{t}.fcs' for m in range(8) for t in range(6)]
+    state = agt.GatingRunState(
+        summaries={k: {'populations': []} for k in keys}, run_samples=keys,
+        group_names=['KO', 'WT'], reference_group='WT', pairing='Mouse',
+        sample_groups={k: 'KO' if int(k[1]) < 5 else 'WT' for k in keys},
+        covariates={'Mouse': {k: k[:2] for k in keys}})
+    shown = list(keys)
+    tab = ag_fsea_ui.EnrichmentTab(state, EventBus(), _controller(), samples_fn=lambda: shown,
+                                   design_fn=lambda s: agt.statistics_design(state, s),
+                                   antigens_fn=dict, experiment_dir_fn=lambda: '')
+    qtbot.addWidget(tab)
+    tab._update_gate()
+    text = tab.lbl_gate.text()
+    assert 'only 8 individuals (KO: 5, WT: 3)' in text and '56 distinct' in text
+    assert 'in the two groups compared' not in text and not tab.btn_run.isEnabled()
+    shown[:] = keys[24:36]
+    tab._update_gate()
+    assert 'at least 30 samples in the two groups compared' in tab.lbl_gate.text()

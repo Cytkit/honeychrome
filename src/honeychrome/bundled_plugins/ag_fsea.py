@@ -1014,11 +1014,17 @@ def enough_relabellings(plans: list[dict], blocked: list[dict], min_relabelings:
             compared = (codes == 0) | (codes == plan['groups'].index(other))
             _perms, total, _exhaustive = individual_relabellings(codes, block, compared, 0)
             if total < int(min_relabelings):
-                n_ind = len({str(b) for b, c in zip(block, compared) if c})
+                n_of = {g: len({str(b) for b, c in zip(block, codes) if c == plan['groups'].index(g)})
+                        for g in (other, base)}
                 blocked.append({'comparison': f"{other} vs {base}",
-                                'reason': f"{other} vs {base}: {n_ind} individuals give {total} distinct "
-                                          f"labellings; enrichment needs at least {int(min_relabelings)} "
-                                          "(the least distinct labellings setting)."})
+                                'reason': f"{other} vs {base}: the samples come from only "
+                                          f"{sum(n_of.values())} individuals ("
+                                          + ", ".join(f"{g}: {n}" for g, n in n_of.items())
+                                          + "), and the test shuffles individuals between the "
+                                          f"groups, not samples. That gives {total} distinct "
+                                          "labellings, so no p-value could be below about "
+                                          f"{1 / max(total, 1):.2g}; enrichment needs at least "
+                                          f"{int(min_relabelings)} (Least distinct labellings)."})
             else:
                 ok.append((base, other))
         if ok:

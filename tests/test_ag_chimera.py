@@ -266,6 +266,7 @@ def _statistics(qtbot, tab):
 
 @pytest.mark.ui
 def test_pages(page, qtbot):
+    import automated_gating_tab as agt
     assert not page.chimera_box.isHidden() and 'neg cells are compared' in page.lbl_chimera.text()
     _statistics(qtbot, page)
     stats = page.state.stats
@@ -286,6 +287,15 @@ def test_pages(page, qtbot):
     assert 'neg compared with pos cells' in page._settings_text(page.state.gated_samples())
     page._on_show_pca()
     assert len(page.state.pca['scores']) == 16
+    # Every group and donor has its own colour, and each donor its shape.
+    groups = list(dict.fromkeys(page.state.pca['groups']))
+    colours = agt._group_colours(page.state)
+    assert len(groups) == 4 and len({colours[g] for g in groups}) == 4
+    markers = ch.group_markers(stats)
+    assert list(markers) == ['WT pos', 'WT neg', 'KO pos', 'KO neg']
+    assert markers['WT pos'] == markers['KO pos'] != markers['KO neg']
+    page._on_move_group(1)
+    assert set(page.state.group_colors) <= {'WT', 'KO'}
     _wait(qtbot, page)
 
 

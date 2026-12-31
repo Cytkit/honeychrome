@@ -337,13 +337,7 @@ def _group_colours(state) -> dict:
                for i, g in enumerate(state.group_names)}
     chimera = (state.stats or {}).get('chimera')
     if chimera:
-        # A donor has the same colour in every group; the difference between
-        # the donors has the colour of its group.
-        free = [c for c in GROUP_COLOURS if c not in colours.values()] or list(GROUP_COLOURS)
-        donors = {chimera['reference']: free[0], chimera['compared']: free[1 % len(free)]}
-        for name, (group, donor) in chimera['groups'].items():
-            colours[name] = donors[donor] if donor else colours.get(group, free[0])
-        colours = {**donors, **colours}
+        colours.update(ag_chimera.group_colours(chimera, colours))
     return colours
 
 
@@ -2822,7 +2816,8 @@ class ResultsTab(QWidget):
         new = row + step
         if row < 0 or not 0 <= new < len(st.group_names):
             return
-        st.group_colors = _group_colours(st)
+        colours = _group_colours(st)
+        st.group_colors = {g: colours[g] for g in st.group_names}
         st.group_names.insert(new, st.group_names.pop(row))
         self._populate_groups()
         self._populate_stats_choices()
@@ -5232,8 +5227,9 @@ class ResultsTab(QWidget):
             makers = []
             if st.pca:
                 pca, colours = st.pca, _group_colours(st)
+                markers = ag_chimera.group_markers(st.stats)
                 makers.append(("Sample PCA", lambda: ag_report.make_pca_figure(
-                    pca, is_dark, group_colours=colours)))
+                    pca, is_dark, group_colours=colours, group_markers=markers)))
             res = st.predictive
             if res:
                 summary = res['summary']
@@ -5641,12 +5637,14 @@ class ResultsTab(QWidget):
                                          else ('% of parent', '%'))
         # The comparison is in the title, so the columns name only what differs.
         columns = {g: chimera['groups'][g][0 if difference else 1] for g in comp}
+        colours = _group_colours(st)
         label = _population_labels(st.gate_defs()).get(pop_key, pop_key)
         result = ag_results.population_result(st.stats, pop_key, _comparison_label(*comp),
                                               st.fdr_scope, kind=measure)
         return {'gate_def': eff, 'pop': pop, 'panels': panels,
                 'values': {g: values.get(g, []) for g in shown}, 'groups': list(columns.values()),
                 'plot_values': {name: plot_values.get(g, []) for g, name in columns.items()},
+                'group_colours': {name: colours[g] for g, name in columns.items()},
                 'value_label': value_label, 'value_suffix': value_suffix, 'result': result,
                 'label': label, 'title': f"{label} — {_comparison_label(*comp)}",
                 'p_text': ag_report.p_value_text(result), 'trend': None, 'trend_percent': None}
@@ -5784,7 +5782,8 @@ class ResultsTab(QWidget):
             fig = ag_report.make_group_values_figure(
                 data['plot_values'], data['groups'], f"{data['label']}: {data['value_label']}",
                 data['p_text'], is_dark=_is_dark_palette(),
-                group_colours=_group_colours(self.state), value_label=data['value_label'],
+                group_colours=data.get('group_colours') or _group_colours(self.state),
+                value_label=data['value_label'],
                 value_suffix=data['value_suffix'])
             canvas = scrollable_canvas_class()(fig)
             canvas.setFixedSize(int(size * 1.3), size + 60)
@@ -5864,7 +5863,8 @@ class ResultsTab(QWidget):
         return ag_report.make_population_comparison_figure(
             data['gate_def'], data['pop'], data['panels'] if self.state.display else [],
             self._result_transforms(), labels, data['plot_values'], data['groups'], data['title'],
-            data['p_text'], group_colours=_group_colours(self.state), trend=data.get('trend'),
+            data['p_text'], group_colours=data.get('group_colours') or _group_colours(self.state),
+            trend=data.get('trend'),
             trend_percent=data.get('trend_percent'), value_label=data['value_label'],
             value_suffix=data['value_suffix'])
 
@@ -5987,7 +5987,7 @@ class ResultsTab(QWidget):
             stats=st.stats, pval_threshold=st.pval_threshold, fc_threshold=st.fc_threshold,
             marker_threshold=st.marker_threshold, fdr_scope=st.fdr_scope,
             build_figures=build_result_figures, pca=st.pca or None,
-            group_colours=_group_colours(st),
+            group_colours=_group_colours(st), group_markers=ag_chimera.group_markers(st.stats),
             predictive=st.predictive or None,
             populations=[(k, _population_labels(st.gate_defs()).get(k, k))
                          for k in st.report_populations],

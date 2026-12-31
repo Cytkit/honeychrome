@@ -55,6 +55,9 @@ MIN_MIXED_SAMPLES = 3
 #: What a donor difference in frequency or counts is, for axes.
 DIFFERENCE_LABEL = 'log2 odds ratio'
 
+#: Share of white in the colour of a group's reference donor.
+REFERENCE_TINT = 0.6
+
 MODES = {
     'auto': "Automatic (when CD45.1/CD45.2 is gated)",
     'on': "On",
@@ -522,6 +525,33 @@ def is_difference(stats: dict, group: str) -> bool:
     """Whether a column group of *stats* holds donor differences."""
     entry = ((stats or {}).get('chimera') or {}).get('groups', {}).get(group)
     return bool(entry) and not entry[1]
+
+
+def _tint(colour: str, share: float) -> str:
+    """*colour* ('#rrggbb') mixed with *share* of white."""
+    parts = [int(colour[i:i + 2], 16) for i in (1, 3, 5)]
+    return '#' + ''.join(f'{round(c + (255 - c) * share):02x}' for c in parts)
+
+
+def group_colours(chimera: dict, colours: dict) -> dict:
+    """{column group: colour} for the 'chimera' entry of a result, from
+    *colours* ({group of samples: '#rrggbb'}): each group's colour for its
+    compared donor and its donor difference, a light tint of it for its
+    reference donor."""
+    return {name: _tint(colours[group], REFERENCE_TINT) if donor == chimera['reference']
+            else colours[group]
+            for name, (group, donor) in chimera['groups'].items() if group in colours}
+
+
+def group_markers(stats: dict | None) -> dict | None:
+    """{column group: matplotlib marker} by donor (circles for the reference
+    donor, triangles for the compared one), in the order the groups are
+    listed, or None for a result without donors."""
+    chimera = (stats or {}).get('chimera')
+    if not chimera:
+        return None
+    return {name: 'o' if donor == chimera['reference'] else '^'
+            for name, (_group, donor) in chimera['groups'].items() if donor}
 
 
 def donor_rows(stats: dict) -> dict:
