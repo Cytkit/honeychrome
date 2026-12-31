@@ -315,6 +315,7 @@ time_qc_help_text = '''
 <li>If you copy a sample's Time gate to its group, only the start and end are copied. The bad stretches belong to that one acquisition.</li>
 <li>Single-stain controls are left alone unless you include them, because their events decide the spectra.</li>
 <li>A sample needs about 3,000 events to be checked. A lasting change, such as a new flow rate setting part way through, is not removed.</li>
+<li>When the signal jumps through much of an acquisition, the jumps look usual for that sample and are kept. Such samples are marked <b>To review</b> in the Notes. The Sample tab shades a proposed second cut in amber; it is made only if you press <b>Make Second Cut</b>.</li>
 </ul>
 <p><b>Run</b> and <b>Plate</b> show how the instrument did over the whole run. A flow rate that falls from sample to sample points to a clog building up. A median signal that drifts points to the lasers, the fluidics or the staining time. A row, column or corner that stands out points to the plate or the sampler. The start time and the well come from the FCS files; plots that need them say so when they are missing.</p>
 '''

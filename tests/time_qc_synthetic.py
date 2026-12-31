@@ -18,10 +18,12 @@ CONTROL = 'Raw/Single stain controls/FITC.fcs'
 TICK = 0.0001
 
 
-def acquisition(n=30000, seed=0, rate=5000.0, clog=None, start=0.0, tick=TICK, distinct=True):
+def acquisition(n=30000, seed=0, rate=5000.0, clog=None, start=0.0, tick=TICK, distinct=True, jumps=0):
     """Events in RAW_PNN order. *clog*: (first, last) fraction of the events
     during which the flow is six times slower and SSC and B1 are brighter.
     *start*: fraction at the start that is slow and dim.
+    *jumps*: number of evenly spaced stretches, together 45 % of the events,
+    in which B2 is brighter while the flow stays the same.
     *distinct*: no two events share a clock tick."""
     rng = np.random.default_rng(seed)
     gaps = rng.exponential(1.0 / rate, n)
@@ -35,6 +37,8 @@ def acquisition(n=30000, seed=0, rate=5000.0, clog=None, start=0.0, tick=TICK, d
         a = int(start * n)
         gaps[:a] *= 5
         signal[:a, 0] *= 0.4
+    if jumps:
+        signal[np.arange(n) * jumps / n % 1 >= 0.55, 3] *= 2
     ticks = np.round(np.cumsum(gaps) / tick)
     if distinct:
         ticks = np.maximum.accumulate(ticks - np.arange(n)) + np.arange(n)

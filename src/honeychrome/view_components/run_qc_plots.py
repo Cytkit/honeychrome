@@ -24,6 +24,7 @@ from honeychrome.view_components.exportable_plot_widget import apply_plot_theme
 
 PLATE_COLOURS = ('#4477AA', '#EE6677', '#228833', '#CCBB44', '#66CCEE', '#AA3377')
 REMOVED_COLOUR = '#CC3311'
+PROPOSED_COLOUR = '#DDAA33'
 LINE_COLOUR = '#4477AA'
 NO_PLATE = 'No plate'
 _LARGE_PLATE = (16, 24)
@@ -175,8 +176,8 @@ def make_plate_figure(table: pd.DataFrame, metric: str):
 @_styled
 def make_sample_figure(result, name: str):
     """How one acquisition went: the flow rate, and the largest shift of any
-    channel's signal, in each time slice. Stretches time QC removed are
-    shaded."""
+    channel's signal, in each time slice. Stretches that are left out are
+    shaded red, and those of a second cut that has not been made amber."""
     from matplotlib.figure import Figure
 
     fig = Figure(figsize=(9, 4), layout='constrained')
@@ -192,10 +193,12 @@ def make_sample_figure(result, name: str):
     signal.set_ylim(bottom=0)
     signal.set_xlabel('Time (s)')
     removed = bins['removed'].astype(bool)
-    edges = np.diff(np.concatenate(([0], removed.astype(int), [0])))
-    for first, last in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1) - 1):
-        for ax in (flow, signal):
-            ax.axvspan(bins['start'][first], ends[last], color=REMOVED_COLOUR, alpha=0.25, linewidth=0)
+    for shaded, colour, alpha in ((removed, REMOVED_COLOUR, 0.25),
+                                  (bins['proposed'].astype(bool) & ~removed, PROPOSED_COLOUR, 0.35)):
+        edges = np.diff(np.concatenate(([0], shaded.astype(int), [0])))
+        for first, last in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1) - 1):
+            for ax in (flow, signal):
+                ax.axvspan(bins['start'][first], ends[last], color=colour, alpha=alpha, linewidth=0)
     fig.suptitle(f'{name}: {100 * result.summary["fraction_removed"]:.1f}% of events removed')
     _ticks(flow, signal)
     return fig

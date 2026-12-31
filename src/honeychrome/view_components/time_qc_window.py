@@ -39,7 +39,8 @@ COLUMN_HELP = {
               'the main window.',
     'Plate': 'Plate name written by the cytometer, if any.',
     'Well': 'Well the sample was acquired from, if the file says so.',
-    'Notes': 'What stands out about the sample: much of it removed, or a flow unlike the rest of the run.',
+    'Notes': 'What stands out about the sample: a second cut to review, much of it removed, or a flow unlike the '
+             'rest of the run.',
     'Start': 'When the acquisition started.',
     'Events': 'Events in the file.',
     'Removed (%)': 'Events in the stretches time QC found disturbed.',
@@ -92,6 +93,7 @@ class TimeQCWindow(QDialog):
         self._shown_key = None
         self._wheel_blocker = WheelBlocker(self)
         self.results, stored = time_qc.load_results(controller.experiment_dir)
+        self._run_settings = {**time_qc.DEFAULT_SETTINGS, **stored}
         self.layout_info = {}
         self._build(stored)
         self._show_results()
@@ -169,20 +171,23 @@ class TimeQCWindow(QDialog):
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.tabs = QTabWidget()
-        self._pages = {}
+        self._pages, self._tab_pages = {}, {}
         for name, text in (
                 ('Run', 'Each sample against the time it was acquired. The dashed lines enclose the usual range of '
                         'the run and samples outside it are ringed. Hover over a point for its name.'),
                 ('Plate', 'The same measure on a map of the plate, to see edge effects, a bad row or column, or a '
                           'drift along the order of acquisition. Hover over a well for its sample.'),
                 ('Sample', 'The flow rate, and the largest change of any channel\'s signal, over one '
-                           'acquisition. The shaded stretches were found '
-                           'disturbed. Click a sample in the table to choose it.')):
+                           'acquisition. The stretches shaded red are left out. Those shaded amber are a proposed '
+                           'second cut. Click a sample in the table to choose it.')):
             page = QWidget()
             QVBoxLayout(page).setContentsMargins(0, 0, 0, 0)
             page.setWhatsThis(text)
-            self.tabs.addTab(page, name)
             self._pages[name] = page
+            if name == 'Sample':
+                page = self._with_review_bar(page)
+            self.tabs.addTab(page, name)
+            self._tab_pages[name] = page
         splitter.addWidget(self.tabs)
         self._table_holder = QWidget()
         QVBoxLayout(self._table_holder).setContentsMargins(0, 0, 0, 0)
@@ -192,7 +197,34 @@ class TimeQCWindow(QDialog):
         splitter.setChildrenCollapsible(False)
         splitter.setSizes([450, 240])
         layout.addWidget(splitter, stretch=1)
-        guard_while_busy(self.controller, self.run_button, self.remove_button)
+        guard_while_busy(self.controller, self.run_button, self.remove_button, self.cut_button)
+
+    def _with_review_bar(self, page: QWidget) -> QWidget:
+        """*page* below the text and buttons for reviewing a second cut."""
+        holder = QWidget()
+        layout = QVBoxLayout(holder)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.review_bar = QWidget()
+        row = QHBoxLayout(self.review_bar)
+        row.setContentsMargins(6, 4, 6, 0)
+        self.review_text = QLabel()
+        self.review_text.setWordWrap(True)
+        self.cut_button = QPushButton()
+        self.cut_button.clicked.connect(self._on_cut)
+        self.decline_button = QPushButton('Keep These Events')
+        self.decline_button.setToolTip('Do not make the second cut, and mark the sample as reviewed. The Time gate '
+                                       'stays as it is.')
+        self.decline_button.clicked.connect(lambda: self._decide(time_qc.DECLINED))
+        self.next_button = QPushButton('Next to Review')
+        self.next_button.setToolTip('Show the next sample whose second cut has not been decided.')
+        self.next_button.clicked.connect(self._show_next)
+        row.addWidget(self.review_text, stretch=1)
+        for button in (self.cut_button, self.decline_button, self.next_button):
+            row.addWidget(button)
+        layout.addWidget(self.review_bar)
+        layout.addWidget(page, stretch=1)
+        self.review_bar.hide()
+        return holder
 
     def _build_advanced(self, values: dict) -> QWidget:
         holder = QWidget()
@@ -209,7 +241,13 @@ class TimeQCWindow(QDialog):
                 ('consecutive_bins', 'Shortest stable stretch (slices)', 1, 50, 1,
                  'A stable stretch between two disturbances is removed too when it is shorter than this.'),
                 ('flag_removed', 'Point out samples losing more than (%)', 1, 100, 100,
-                 'Samples losing more than this share of their events are pointed out in the Notes.')):
+                 'Samples losing more than this share of their events are pointed out in the Notes.'),
+                ('review_shift', 'Propose a second cut for shifts above (%)', 5, 100, 100,
+                 'Time slices that were kept although a channel\'s signal shifts by more than this are proposed for a '
+                 'second cut. The shift is the change in the share of events above a quartile of the channel. Lower '
+                 'proposes more.'),
+                ('review_events', 'Smallest second cut to review (% of events)', 1, 100, 100,
+                 'A second cut is proposed only when it holds at least this share of the sample\'s events.')):
             whole = key != 'mad'
             box = QSpinBox() if whole else QDoubleSpinBox()
             box.setRange(low, high)
@@ -297,20 +335,25 @@ class TimeQCWindow(QDialog):
         if cancelled:
             self.status.setText('Stopped. Nothing was changed.')
             return
+        for key, result in results.items():
+            time_qc.keep_decision(result, self.results.get(key), self._run_settings)
         self.results.update(results)
         self.layout_info.update(layout)
-        try:
-            time_qc.save_results(self.controller.experiment_dir, self.results, self._run_settings)
-        except OSError as exc:
-            logger.exception('Time QC: results not saved')
-            failed_save = f' The results could not be saved ({exc.strerror or exc}).'
-        else:
-            failed_save = ''
+        failed_save = self._save()
         if self._set_gates:
             time_qc.apply_results(self.controller, results)
             self._request_autosave()
         self._show_results()
         self.status.setText(self._outcome(results, failed) + failed_save)
+
+    def _save(self) -> str:
+        """Store the results; returns what to tell the user if that failed."""
+        try:
+            time_qc.save_results(self.controller.experiment_dir, self.results, self._run_settings)
+        except OSError as exc:
+            logger.exception('Time QC: results not saved')
+            return f' The results could not be saved ({exc.strerror or exc}).'
+        return ''
 
     def _outcome(self, results: dict, failed: list) -> str:
         cleaned = [r for r in results.values() if r.summary['n_removed']]
@@ -320,6 +363,9 @@ class TimeQCWindow(QDialog):
         unset = [r for r in results.values() if not r.summary['checked']]
         if unset:
             lines.append(f'{len(unset)} could not be cleaned: see the Notes.')
+        review = len(self._to_review())
+        if review:
+            lines.append(f'{review} to review: the signal still shifts, and a second cut is proposed in the Sample tab.')
         if failed:
             lines.append(f'{len(failed)} could not be read: {", ".join(failed[:3])}'
                          + (' and others.' if len(failed) > 3 else '.'))
@@ -367,8 +413,9 @@ class TimeQCWindow(QDialog):
         self.metric_combo.blockSignals(False)
         self._fill_table()
         self._draw_run()
-        key = self._shown_key if self._shown_key in self.results else self._table.loc[
-            self._table['Removed'].idxmax(), 'key']
+        key = self._shown_key
+        if key not in self.results:
+            key = next(iter(self._to_review()), self._table.loc[self._table['Removed'].idxmax(), 'key'])
         self._draw_sample(key)
 
     def _fill_table(self):
@@ -407,11 +454,18 @@ class TimeQCWindow(QDialog):
         order = self.table_view.model().value(row, 0)
         return self._table.loc[self._table['Order'] == order, 'key'].iloc[0]
 
+    def _select(self, key: str):
+        """Select the row of a sample, which shows it in the Sample tab."""
+        for row in range(self.table_view.model().rowCount()):
+            if self._key_at(row) == key:
+                self.table_view.selectRow(row)
+                return
+
     def _on_row_selected(self):
         rows = self.table_view.selectionModel().selectedRows()
         if len(rows) == 1:
             self._draw_sample(self._key_at(rows[0].row()))
-            self.tabs.setCurrentWidget(self._pages['Sample'])
+            self.tabs.setCurrentWidget(self._tab_pages['Sample'])
 
     def _open_sample(self, index):
         self.bus.loadSampleRequested.emit(self._key_at(index.row()))
@@ -443,6 +497,62 @@ class TimeQCWindow(QDialog):
             self._figure('Sample', run_qc_plots.make_sample_figure(result, name), f'Time QC {Path(key).stem}')
         else:
             self._message('Sample', f'{name}: {result.summary["message"]}.')
+        self._show_review(result)
+
+    # --- Second cut -------------------------------------------------------
+
+    def _to_review(self) -> list:
+        """Keys of the samples with an undecided second cut, in table order."""
+        return [key for key in self._table['key'] if self.results[key].summary['second_cut'] == time_qc.PROPOSED]
+
+    def _show_review(self, result):
+        summary = result.summary
+        state = summary['second_cut']
+        self.review_bar.setVisible(bool(state))
+        if not state:
+            return
+        made = state == time_qc.MADE
+        share = f'{100 * summary["fraction_proposed"]:.1f}% of the events'
+        self.review_text.setText({
+            time_qc.PROPOSED: f'The signal still shifts, mostly in {summary["second_cut_channel"]}. A second cut '
+                              f'(amber) would leave out another {share}.',
+            time_qc.MADE: f'Second cut made: another {share} left out.',
+            time_qc.DECLINED: f'Reviewed: the second cut (amber, {share}) was not made.',
+        }[state])
+        self.cut_button.setText('Undo Second Cut' if made else 'Make Second Cut')
+        self.cut_button.setToolTip(
+            'Put these events back.' if made else
+            'Leave the amber stretches out too. This sets the sample\'s Time gate in the Raw Data and Unmixed Data '
+            'tabs, in place of the one it has now.')
+        self.decline_button.setVisible(state == time_qc.PROPOSED)
+        self.next_button.setEnabled(any(key != self._shown_key for key in self._to_review()))
+
+    @Slot()
+    def _on_cut(self):
+        made = self.results[self._shown_key].summary['second_cut'] == time_qc.MADE
+        self._decide(time_qc.PROPOSED if made else time_qc.MADE)
+
+    def _decide(self, state: str):
+        """Record the decision on the sample shown, and follow it in its Time gate."""
+        key, result = self._shown_key, self.results[self._shown_key]
+        gate_changes = time_qc.MADE in (state, result.summary['second_cut'])
+        time_qc.decide_second_cut(result, state, self._run_settings)
+        failed_save = self._save()
+        if gate_changes:
+            time_qc.apply_results(self.controller, {key: result})
+            self._request_autosave()
+        self._show_results()
+        left = len(self._to_review())
+        self.status.setText((f'{left} sample{"" if left == 1 else "s"} left to review.' if left
+                             else 'All second cuts have been reviewed.') + failed_save)
+
+    @Slot()
+    def _show_next(self):
+        waiting = self._to_review()
+        order = list(self._table['key'])
+        at = order.index(self._shown_key)
+        following = [key for key in waiting if order.index(key) > at] or waiting
+        self._select(following[0])
 
     def _message(self, page: str, text: str):
         label = QLabel(text)

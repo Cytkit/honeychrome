@@ -67,6 +67,51 @@ def test_cancel_changes_nothing(qtbot, window):
     assert not window.controller.job_gate.is_held()
 
 
+JUMPING, ALSO_JUMPING = 'Raw/jumping.fcs', 'Raw/jumping too.fcs'
+
+
+def test_reviewing_second_cuts(qtbot, tmp_path):
+    controller = synthetic.make_experiment(tmp_path, {
+        STEADY: dict(seed=2), JUMPING: dict(seed=5, jumps=4), ALSO_JUMPING: dict(seed=6, jumps=5)})
+    controller.bus = EventBus()
+    window = TimeQCWindow(controller.bus, controller)
+    qtbot.addWidget(window)
+    window.show()
+    _run(qtbot, window)
+    window.tabs.setCurrentWidget(window._tab_pages['Sample'])
+    assert '2 to review' in window.status.text()
+    assert window._shown_key == JUMPING and window.review_bar.isVisible()
+    kept = window.results[JUMPING].summary['n_removed']
+
+    window.cut_button.click()
+    result = window.results[JUMPING]
+    assert result.summary['n_removed'] > kept and '1 sample left' in window.status.text()
+    for scope in ('raw', 'unmixed'):
+        gate = controller.custom_sample_gates[scope][JUMPING]['Time gate']
+        low, high, excluded = result.time_window()
+        assert gate.excluded_ranges == excluded and len(excluded) >= 3
+    assert window.table_view.model().rowCount() == 3 and not window.decline_button.isVisible()
+
+    window.next_button.click()
+    assert window._shown_key == ALSO_JUMPING
+    assert window._key_at(window.table_view.selectionModel().selectedRows()[0].row()) == ALSO_JUMPING
+    window.decline_button.click()
+    assert 'All second cuts' in window.status.text() and not window.next_button.isEnabled()
+    notes = dict(zip(window._table['key'], window._table['Notes']))
+    assert notes[JUMPING].startswith('Second cut made') and 'not made' in notes[ALSO_JUMPING]
+    stored, _ = time_qc.load_results(controller.experiment_dir)
+    assert [stored[k].summary['second_cut'] for k in (JUMPING, ALSO_JUMPING, STEADY)] == ['made', 'declined', '']
+
+    _run(qtbot, window)
+    assert window.results[JUMPING].summary['second_cut'] == 'made' and 'to review' not in window.status.text()
+    window._draw_sample(JUMPING)
+    window.cut_button.click()
+    assert window.results[JUMPING].summary['n_removed'] == kept
+    window._draw_sample(STEADY)
+    assert not window.review_bar.isVisible()
+    window.shutdown()
+
+
 def test_undo(qtbot, window, monkeypatch):
     _run(qtbot, window)
     monkeypatch.setattr(QMessageBox, 'question', lambda *a, **k: QMessageBox.StandardButton.Yes)

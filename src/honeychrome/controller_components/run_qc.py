@@ -20,9 +20,11 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from honeychrome.controller_components.time_qc import MAD_SCALE
+from honeychrome.controller_components.time_qc import DECLINED, MAD_SCALE, MADE, PROPOSED
 
 OUTLIER_MADS = 3.0
+SECOND_CUT_NOTES = {PROPOSED: 'To review: the signal still shifts', MADE: 'Second cut made',
+                    DECLINED: 'Reviewed: second cut not made'}
 MIN_SAMPLES = 5
 MEDIAN_PREFIX = 'Median signal: '
 
@@ -94,7 +96,7 @@ def _notes(table: pd.DataFrame, results: dict) -> list:
     notes = []
     for key, flow, variation in zip(table['key'], table['Flow rate'], table['Flow unevenness']):
         summary = results[key].summary
-        found = [summary['message']] if summary['message'] else []
+        found = [note for note in (SECOND_CUT_NOTES.get(summary['second_cut']), summary['message']) if note]
         if summary['flagged']:
             found.append('Much of the sample was removed')
         if rate is not None and flow < rate[0]:

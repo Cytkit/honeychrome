@@ -81,6 +81,47 @@ def test_a_coarse_clock_is_not_a_disturbance():
     assert 0.015 < clogged.summary['fraction_removed'] < 0.04
 
 
+JUMPING = dict(n=30000, seed=5, jumps=4)
+
+
+def test_a_signal_that_keeps_jumping_gets_a_proposed_second_cut():
+    events = acquisition(**JUMPING)
+    result = _check(events)
+    summary, cut = result.summary, result.bins['proposed']
+    assert (summary['second_cut'], summary['second_cut_channel']) == (time_qc.PROPOSED, 'B2-A')
+    assert summary['fraction_proposed'] == pytest.approx(0.45, abs=0.05)
+    assert summary['fraction_removed'] < 0.05 and not (cut & result.bins['removed']).any()
+    before = result.keep()
+
+    time_qc.decide_second_cut(result, time_qc.MADE)
+    jumped = np.arange(len(events)) * 4 / len(events) % 1 >= 0.55
+    assert (result.keep() == ~jumped).mean() > 0.95
+    assert result.summary['flagged']
+    time_qc.decide_second_cut(result, time_qc.DECLINED)
+    np.testing.assert_array_equal(result.keep(), before)
+    assert not result.summary['flagged']
+
+
+def test_no_second_cut_for_ordinary_samples():
+    for arguments in synthetic.SAMPLES.values():
+        result = _check(acquisition(**arguments))
+        assert result.summary['second_cut'] == '' and not result.bins['proposed'].any()
+        with pytest.raises(ValueError):
+            time_qc.decide_second_cut(result, time_qc.MADE)
+
+
+def test_a_decision_is_kept_while_the_proposal_is_the_same():
+    earlier, again, other = (_check(acquisition(**{**JUMPING, 'seed': seed})) for seed in (5, 5, 6))
+    time_qc.decide_second_cut(earlier, time_qc.MADE)
+    time_qc.keep_decision(again, earlier)
+    assert again.summary['second_cut'] == time_qc.MADE
+    np.testing.assert_array_equal(again.keep(), earlier.keep())
+    other.bins['proposed'][0] = ~other.bins['proposed'][0]
+    time_qc.keep_decision(other, earlier)
+    assert other.summary['second_cut'] == time_qc.PROPOSED
+    time_qc.keep_decision(other, None)
+
+
 def test_too_few_events_are_left_alone():
     result = _check(acquisition(n=2500, clog=(0.4, 0.5)))
     assert result.keep().all() and not result.summary['checked']

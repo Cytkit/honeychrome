@@ -30,6 +30,12 @@ The method in detail:
    not.
 4. Fewer than ``consecutive_bins`` unflagged slices between two flagged ones
    are left out too.
+5. When the signal jumps through much of an acquisition, the jumps widen the
+   usual wobble and are kept. Slices that are kept although a fraction in
+   step 2 lies more than ``review_shift`` from its median form the proposed
+   second cut, with the short gaps between them as in step 4. It is offered
+   when it holds at least ``review_events`` of the events, and nothing is
+   left out until a person has approved it (``decide_second_cut``).
 
 This is a translation of ``qc.time`` in the AutoGating R package, with the
 same defaults. The approach follows the published descriptions of PeacoQC
@@ -81,10 +87,13 @@ DEFAULT_SETTINGS = {
     'rate_window': 51,
     'consecutive_bins': 5,
     'flag_removed': 0.2,
+    'review_shift': 0.3,
+    'review_events': 0.05,
 }
 
 BIN_COLUMNS = ('first', 'last', 'start', 'end', 'rate', 'shift', 'signal_flag', 'rate_flag',
-               'consecutive_flag', 'removed')
+               'consecutive_flag', 'removed', 'proposed')
+PROPOSED, MADE, DECLINED = 'proposed', 'made', 'declined'     # states of a second cut
 _MAX_BLOCK_VALUES = 40_000_000  # values read from a file at once
 
 
@@ -105,9 +114,14 @@ class TimeQCResult:
                     interruptions (times the acquisition was stopped and
                     resumed), duration, events_per_second (median over
                     slices), rate_variation (robust coefficient of variation
-                    of the events per second), and message.
+                    of the events per second), message, second_cut (empty
+                    without one, else PROPOSED, MADE or DECLINED),
+                    fraction_proposed (share of the events in it) and
+                    second_cut_channel (the channel that shifts in most of
+                    it).
     bins          : {column: array}, one value per slice (BIN_COLUMNS).
-                    ``rate`` is in events per unit of the Time channel.
+                    ``rate`` is in events per unit of the Time channel;
+                    ``proposed`` marks the second cut, whatever its state.
     shift_channel : per slice, the channel with the largest shift.
     medians       : {channel: median over the whole sample}.
     """
@@ -259,6 +273,7 @@ def time_qc(channel_blocks, time: np.ndarray, settings: dict | None = None) -> T
         'flagged': False, 'checked': False, 'interruptions': 0,
         'duration': float(time.max() - time.min()) if n else 0.0,
         'events_per_second': float('nan'), 'rate_variation': float('nan'), 'message': '',
+        'second_cut': '', 'fraction_proposed': 0.0, 'second_cut_channel': '',
     }
     if n_bins < int(settings['min_bins']):
         summary['message'] = f'Too few events to check ({n:,})'
@@ -304,9 +319,55 @@ def time_qc(channel_blocks, time: np.ndarray, settings: dict | None = None) -> T
     bins = {
         'first': first, 'last': last, 'start': time[first], 'end': np.append(time[first[1:]], np.inf),
         'rate': rate, 'shift': shift, 'signal_flag': signal, 'rate_flag': rate_flag,
-        'consecutive_flag': consecutive, 'removed': removed,
+        'consecutive_flag': consecutive, 'removed': removed, 'proposed': np.zeros(n_bins, dtype=bool),
     }
-    return TimeQCResult(summary, bins, [str(c) for c in shift_channel], medians)
+    result = TimeQCResult(summary, bins, [str(c) for c in shift_channel], medians)
+    _propose_second_cut(result, settings)
+    return result
+
+
+def _propose_second_cut(result: TimeQCResult, settings: dict):
+    """Fill in the second cut of a result that has none yet (step 5)."""
+    summary, bins = result.summary, result.bins
+    removed = bins['removed'].astype(bool)
+    shifted = ~removed & (bins['shift'] > settings['review_shift'])
+    cut = removed | shifted
+    proposed = (cut | _short_gaps(cut, int(settings['consecutive_bins']))) & ~removed
+    counts = bins['last'] - bins['first'] + 1
+    share = float(counts[proposed].sum() / summary['n_events'])
+    offered = share >= settings['review_events'] and not (removed | proposed).all()
+    bins['proposed'] = proposed if offered else np.zeros(len(removed), dtype=bool)
+    summary['second_cut'] = PROPOSED if offered else ''
+    summary['fraction_proposed'] = share if offered else 0.0
+    summary['second_cut_channel'] = ''
+    if offered:
+        channels, times = np.unique(np.asarray(result.shift_channel)[shifted], return_counts=True)
+        summary['second_cut_channel'] = str(channels[times.argmax()])
+
+
+def decide_second_cut(result: TimeQCResult, state: str, settings: dict | None = None):
+    """Leave the proposed second cut out (MADE), keep its events (DECLINED),
+    or return to the open proposal (PROPOSED)."""
+    summary, bins = result.summary, result.bins
+    if not summary['second_cut']:
+        raise ValueError('No second cut was proposed for this sample.')
+    proposed, removed = bins['proposed'].astype(bool), bins['removed'].astype(bool)
+    bins['removed'] = removed | proposed if state == MADE else removed & ~proposed
+    counts = bins['last'] - bins['first'] + 1
+    summary['n_removed'] = int(counts[bins['removed']].sum())
+    summary['fraction_removed'] = summary['n_removed'] / summary['n_events']
+    limit = {**DEFAULT_SETTINGS, **(settings or {})}['flag_removed']
+    summary['flagged'] = bool(summary['fraction_removed'] > limit)
+    summary['second_cut'] = state
+
+
+def keep_decision(result: TimeQCResult, earlier: TimeQCResult | None, settings: dict | None = None):
+    """Repeat the decision made on *earlier*, a previous check of the sample,
+    if the second cut proposed is still the same."""
+    state = earlier.summary['second_cut'] if earlier is not None else ''
+    if state in (MADE, DECLINED) and result.summary['second_cut'] \
+            and np.array_equal(earlier.bins['proposed'], result.bins['proposed']):
+        decide_second_cut(result, state, settings)
 
 
 # ---------------------------------------------------------------------------
@@ -655,9 +716,15 @@ def load_results(experiment_dir) -> tuple:
                     bins = dict(zip(BIN_COLUMNS, stored[f'bins_{number}']))
                     for column in ('first', 'last'):
                         bins[column] = bins[column].astype(np.int64)
-                    for column in ('signal_flag', 'rate_flag', 'consecutive_flag', 'removed'):
-                        bins[column] = bins[column].astype(bool)
-                results[entry['key']] = TimeQCResult(summary, bins, entry['shift_channel'], entry['medians'])
+                    for column in ('signal_flag', 'rate_flag', 'consecutive_flag', 'removed', 'proposed'):
+                        if column in bins:
+                            bins[column] = bins[column].astype(bool)
+                result = TimeQCResult(summary, bins, entry['shift_channel'], entry['medians'])
+                if 'second_cut' not in summary:
+                    summary.update({'second_cut': '', 'fraction_proposed': 0.0, 'second_cut_channel': ''})
+                    if bins:
+                        _propose_second_cut(result, {**DEFAULT_SETTINGS, **index['settings']})
+                results[entry['key']] = result
             return results, index['settings']
     except Exception as exc:
         logger.warning('time_qc: saved results not read (%s)', exc)
