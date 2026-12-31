@@ -345,7 +345,8 @@ def _with_algorithm(gate_def: dict, axis: str, algorithm: str) -> dict:
 
 
 def thresholds_from_above(gate_def: dict, data, channel_index: dict, result, by_name: dict,
-                          transforms: dict | None = None, notes: list | None = None) -> dict:
+                          transforms: dict | None = None, notes: list | None = None,
+                          placed: set | None = None) -> dict:
     """*gate_def* (an effective definition) with the sloped thresholds that
     the populations above place better fixed in ``fixed_curve_x/y`` (see the
     module notes).
@@ -354,7 +355,8 @@ def thresholds_from_above(gate_def: dict, data, channel_index: dict, result, by_
     'auto', except axes with algorithm ``kde_min`` (a valley between two
     populations, not the edge of the negatives), with a 3-component mixture
     (its lowest levels are those of the gated population) or copied from
-    another gate. *result* holds the gates applied so far to *data*."""
+    another gate. *result* holds the gates applied so far to *data*. The axes
+    fixed are added to *placed*."""
     gp = gate_def.get('gate_param') or {}
     if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES or not gate_def.get('parent_gate') \
             or gp.get('slope_negatives') != ag_core.SLOPE_NEGATIVES_AUTO:
@@ -387,7 +389,7 @@ def thresholds_from_above(gate_def: dict, data, channel_index: dict, result, by_
         if algorithm == 'kde_min' \
                 or (algorithm == 'mixture' and int(setting('mixture_components', 2)) > 2):
             continue
-        params = {'tail_fraction': float(setting('tail_fraction', ag_core.DEFAULT_TAIL_FRACTION)),
+        params = {'tail_fraction': ag_core.tail_fraction_of(gp, suffix),
                   'axis_lo': float(setting('axis_lo', ag_core.default_axis_lo(algorithm))),
                   'axis_hi': float(setting('axis_hi', 0.99))}
         params.update({k: gp[k] for k in ('slope_slices', 'slope_min_events', 'slope_body')
@@ -403,6 +405,8 @@ def thresholds_from_above(gate_def: dict, data, channel_index: dict, result, by_
                            **{f'fixed_curve_{axis}': knots.tolist(),
                               f'fixed_threshold_{axis}': float(knots[0, 1]),
                               f'replicate_{axis}': None})
+        if placed is not None:
+            placed.add(axis)
         if notes is not None:
             notes.append(f"{channel}: threshold taken from the populations above")
             if note:

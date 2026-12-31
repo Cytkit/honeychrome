@@ -23,6 +23,7 @@ if str(_PLUGIN_DIR) not in sys.path:
 import ag_backgating as backgating  # noqa: E402
 import ag_cell_types as cell_types  # noqa: E402
 import ag_core as ag  # noqa: E402
+import ag_expression as expression  # noqa: E402
 import ag_flowjo  # noqa: E402
 import ag_gating_plan as gating_plan  # noqa: E402
 import ag_outlines  # noqa: E402
@@ -363,6 +364,108 @@ def test_thresholds_that_cut_into_nothing_or_are_set_by_hand_stay():
     out = backgating.train_with_backgating(_live_gates(), data, LIVE_INDEX, done=done)
     assert _threshold(out['result'], 'live') == _threshold(
         ag.train_boundaries(_live_gates(), data, LIVE_INDEX), 'live')
+
+
+def _stand_in_cells(n=20000):
+    """CD4 T cells (A+ D+), CD8 T cells (A+ D-), more B cells (A- D-) that are
+    S+ like the CD8 T cells, and other cells."""
+    r = np.random.default_rng(1)
+    kind = r.choice(4, n, p=[.2, .1, .5, .2])
+    return np.column_stack([r.normal(np.array(means)[kind], .05) for means in
+                            ((.6, .6, .42, .2), (.8, .2, .2, .2), (.2, .8, .8, .2))])
+
+
+def _stand_in_gates(marked):
+    gates = [_gate('t', 'A', 'mixture', populations={'T': 'above'}),
+             _gate('d', 'D', 'mixture', 't/T', {'CD4': 'above', 'CD8': 'below'}),
+             _gate('s', 'S', 'mixture', 'd/CD8', {'memory': 'above'})]
+    if marked:
+        gates[1]['populations']['CD8']['stand_in'] = True
+    return gates
+
+
+def test_a_cell_type_told_only_by_a_missing_marker_does_not_move_the_gate_above_it():
+    data, index = _stand_in_cells(), {'A': 0, 'D': 1, 'S': 2}
+    own = ag.train_boundaries(_stand_in_gates(True), data, index)
+
+    def checked(gates, result, x, at, name):
+        return {r['population'] for r in backgating.backgate_checks(gates, result, x, at, [name])}
+
+    assert checked(_stand_in_gates(False), own, data, index, 't') == {'d/CD4', 's/memory'}
+    assert checked(_stand_in_gates(True), own, data, index, 't') == {'d/CD4'}
+    moved, kept = (backgating.train_with_backgating(_stand_in_gates(m), data, index)
+                   for m in (False, True))
+    assert 't' in {m['gate'] for m in moved['moves']}
+    assert _threshold(kept['result'], 't') == _threshold(own, 't')
+    # A gate above one whose marker is positive on the cell type is still checked.
+    gates = [_gate('live', 'V', 'robust_tail', populations={'viable': 'below'}),
+             *_stand_in_gates(True)]
+    gates[1].update(parent_gate='live', parent_popul='viable')
+    data = np.column_stack([data, np.random.default_rng(2).normal(.2, .03, len(data))])
+    index['V'] = 3
+    trained = ag.train_boundaries(gates, data, index)
+    assert 's/memory' in checked(gates, trained, data, index, 'live')
+
+
+def test_a_plan_marks_cell_types_told_only_by_a_missing_marker():
+    def marked(antigens, cd8):
+        plan = [gating_plan.row(['T cell'], 'CD3+', 'T cell'),
+                gating_plan.row(['T cell', 'CD4'], 'CD4+', 'CD4'),
+                gating_plan.row(['T cell', 'CD8'], cd8, 'CD8')]
+        defs = gating_plan.build_gates(plan, {a: a for a in antigens}, 'mouse')['gate_defs']
+        return [p for g in defs for p, v in g['populations'].items() if v.get('stand_in')]
+
+    panel = ['FSC-A', 'FSC-H', 'SSC-A', 'Viability', 'CD3', 'CD4', 'CD44', 'CD62L']
+    assert marked(panel, 'CD4-') == ['CD8']
+    assert marked([*panel, 'CD8'], 'CD8+') == []
+    db = cell_types.gating_database('human')
+    assert gating_plan.is_stand_in('CD8', [('CD4', '-')], {'CD3': '+'}, db)
+    assert not gating_plan.is_stand_in('CD8', [('CD8', '+'), ('CD4', '-')], {'CD3': '+'}, db)
+    assert not gating_plan.is_stand_in('CD4 Tconv EM', [('CD45RA', '-'), ('CCR7', '-')],
+                                       {'CD3': '+', 'CD4': '+'}, db)
+    assert not gating_plan.is_stand_in(None, [('CD4', '-')], {}, db)
+
+
+def test_follicular_t_cells_are_cut_by_the_blend_on_cd4_tconv_cells():
+    channels = {'d1': 'CXCR5', 'd2': 'PD1', 'd3': 'CXCR3'}
+    types = {'t/CD4 Tconv': 'CD4 Tconv', 't/Treg': 'CD4 Treg'}
+    gate = _gate('g', 'd1', 'replicate', 't/CD4 Tconv', {'both': 'x+y+'}, y='d2', gtype='2dsep',
+                 algorithm_x='replicate', algorithm_y='robust_tail', expected_y='robust_tail',
+                 replicate_x={'population': 'NK/NK', 'algorithm': 'robust_tail'})
+
+    def rules(g, on, species='human'):
+        return expression.apply_marker_rules(g, [(on, types[on])], channels, species=species,
+                                             types=types)[0]
+
+    tfh = rules(gate, 't/CD4 Tconv')
+    assert [tfh['algorithm'], *(tfh['gate_param'][f'algorithm_{a}'] for a in 'xy')] == ['blend'] * 3
+    assert not {'replicate_x', 'expected_y'} & set(tfh['gate_param'])
+    # The regulatory ones take both thresholds from the CD4 Tconv cells beside them.
+    tfr = rules(gate, 't/Treg')['gate_param']
+    assert tfr['replicate_x'] == tfr['replicate_y'] == {'population': 't/CD4 Tconv',
+                                                        'algorithm': 'blend'}
+    # For the mouse and without the other marker the expected expression decides.
+    assert rules(gate, 't/CD4 Tconv', 'mouse')['gate_param'] == gate['gate_param']
+    gate['gate_marker_y'] = 'd3'
+    assert rules(gate, 't/CD4 Tconv')['gate_param'] == gate['gate_param']
+
+
+def test_the_cd56_threshold_is_level_below_the_cd16_negative_cells():
+    def given(x, y, on):
+        gate = _gate('g', 'a', 'mixture', 'NK/NK', {'dim': 'x-y+'}, y='b', gtype='2dsep')
+        rule = expression.find_split_rule(gate, on, {'a': x, 'b': y})
+        return expression.give_split_boundary(gate, rule)['gate_param'].get('slope_level')
+
+    assert given('CD56', 'CD16', 'NK') is True
+    assert given('FOXP3', 'CD127', None) is None
+    r = np.random.default_rng(3)
+    x = np.column_stack([r.normal(.3, .04, 6000), np.repeat([.45, .8], 3000) + r.normal(0, .04, 6000)])
+    above = np.column_stack([r.normal(.2, .02, 6000), x[:, 1]])
+    params = {'slope_negatives': 'split', 'slope_zero': .2, 'slope_above': above}
+    falling, level = (ag.fit_split_threshold(x[:, 0], x[:, 1], 'mixture', {**params, **more})[0]
+                      for more in ({}, {'slope_level': True}))
+    assert falling[0][0] == pytest.approx(.2) and falling[0][1] < falling[1][1]
+    assert level == pytest.approx(falling[1:])
 
 
 def test_a_run_stopped_while_checking_keeps_the_last_complete_training():

@@ -81,6 +81,8 @@ import math
 import pickle
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -1554,6 +1556,142 @@ def compute_threshold(x: np.ndarray, algorithm: str, params: dict | None = None)
     return threshold_tail(x, tail_fraction=tf)
 
 
+# Tail fraction of the gates without one of their own; None is the default.
+_model_tail_fraction: ContextVar = ContextVar('model_tail_fraction', default=None)
+
+
+def checked_tail_fraction(value) -> float:
+    """*value* as a number; ValueError when it is not above 0 and at most
+    0.5."""
+    try:
+        fraction = float(value)
+    except (TypeError, ValueError):
+        fraction = float('nan')
+    if not 0.0 < fraction <= 0.5:
+        raise ValueError("The tail fraction must be a number above 0 and at most 0.5, such as "
+                         "0.001 for 0.1%.")
+    return fraction
+
+
+@contextmanager
+def model_tail_fraction(fraction: float | None):
+    """Within this block, gates without a tail fraction of their own use
+    *fraction* (the tail strictness of a model); None keeps the one in use.
+    It holds for the current thread only."""
+    if fraction is None:
+        yield
+        return
+    token = _model_tail_fraction.set(checked_tail_fraction(fraction))
+    try:
+        yield
+    finally:
+        _model_tail_fraction.reset(token)
+
+
+def shared_tail_fraction() -> float:
+    """The tail fraction of gates without one of their own."""
+    fraction = _model_tail_fraction.get()
+    return DEFAULT_TAIL_FRACTION if fraction is None else fraction
+
+
+def own_tail_fraction(gate_param: dict | None, suffix: str = '') -> float | None:
+    """The tail fraction set on a gate for one axis (``tail_fraction`` +
+    *suffix* '_x' or '_y' of a 2dsep gate, else ``tail_fraction``), or
+    None."""
+    gp = gate_param or {}
+    value = gp.get(f'tail_fraction{suffix}')
+    value = gp.get('tail_fraction') if value is None else value
+    return None if value is None else float(value)
+
+
+def set_own_tail_fraction(gate_param: dict, suffix: str, value: float | None) -> None:
+    """Give one axis (*suffix* as in own_tail_fraction) of a gate a tail
+    fraction of its own, or none, so that it follows the model. A value that
+    both axes share is first given to each."""
+    shared = gate_param.pop('tail_fraction', None) if suffix else None
+    if shared is not None:
+        for s in ('_x', '_y'):
+            gate_param.setdefault(f'tail_fraction{s}', shared)
+    if value is None:
+        gate_param.pop(f'tail_fraction{suffix}', None)
+    else:
+        gate_param[f'tail_fraction{suffix}'] = float(value)
+
+
+def follows_model_tail(gate_def: dict) -> bool:
+    """Whether the model's tail fraction can move a threshold of this gate:
+    one that depends on a tail fraction and has none of its own, or one whose
+    algorithm was chosen from the expected expression, as that can become a
+    tail (ag_population_shape)."""
+    gp = gate_def.get('gate_param') or {}
+    if gate_def.get('gate_type') not in THRESHOLD_TYPES:
+        return False
+    two = gate_def.get('gate_type') == '2dsep'
+    expected = {a for a in threshold_axes(gate_def) if gp.get(f'expected_{a}')}
+    return bool(two and expected) or any(
+        own_tail_fraction(gp, f'_{a}' if two else '') is None
+        for a in {*axes_with_tail(gate_def), *expected})
+
+
+def tail_fraction_of(gate_param: dict | None, suffix: str = '') -> float:
+    """The tail fraction one axis is calculated with: the gate's own, else
+    the model's (model_tail_fraction), else DEFAULT_TAIL_FRACTION."""
+    own = own_tail_fraction(gate_param, suffix)
+    return shared_tail_fraction() if own is None else own
+
+
+def axes_with_tail(gate_def: dict, boundary: dict | None = None) -> list[str]:
+    """Axes of an effective definition whose threshold depends on the tail
+    fraction. Thresholds set by hand or copied from another gate do not. A
+    sloped one of another algorithm does, but where *boundary* is given only
+    if the calculation gave a slope, as it can fall back to a straight one."""
+    if gate_def.get('gate_type') not in THRESHOLD_TYPES \
+            or gate_def.get('algorithm') == ALGORITHM_IMPORTED:
+        return []
+    gp = gate_def.get('gate_param') or {}
+    first = next(iter(boundary.values()), {}) if boundary else None
+    out = []
+    for axis in threshold_axes(gate_def):
+        if gp.get(f'fixed_threshold_{axis}') is not None or gp.get(f'fixed_curve_{axis}'):
+            continue
+        algorithm = axis_algorithm(gate_def, axis)
+        if algorithm == ALGORITHM_REPLICATE:
+            source = gp.get(f'replicate_{axis}') or {}
+            if not source.get('population'):
+                continue
+            algorithm = source.get('algorithm') or 'tail'
+        if algorithm in TAIL_ALGORITHMS or (
+                boundary_shape(gate_def, axis) in SLOPED_SHAPES
+                and (first is None or entry_curve(first, axis) is not None)):
+            out.append(axis)
+    return out
+
+
+def tail_fraction_text(fraction: float) -> str:
+    """'0.01%' for 0.0001."""
+    return f"{100 * float(fraction):.3g}%"
+
+
+def gate_tail_text(gate_def: dict, model_fraction: float | None = None,
+                   boundary: dict | None = None, used=None) -> str:
+    """The tail fraction of each threshold of a gate: '0.01%', or '1% (own) /
+    -' for a gate on two markers whose x threshold has its own and whose y
+    threshold does not depend on one; '' when none does. *used*: the axes
+    recorded when the gate was trained (``tail_axes`` of its status), else
+    those of axes_with_tail."""
+    used = axes_with_tail(gate_def, boundary) if used is None else used
+    axes = threshold_axes(gate_def)
+    if gate_def.get('gate_type') not in THRESHOLD_TYPES or not set(axes) & set(used):
+        return ''
+    parts = []
+    for axis in axes:
+        own = own_tail_fraction(gate_def.get('gate_param'), f'_{axis}' if len(axes) == 2 else '')
+        shared = DEFAULT_TAIL_FRACTION if model_fraction is None else model_fraction
+        parts.append('-' if axis not in used else tail_fraction_text(shared) if own is None
+                     else f'{tail_fraction_text(own)} (own)')
+    return ' / '.join(parts)
+
+
 def threshold_factor(gate_param: dict | None, suffix: str = '') -> float:
     """Threshold factor of one axis (``threshold_factor`` + *suffix*, falling
     back to ``threshold_factor``)."""
@@ -1844,7 +1982,8 @@ def fit_split_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
        n × 2 array of both channels), which it reaches at the other
        channel's zero (``slope_zero``), and is flat below that. It is flat
        from the lower point on when that tail is not lower, when the cells
-       below the split are themselves at zero, or when either is not known.
+       below the split are themselves at zero, when either is not known, or
+       with ``slope_level`` (a threshold between dim and bright cells).
     5. Above the upper point the slope eases off to flat, within one spread
        of the negatives (negative_spread).
 
@@ -1904,7 +2043,7 @@ def fit_split_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
     c_low, c_high = densest_value(cond[low]), densest_value(cond[~low])
     knots = [[c_low, t_low], [c_high, t_high]]
     zero, above = params.get('slope_zero'), params.get('slope_above')
-    if zero is not None and above is not None \
+    if zero is not None and above is not None and not params.get('slope_level') \
             and c_low - float(zero) > negative_spread(cond[low], c_low):
         above = np.asarray(above, dtype=float)
         tail = above[np.all(np.isfinite(above), axis=1) & (above[:, 1] < split), 0]
@@ -2534,7 +2673,8 @@ class GateCalculator:
         for the cells positive for the view channel (``lower_on_positive``,
         see stepped_threshold). ``negatives_may_lack`` lowers it when hardly
         any cell is negative (threshold_without_negatives)."""
-        gp = gate_def.get('gate_param', {}) or {}
+        gp = dict(gate_def.get('gate_param') or {})
+        gp['tail_fraction'] = tail_fraction_of(gp)
         q = trim_quantile(gp)
         ch = gate_def['gate_marker_x']
         full = data[:, channel_index[ch]]
@@ -2595,8 +2735,7 @@ class GateCalculator:
 
         def axis_params(axis: str, algo: str) -> dict:
             p = dict(gp)
-            p['tail_fraction'] = float(gp.get(f'tail_fraction_{axis}',
-                                              gp.get('tail_fraction', DEFAULT_TAIL_FRACTION)))
+            p['tail_fraction'] = tail_fraction_of(gp, f'_{axis}')
             p['mixture_components'] = int(gp.get(f'mixture_components_{axis}',
                                                  gp.get('mixture_components', 2)))
             p['mixture_cut'] = gp.get(f'mixture_cut_{axis}', gp.get('mixture_cut', 'outer'))
@@ -3261,7 +3400,8 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
                        notes: list | None = None,
                        axis_limits: dict | None = None,
                        borrow_below: int = 0,
-                       cache: dict | None = None) -> tuple[dict, str]:
+                       cache: dict | None = None,
+                       tail: dict | None = None) -> tuple[dict, str]:
     """Copy of *gate_def* (an effective definition) with the thresholds of
     its replicated axes fixed in ``gate_param['fixed_threshold_x/y']``, and
     the knots of its sloped replicated axes in ``fixed_curve_x/y``.
@@ -3284,15 +3424,21 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
     ag_thresholds_above.borrow_thresholds. An algorithm chosen from the
     expected expression that does not suit the cells is replaced
     (ag_population_shape; *cache*: a dict shared by the gates of one run).
+    *tail*, a dict, is given what axes_with_tail needs to tell which
+    thresholds depend on the tail fraction: 'axes' already placed with it, and
+    'gate_def', the definition before its replicated axes are fixed.
     """
     import ag_population_shape
     import ag_thresholds_above as above
+    placed: set = set()
     gate_def = above.thresholds_from_above(gate_def, data, channel_index, result, by_name,
-                                           transforms, notes)
+                                           transforms, notes, placed)
     gate_def = ag_population_shape.thresholds_by_shape(gate_def, data, channel_index, result,
-                                                       by_name, transforms, notes, cache)
+                                                       by_name, transforms, notes, cache, placed)
     gate_def = above.borrow_thresholds(gate_def, data, channel_index, result, by_name,
                                        borrow_below, notes)
+    if tail is not None:
+        tail.update(axes=placed, gate_def=gate_def)
     return fix_replicated_axes(gate_def, data, channel_index, result, by_name, transforms, notes,
                                axis_limits)
 
@@ -3340,14 +3486,14 @@ def fix_replicated_axes(gate_def: dict, data: np.ndarray, channel_index: dict,
             q = trim_quantile(gp)
             suffix = f'_{axis}' if gate_def.get('gate_type') == '2dsep' else ''
             algo = src.get('algorithm') if src.get('algorithm') in THRESHOLD_ALGORITHMS else 'tail'
-            params = {'tail_fraction': gp.get(f'tail_fraction{suffix}',
-                                              gp.get('tail_fraction', DEFAULT_TAIL_FRACTION)),
+            params = {'tail_fraction': tail_fraction_of(gp, suffix),
                       'mixture_components': gp.get(f'mixture_components{suffix}',
                                                    gp.get('mixture_components', 2)),
                       'mixture_cut': gp.get(f'mixture_cut{suffix}', gp.get('mixture_cut', 'outer')),
                       'axis_lo': float(gp.get(f'axis_lo{suffix}', default_axis_lo(algo))),
                       'axis_hi': float(gp.get(f'axis_hi{suffix}', 0.99))}
-            for k in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_negatives'):
+            for k in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_negatives',
+                      'slope_level'):
                 if k in gp:
                     params[k] = gp[k]
             if sloped and cond in channel_index:
@@ -3605,7 +3751,7 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                axis_limits: dict | None = None,
                stop_check=None, keep_partial: bool = False,
                transforms: dict | None = None, borrow_below: int = 0,
-               tissue=None) -> GatingResult:
+               tissue=None, tail_fraction: float | None = None) -> GatingResult:
     """Run a gate hierarchy on one transformed event array.
 
     Without *reference* every gate is calculated from the data (training).
@@ -3628,7 +3774,21 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
     (``populations[pop]['tissue']``) is left out where the tissue is another,
     with the gates below it, and its gate is calculated on the events of its
     own tissue (ag_outlines, ag_cell_types.lives_here).
+    *tail_fraction* is the tail fraction of the gates without one of their
+    own (the model's tail strictness); by default DEFAULT_TAIL_FRACTION. The
+    status of a calculated gate lists the axes whose thresholds depend on it
+    in ``tail_axes``.
     """
+    with model_tail_fraction(tail_fraction):
+        return _run_gating(gate_defs, data, channel_index, reference, modes, default_mode,
+                           drift_limit, drift_action, axis_limits, stop_check, keep_partial,
+                           transforms, borrow_below, tissue)
+
+
+def _run_gating(gate_defs, data, channel_index, reference, modes, default_mode, drift_limit,
+                drift_action, axis_limits, stop_check, keep_partial, transforms, borrow_below,
+                tissue) -> GatingResult:
+    """run_gating with the tail fraction in use (model_tail_fraction)."""
     import ag_outlines
     data = np.asarray(data)
     n = len(data)
@@ -3682,11 +3842,13 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                 status['message'] = 'no stored boundary'
         else:
             notes: list[str] = []
+            tail: dict = {}
             try:
                 resolved, reason = resolve_replicates(eff, data, channel_index, result, by_name,
                                                       transforms=calc.transforms, notes=notes,
                                                       axis_limits=calc.axis_limits,
-                                                      borrow_below=borrow_below, cache=shape_cache)
+                                                      borrow_below=borrow_below, cache=shape_cache,
+                                                      tail=tail)
                 if resolved is None:
                     status['message'] = reason
                     boundary = {}
@@ -3710,6 +3872,9 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                 status['message'] = str(exc)
                 boundary = {}
             status['source'] = 'trained' if reference is None else 'recalculated'
+            if tail:
+                status['tail_axes'] = sorted({*tail['axes'],
+                                              *axes_with_tail(tail['gate_def'], boundary)})
             if not boundary:
                 if ref:
                     boundary = deepcopy(ref)
@@ -3764,7 +3929,7 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
 def train_boundaries(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                      axis_limits: dict | None = None, done: dict | None = None,
                      stop_check=None, transforms: dict | None = None,
-                     tissue=None) -> GatingResult:
+                     tissue=None, tail_fraction: float | None = None) -> GatingResult:
     """Calculate every gate from pooled training data (see run_gating).
 
     done       : {gate: boundary} already trained (a paused training run);
@@ -3777,12 +3942,12 @@ def train_boundaries(gate_defs: list[dict], data: np.ndarray, channel_index: dic
     if not done:
         return run_gating(gate_defs, data, channel_index, reference=None,
                           axis_limits=axis_limits, stop_check=stop_check, keep_partial=True,
-                          transforms=transforms, tissue=tissue)
+                          transforms=transforms, tissue=tissue, tail_fraction=tail_fraction)
     modes = {g['gate_name']: (MODE_FIXED if g['gate_name'] in done else MODE_RECALCULATE)
              for g in gate_defs}
     result = run_gating(gate_defs, data, channel_index, reference=dict(done), modes=modes,
                         axis_limits=axis_limits, stop_check=stop_check, keep_partial=True,
-                        transforms=transforms, tissue=tissue)
+                        transforms=transforms, tissue=tissue, tail_fraction=tail_fraction)
     for status in result.status.values():
         if status.get('source') in ('recalculated', 'fixed'):
             status['source'] = 'trained'
@@ -4341,11 +4506,15 @@ def new_model(gate_defs: list[dict], boundaries: dict, *, channel_map: dict,
               transforms: dict, training_summary: dict, metadata: dict,
               af: dict | None = None, qc: dict | None = None,
               application: dict | None = None) -> dict:
-    """Assemble a format-2 model dict."""
+    """Assemble a format-2 model dict. *application* may hold the model's
+    ``tail_fraction`` (see run_gating), which is left out when it is the
+    default."""
     modes = {g['gate_name']: MODE_FIXED for g in gate_defs}
     app = {'mode_per_gate': modes, 'default_mode': MODE_FIXED,
            'drift_limit': DEFAULT_DRIFT_LIMIT, 'drift_action': 'flag'}
     app.update(application or {})
+    if app.get('tail_fraction') in (None, DEFAULT_TAIL_FRACTION):
+        app.pop('tail_fraction', None)
     meta = dict(metadata)
     meta.setdefault('n_gates', len(gate_defs))
     meta.setdefault('n_populations', sum(len(g.get('populations') or {}) for g in gate_defs))
@@ -4441,6 +4610,14 @@ def normalize_model(model: dict, copy: bool = True,
     app.setdefault('default_mode', MODE_FIXED)
     app.setdefault('drift_limit', DEFAULT_DRIFT_LIMIT)
     app.setdefault('drift_action', 'flag')
+    if app.get('tail_fraction') is None:
+        app.pop('tail_fraction', None)
+    else:
+        try:
+            app['tail_fraction'] = checked_tail_fraction(app['tail_fraction'])
+        except ValueError:
+            warnings.append(f"The tail strictness of the model ({app.pop('tail_fraction')}) is not "
+                            f"valid; {tail_fraction_text(DEFAULT_TAIL_FRACTION)} is used.")
     modes = app.setdefault('mode_per_gate', {})
     for g in gate_defs:
         if modes.get(g['gate_name']) not in APPLICATION_MODES:

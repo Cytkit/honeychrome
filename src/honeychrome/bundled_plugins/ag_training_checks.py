@@ -171,14 +171,15 @@ def donor_halves(n: int, n_splits: int = N_SPLITS, seed: int = 0) -> list[np.nda
 
 def gate_stability(gate_defs: list[dict], result, data: np.ndarray, channel_index: dict,
                    donors, n_splits: int = N_SPLITS, seed: int = 0, axis_limits: dict | None = None,
-                   transforms: dict | None = None, gates=None, stop_check=None, progress=None
-                   ) -> list[dict]:
+                   transforms: dict | None = None, gates=None, stop_check=None, progress=None,
+                   tail_fraction: float | None = None) -> list[dict]:
     """Compare every calculated threshold and polygon between halves of the
     training donors (see the module notes).
 
     result : the GatingResult of the training on *data*.
     donors : donor of each event.
     gates  : names of the gates to test (default all).
+    tail_fraction : of the gates without one of their own (ag_core.run_gating).
 
     Returns rows, least stable first: {'gate', 'gates' (all that share the
     threshold), 'axis', 'channel', 'calculated_on', 'n_events', 'n_splits',
@@ -230,7 +231,8 @@ def gate_stability(gate_defs: list[dict], result, data: np.ndarray, channel_inde
     for i, half in enumerate(halves):
         if progress is not None:
             progress(i, len(halves))
-        halved.append((calculate(names[half]), calculate(names[~half])))
+        with ag_core.model_tail_fraction(tail_fraction):
+            halved.append((calculate(names[half]), calculate(names[~half])))
 
     def compare(name, part):
         g = ag_core.effective_gate_def(by_name[name], by_name)

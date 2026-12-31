@@ -175,17 +175,19 @@ def _kept_side(gate_def, axis, data, mask, channel_index) -> np.ndarray:
     if len(sides) != 1 or channel not in channel_index:
         return mask
     column = data[:, channel_index[channel]]
-    beyond = column >= ag_core.threshold_blend(_values(column[mask]))
+    beyond = column >= ag_core.threshold_blend(_values(column[mask]), ag_core.shared_tail_fraction())
     return mask & (beyond if sides == {'+'} else ~beyond)
 
 
 def thresholds_by_shape(gate_def: dict, data, channel_index: dict, result, by_name: dict,
                         transforms: dict | None = None, notes: list | None = None,
-                        cache: dict | None = None) -> dict:
+                        cache: dict | None = None, edges: set | None = None) -> dict:
     """*gate_def* (an effective definition) with the thresholds whose
     expected algorithm does not suit the cells changed (see the module
     notes). *result* holds the gates applied so far to *data*; *cache* keeps
-    the usual spreads of one run."""
+    the usual spreads of one run. The axes whose threshold was placed at the
+    edge of negative cells around zero, which the tail fraction sets, are
+    added to *edges*."""
     gp = gate_def.get('gate_param') or {}
     if gate_def.get('gate_type') not in ag_core.THRESHOLD_TYPES or not gate_def.get('parent_gate') \
             or not (gp.get('expected_x') or gp.get('expected_y')):
@@ -196,7 +198,7 @@ def thresholds_by_shape(gate_def: dict, data, channel_index: dict, result, by_na
     if gate_def['gate_type'] == '1dsep' and gate_def.get('algorithm') == ag_core.ALGORITHM_REPLICATE \
             and source.get('population') and gp.get('expected_x') == source.get('algorithm'):
         return _on_source(gate_def, source, data, channel_index, result, by_name, transforms,
-                          notes, cache)
+                          notes, cache, edges)
     parent = result.population_mask(gate_def['parent_gate'], gate_def.get('parent_popul'))
     anchor = ag_thresholds_above.anchor_line(gate_def, by_name)[0]
     on_anchor = result.population_mask(*anchor)
@@ -229,7 +231,7 @@ def thresholds_by_shape(gate_def: dict, data, channel_index: dict, result, by_na
             else float('nan')
         if not zero > UNCLEAR * usual:
             zero = float('nan')
-        fraction = float(setting('tail_fraction', ag_core.DEFAULT_TAIL_FRACTION))
+        fraction = ag_core.tail_fraction_of(gp, suffix)
         found = population_shape(x, above, zero, usual, fraction)
         shape, threshold = found['shape'], found['threshold']
         wanted = 'robust_tail' if shape in ('negative', 'positive') else algorithm
@@ -256,6 +258,8 @@ def thresholds_by_shape(gate_def: dict, data, channel_index: dict, result, by_na
                                                transforms.get(channel))
             out = change(out, **{f'fixed_threshold_{axis}': t, ag_core.boundary_shape_key(
                 gate_def, axis): ag_core.BOUNDARY_STRAIGHT})
+            if shape == 'positive' and edges is not None:
+                edges.add(axis)
         elif shape == 'positive':
             out = ag_thresholds_above._with_algorithm(
                 change(out, **{f'replicate_{axis}': {'population': anchor_key,
@@ -280,7 +284,8 @@ def _explain(shape: str, placed: bool, anchor: str) -> str:
             'negative': 'nearly all cells are negative; tail threshold'}[shape]
 
 
-def _on_source(gate_def, source, data, channel_index, result, by_name, transforms, notes, cache):
+def _on_source(gate_def, source, data, channel_index, result, by_name, transforms, notes, cache,
+               edges):
     """thresholds_by_shape for a threshold calculated on a population that
     stands in for the parent: the shape is read from that population."""
     gate, population = ag_core.split_population_key(source['population'], by_name)
@@ -288,7 +293,8 @@ def _on_source(gate_def, source, data, channel_index, result, by_name, transform
     there = {**gate_def, 'algorithm': source['algorithm'], 'parent_gate': gate,
              'parent_popul': population, 'gate_param': gp}
     said: list[str] = []
-    shaped = thresholds_by_shape(there, data, channel_index, result, by_name, transforms, said, cache)
+    shaped = thresholds_by_shape(there, data, channel_index, result, by_name, transforms, said, cache,
+                                 edges)
     if shaped is there:
         return gate_def
     params, algorithm = dict(shaped['gate_param']), shaped['algorithm']

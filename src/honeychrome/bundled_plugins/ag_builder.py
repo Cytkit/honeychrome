@@ -101,6 +101,7 @@ from ag_widgets import (  # noqa: E402
     FilterBar,
     PopulationTree,
     SquareHolder,
+    WrapRow,
     add_concertina_page,
     algorithm_combo,
     block_wheel,
@@ -168,6 +169,9 @@ def _ensure_qt_imports():
 # ---------------------------------------------------------------------------
 DEFAULT_EVENTS_PER_SAMPLE = 50_000
 TRAINING_SEED = 42
+# Tail strictness offered on the Train page (tail fraction, text).
+TAIL_STRICTNESS_CHOICES = ((1e-4, "0.01% (default, strictest)"), (1e-3, "0.1%"), (1e-2, "1%"),
+                           (5e-2, "5% (loosest)"))
 SESSION_FILE = Path(experiment_paths.STATE_FOLDER) / 'gating_model_builder' / 'session.agmodel'
 
 # Gate definition keys a trained boundary does not depend on, or that name
@@ -456,6 +460,10 @@ class GatingModelState:
     check_stability
         Train every gate on halves of the training samples too, and note
         those that differ (ag_training_checks).
+    tail_fraction
+        Tail strictness: the tail fraction of every gate without one of its
+        own (ag_core.run_gating). ``training_summary['tail_fraction']`` is
+        the one the boundaries were trained with.
     species
         'human' or 'mouse' for gates made from marker names, else ''.
     model_metadata
@@ -500,6 +508,7 @@ class GatingModelState:
     include_controls: bool = False
     backgating: bool = False
     check_stability: bool = False
+    tail_fraction: float = ag_core.DEFAULT_TAIL_FRACTION
     species: str = ''
     training_summary: dict = field(default_factory=dict)
     model_metadata: dict = field(default_factory=dict)
@@ -529,7 +538,8 @@ class GatingModelState:
         of the gates and populations it depends on (its parent population,
         a replicate gate's origin, replicated thresholds' sources), the
         fingerprints of those gates and the positions of those populations.
-        A change to a gate therefore changes the fingerprint of every gate
+        A gate that follows a tail strictness other than the default also
+        depends on that. A change to a gate therefore changes the fingerprint of every gate
         that depends on it, while renaming gates or populations changes
         none. Empty when the hierarchy has a cycle."""
         try:
@@ -563,6 +573,9 @@ class GatingModelState:
                                                                                positions))
                 gp[f'replicate_{axis}'] = unnamed
             own['gate_param'] = gp
+            if self.tail_fraction != ag_core.DEFAULT_TAIL_FRACTION \
+                    and ag_core.follows_model_tail(g):
+                own['model_tail_fraction'] = float(self.tail_fraction)
             out[g['gate_name']] = hashlib.sha256(json.dumps(
                 ag_core.to_jsonable(own), sort_keys=True, default=str).encode('utf-8')).hexdigest()
         return out
@@ -586,6 +599,45 @@ class GatingModelState:
                 stale.add(name)
                 out.append(name)
         return out
+
+    def set_tail_fraction(self, fraction: float) -> None:
+        """Set the tail strictness. On leaving the default, gates that merely
+        repeat it (the gate editor used to write it into every gate) follow
+        the model from then on; their training still counts as current."""
+        fraction = ag_core.checked_tail_fraction(fraction)
+        if fraction == self.tail_fraction:
+            return
+        if self.tail_fraction == ag_core.DEFAULT_TAIL_FRACTION:
+            before = self.gate_fingerprints()
+            for g in self.gate_definitions:
+                gp = g.get('gate_param') or {}
+                for key in ('tail_fraction', 'tail_fraction_x', 'tail_fraction_y'):
+                    # A shared value may lie below one of an axis's own.
+                    if gp.get(key) == ag_core.DEFAULT_TAIL_FRACTION and (
+                            key == 'tail_fraction' or gp.get('tail_fraction') is None):
+                        del gp[key]
+            after = self.gate_fingerprints()
+            recorded = self.training_summary.get('gate_fingerprints') or {}
+            for name, print_ in before.items():
+                if recorded.get(name) == print_:
+                    recorded[name] = after[name]
+        self.tail_fraction = fraction
+
+    def tail_changed_since_training(self) -> bool:
+        """Whether trained gates follow a tail strictness that has been
+        changed since they were trained."""
+        trained = self.training_summary.get('tail_fraction', ag_core.DEFAULT_TAIL_FRACTION)
+        return trained != self.tail_fraction and any(
+            ag_core.follows_model_tail(g) and self.is_trained(g['gate_name'])
+            for g in self.gate_definitions)
+
+    def own_tail_gates(self) -> list[str]:
+        """Names of the gates with a tail fraction of their own that their
+        thresholds use, which the tail strictness leaves alone."""
+        return [g['gate_name'] for g in ag_core.ordered_gate_defs(self.gate_definitions)
+                if any(ag_core.own_tail_fraction(
+                    g.get('gate_param'), f'_{a}' if g.get('gate_type') == '2dsep' else '') is not None
+                    for a in ag_core.axes_with_tail(g))]
 
     def n_gates(self) -> int:
         return len(self.gate_definitions)
@@ -636,8 +688,9 @@ class GateParamDialog(QDialog):
         the algorithm never sees data outside that window, so the
         resulting threshold is always inside it too.
     tail_fraction
-        Symmetric-tail probability for the ``tail`` algorithm.
-        Default ``0.01`` (1%).
+        Symmetric-tail probability for the tail algorithms. Stored only when
+        it differs from *tail_fraction*, the model's tail strictness, which
+        the gate otherwise follows.
     mixture_components
         Component count for the ``mixture`` algorithm.  Default ``2``.
     mixture_cut
@@ -687,9 +740,13 @@ class GateParamDialog(QDialog):
     the algorithm and boundary chosen.
     """
 
-    def __init__(self, gate_def: dict, parent=None):
+    def __init__(self, gate_def: dict, parent=None,
+                 tail_fraction: float = ag_core.DEFAULT_TAIL_FRACTION):
         super().__init__(parent)
         self.gate_def = gate_def
+        # The strictness of the model is for threshold gates.
+        self._model_tail = float(tail_fraction) if gate_def.get('gate_type') \
+            in ag_core.THRESHOLD_TYPES else ag_core.DEFAULT_TAIL_FRACTION
         self._is_2dsep = gate_def.get('gate_type') == '2dsep'
         self.setWindowTitle(
             f"Advanced parameters — {gate_def.get('gate_name', '(unnamed)')}"
@@ -724,6 +781,25 @@ class GateParamDialog(QDialog):
         """Store *spin*'s value unless it still shows the default."""
         if self._shown_defaults.get(key) != spin.value():
             params[key] = float(spin.value())
+
+    def _show_tail(self, spin, params: dict, suffix: str = ''):
+        own = ag_core.own_tail_fraction(params, suffix)
+        spin.setValue(self._model_tail if own is None else own)
+        spin.setToolTip(
+            "The share of the negative population allowed above the threshold (0.0001 = 0.01%). "
+            "Smaller puts the threshold further from the negatives. Used by the tail algorithms, "
+            "'blend' and sloped thresholds. The gate follows the tail strictness of the Train page "
+            f"(now {ag_core.tail_fraction_text(self._model_tail)}) until another value is set "
+            "here. The arrows step by factors of ten; type any other value.")
+        self._shown_defaults[f'tail{suffix}'] = spin.value()
+
+    def _store_tail(self, params: dict, spin, suffix: str = ''):
+        """Store a tail fraction that was changed; the model's value is not
+        stored, so the gate follows it."""
+        value = float(spin.value())
+        if value != self._shown_defaults[f'tail{suffix}']:
+            ag_core.set_own_tail_fraction(params, suffix,
+                                          None if value == self._model_tail else value)
 
     def _shift_spin(self, params: dict, axis: str):
         spin = block_wheel(QDoubleSpinBox())
@@ -789,12 +865,7 @@ class GateParamDialog(QDialog):
         form.addRow("Axis hi (calc crop)", self.sb_axis_hi)
 
         self.sb_tail_fraction = block_wheel(DecadeSpinBox())
-        self.sb_tail_fraction.setValue(float(params.get('tail_fraction',
-                                                        ag_core.DEFAULT_TAIL_FRACTION)))
-        self.sb_tail_fraction.setToolTip(
-            "Tail probability for the tail algorithms and 'blend'. Smaller = stricter. "
-            "The arrows step by factors of ten; type any other value."
-        )
+        self._show_tail(self.sb_tail_fraction, params)
         form.addRow("Tail fraction", self.sb_tail_fraction)
 
         self.sb_mixture_components = block_wheel(QSpinBox())
@@ -970,12 +1041,8 @@ class GateParamDialog(QDialog):
         grid.addWidget(QLabel("Tail fraction"), 2, 0)
         self.sb_tail_x = block_wheel(DecadeSpinBox())
         self.sb_tail_y = block_wheel(DecadeSpinBox())
-        for sb, key in ((self.sb_tail_x, 'tail_fraction_x'),
-                        (self.sb_tail_y, 'tail_fraction_y')):
-            sb.setValue(float(params.get(key, params.get('tail_fraction',
-                                                          ag_core.DEFAULT_TAIL_FRACTION))))
-            sb.setToolTip('The share of the negative population allowed above the threshold on this axis. Smaller puts '
-                          'the threshold further from the negatives. Used by the tail algorithms.')
+        self._show_tail(self.sb_tail_x, params, '_x')
+        self._show_tail(self.sb_tail_y, params, '_y')
         grid.addWidget(self.sb_tail_x, 2, 1)
         grid.addWidget(self.sb_tail_y, 2, 2)
 
@@ -1116,8 +1183,8 @@ class GateParamDialog(QDialog):
         if self._is_2dsep:
             params['algorithm_x']          = self.cb_algo_x.currentText()
             params['algorithm_y']          = self.cb_algo_y.currentText()
-            params['tail_fraction_x']      = float(self.sb_tail_x.value())
-            params['tail_fraction_y']      = float(self.sb_tail_y.value())
+            self._store_tail(params, self.sb_tail_x, '_x')
+            self._store_tail(params, self.sb_tail_y, '_y')
             params['mixture_components_x'] = int(self.sb_mix_x.value())
             params['mixture_components_y'] = int(self.sb_mix_y.value())
             params['mixture_cut_x']        = self.cb_cut_x.currentData()
@@ -1136,7 +1203,7 @@ class GateParamDialog(QDialog):
         else:
             self._store(params, 'axis_lo', self.sb_axis_lo)
             self._store(params, 'axis_hi', self.sb_axis_hi)
-            params['tail_fraction']      = float(self.sb_tail_fraction.value())
+            self._store_tail(params, self.sb_tail_fraction)
             params['mixture_components'] = int(self.sb_mixture_components.value())
             params['mixture_cut']        = self.cb_mixture_cut.currentData()
             params['width_sd']           = float(self.sb_width_sd.value())
@@ -2331,8 +2398,9 @@ class _RecommendWorker(QThread):
     finished = Signal(bool, str, object)   # ok, message, {gate_name: algorithm}
 
     def __init__(self, experiment_dir, sample_key, snapshot, gate_defs, channels,
-                 transforms, parent=None):
+                 transforms, tail_fraction: float | None = None, parent=None):
         super().__init__(parent)
+        self._tail_fraction = tail_fraction
         self._experiment_dir = experiment_dir
         self._key = sample_key
         self._snap = snapshot
@@ -2348,7 +2416,8 @@ class _RecommendWorker(QThread):
             idx = {ch: i for i, ch in enumerate(self._channels)}
             trained = ag_core.train_boundaries(self._gate_defs, data, idx,
                                                transforms=self._transforms,
-                                               tissue=tissue_of_sample(self._key))
+                                               tissue=tissue_of_sample(self._key),
+                                               tail_fraction=self._tail_fraction)
             recs = {}
             for g in self._gate_defs:
                 parent = trained.parent_masks.get(g['gate_name'])
@@ -2717,7 +2786,6 @@ class FlowJoImportPanel(QWidget):
         self.tbl.setMinimumHeight(480)
         body.addWidget(self.tbl, stretch=3)
 
-        opts = QHBoxLayout()
         self.btn_drop_unmatched = QPushButton("Drop all unmatched")
         self.btn_drop_unmatched.setToolTip(
             "Drop every unmatched parameter, and with it the populations that use it.")
@@ -2728,10 +2796,7 @@ class FlowJoImportPanel(QWidget):
             "quadrants) become one gate with one population each, trained "
             "as one 2dsep gate. Each gate keeps its shape as drawn until it "
             "is converted to trainable.")
-        opts.addWidget(self.btn_drop_unmatched)
-        opts.addWidget(self.chk_merge)
-        opts.addStretch()
-        body.addLayout(opts)
+        body.addWidget(WrapRow(self.btn_drop_unmatched, self.chk_merge))
 
         self.txt_notes = QTextEdit()
         self.txt_notes.setWhatsThis(
@@ -3267,7 +3332,10 @@ class HierarchyTab(QWidget):
     Layout
     ------
     Horizontal QSplitter:
-      • Left  — control bar (import / refresh / add / advanced / rename /
+      • Left  — two sections. "Make or load gates" offers one of three ways
+                to get gates (from marker names, import, saved model) and
+                shows only the options of the one chosen. "Gate hierarchy"
+                has the editing buttons (convert / add / advanced / rename /
                 delete) above a QTreeWidget of every gate definition.
                 Several rows can be selected (Shift/Ctrl-click) to delete
                 or rename them together.
@@ -3335,6 +3403,10 @@ class HierarchyTab(QWidget):
         self._preview_cache = None
         self._preview_channels = ('', '')
 
+        # Whether the page has been shown with the model's gates.
+        self._opened = False
+        self._page_source = 0
+
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -3361,7 +3433,6 @@ class HierarchyTab(QWidget):
         page_layout.setContentsMargins(0, 0, 0, 0)
 
         # Default plot axis of the separation parameter of 1dsep gates.
-        axis_row = QHBoxLayout()
         axis_label = QLabel("1dsep separation axis:")
         self.rb_sep_x = QRadioButton("X axis")
         self.rb_sep_y = QRadioButton("Y axis")
@@ -3375,25 +3446,16 @@ class HierarchyTab(QWidget):
                "each gate can be changed in its Edit dialog.")
         for w in (axis_label, self.rb_sep_x, self.rb_sep_y):
             w.setToolTip(tip)
-            axis_row.addWidget(w)
-        axis_row.addStretch()
-        page_layout.addLayout(axis_row)
+        page_layout.addWidget(WrapRow(axis_label, self.rb_sep_x, self.rb_sep_y))
         self.rb_sep_y.toggled.connect(self._on_default_sep_axis_toggled)
 
-        # Control bar: import buttons, then gate editing.
-        import_row = QHBoxLayout()
-        ctrl_row = QHBoxLayout()
-        self.btn_import   = QPushButton("Import from Unmixed Data")
-        self.btn_import_some = QPushButton("Import selected from Unmixed Data…")
+        self.btn_import   = QPushButton("All gates from Unmixed Data")
+        self.btn_import_some = QPushButton("Choose gates from Unmixed Data…")
         self.btn_import_some.setToolTip(
             "Choose gates drawn on the main plots to add to the model, each attached to a "
             "population of the model. The model's existing gates are kept.")
-        self.btn_flowjo   = QPushButton("Import FlowJo…")
-        self.btn_markers  = QPushButton("From marker names")
-        self.btn_markers.setToolTip(
-            "Make the gates from the markers of the panel, without drawing any: tick the cell "
-            "types you want, or take the population names of a FlowJo workspace.")
-        self.btn_load_model = QPushButton("Load saved model…")
+        self.btn_flowjo   = QPushButton("FlowJo workspace…")
+        self.btn_load_model = QPushButton("Choose a model file…")
         self.btn_load_model.setToolTip(
             "Load a .agmodel file, match its channels to this experiment and use it as "
             "the model, with its trained boundaries. Replaces any existing gates.")
@@ -3403,7 +3465,7 @@ class HierarchyTab(QWidget):
             "algorithm, so Train calculates it from the training samples. Gates sharing "
             "a name with a gate you converted yourself follow your choice."
         )
-        self.btn_refresh  = QPushButton("Refresh from Unmixed Data")
+        self.btn_refresh  = QPushButton("Add new gates from Unmixed Data")
         self.btn_add      = QPushButton("Add gate manually")
         self.btn_add.setToolTip('Define a new gate: its channels, parent, algorithm and populations.')
         self.btn_advanced = QPushButton("Advanced…")
@@ -3422,9 +3484,8 @@ class HierarchyTab(QWidget):
             "(algorithm 'imported'). Replaces any existing gates in the model."
         )
         self.btn_refresh.setToolTip(
-            "Merge new gates from controller.unmixed_gating into the model. "
-            "Existing gate_param overrides are preserved. Gates removed "
-            "from the source hierarchy are marked Stale."
+            "Add the gates drawn on the main plots since the last import. The gates already in "
+            "the model, and their settings, are kept."
         )
 
         self.btn_flowjo.setToolTip(
@@ -3435,7 +3496,6 @@ class HierarchyTab(QWidget):
         self.btn_import.clicked.connect(self._on_import_clicked)
         self.btn_import_some.clicked.connect(self._on_import_selected_clicked)
         self.btn_flowjo.clicked.connect(self._on_import_flowjo_clicked)
-        self.btn_markers.clicked.connect(self._on_markers_clicked)
         self.btn_load_model.clicked.connect(self._on_load_model_clicked)
         self.btn_convert_all.clicked.connect(self._convert_all_gates)
         self.btn_refresh.clicked.connect(self._on_refresh_clicked)
@@ -3444,17 +3504,8 @@ class HierarchyTab(QWidget):
         self.btn_rename.clicked.connect(self._on_rename_clicked)
         self.btn_delete.clicked.connect(self._on_delete_clicked)
 
-        for b in (self.btn_import, self.btn_import_some, self.btn_flowjo, self.btn_markers,
-                  self.btn_load_model,
-                  self.btn_refresh):
-            import_row.addWidget(b)
-        import_row.addStretch()
-        page_layout.addLayout(import_row)
-        for b in (self.btn_convert_all, self.btn_add, self.btn_advanced, self.btn_rename,
-                  self.btn_delete):
-            ctrl_row.addWidget(b)
-        ctrl_row.addStretch()
-        page_layout.addLayout(ctrl_row)
+        page_layout.addWidget(WrapRow(self.btn_convert_all, self.btn_add, self.btn_advanced,
+                                      self.btn_rename, self.btn_delete))
 
         self.flowjo_panel = FlowJoImportPanel(
             self.controller,
@@ -3538,6 +3589,7 @@ class HierarchyTab(QWidget):
 
         # Help / status text just under the tree.
         self.lbl_summary = QLabel("No gates loaded.")
+        self.lbl_summary.setWordWrap(True)
         self.lbl_summary.setStyleSheet("color: #555; font-style: italic;")
         page_layout.addWidget(self.lbl_summary)
 
@@ -3550,24 +3602,9 @@ class HierarchyTab(QWidget):
         self.lbl_model_transforms.setVisible(False)
         page_layout.addWidget(self.lbl_model_transforms)
 
+        self._page_source = add_concertina_page(self.toolbox, self._build_source_page(),
+                                                "Make or load gates")
         self._page_gates = add_concertina_page(self.toolbox, gates_page, "Gate hierarchy")
-        self._page_flowjo = add_concertina_page(self.toolbox, self.flowjo_panel, "FlowJo import")
-        self.toolbox.setItemEnabled(self._page_flowjo, False)
-        self.flowjo_panel.titleChanged.connect(
-            lambda text: self.toolbox.setItemText(self._page_flowjo, text))
-        self.flowjo_panel.closeRequested.connect(
-            lambda: self.toolbox.setCurrentIndex(self._page_gates))
-        self._page_markers = add_concertina_page(self.toolbox, self.marker_panel,
-                                                 "Gates from marker names")
-        self.toolbox.setItemEnabled(self._page_markers, False)
-        self.marker_panel.closeRequested.connect(
-            lambda: self.toolbox.setCurrentIndex(self._page_gates))
-        self._page_model = add_concertina_page(self.toolbox, self.model_panel, "Saved model import")
-        self.toolbox.setItemEnabled(self._page_model, False)
-        self.model_panel.titleChanged.connect(
-            lambda text: self.toolbox.setItemText(self._page_model, text))
-        self.model_panel.closeRequested.connect(
-            lambda: self.toolbox.setCurrentIndex(self._page_gates))
         self.toolbox.currentChanged.connect(self._on_page_changed)
 
         splitter.addWidget(left)
@@ -3640,6 +3677,105 @@ class HierarchyTab(QWidget):
 
         # Initial population (if state already has gates from QSettings).
         self._repopulate_tree()
+        self._on_page_changed(self.toolbox.currentIndex())
+
+    # Ways to get gates: (key, name, explanation), the default first.
+    SOURCES = (
+        ('markers', "From marker names",
+         "Gate every population the panel allows, without drawing any gate."),
+        ('import', "Import gates",
+         "Use gates that were drawn in FlowJo or on the Unmixed Data plots."),
+        ('model', "Load saved model",
+         "Use a gating model saved before, in this experiment or another."))
+
+    def _build_source_page(self) -> QWidget:
+        """The section that makes or loads gates: the choice between the ways
+        to do it, above the options of the one chosen."""
+        page = QWidget()
+        body = QVBoxLayout(page)
+        body.setContentsMargins(4, 4, 4, 4)
+        self._source_group = QButtonGroup(self)
+        self.source_buttons, self._source_panels = {}, {}
+        for key, name, explanation in self.SOURCES:
+            button = QRadioButton(name)
+            font = button.font()
+            font.setBold(True)
+            button.setFont(font)
+            button.setToolTip(explanation)
+            self._source_group.addButton(button)
+            self.source_buttons[key] = button
+        body.addWidget(WrapRow(*self.source_buttons.values()))
+
+        self._source_panels['markers'] = self.marker_panel
+
+        imports = QWidget()
+        box = QVBoxLayout(imports)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.addWidget(self._explanation('import'))
+        box.addWidget(WrapRow(self.btn_flowjo, self.btn_import, self.btn_import_some,
+                              self.btn_refresh))
+        self._add_file_panel(box, self.flowjo_panel)
+        self._source_panels['import'] = imports
+
+        saved = QWidget()
+        box = QVBoxLayout(saved)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.addWidget(self._explanation('model'))
+        box.addWidget(WrapRow(self.btn_load_model))
+        self._add_file_panel(box, self.model_panel)
+        self._source_panels['model'] = saved
+
+        for panel in self._source_panels.values():
+            body.addWidget(panel, stretch=1)
+        self.source_buttons['markers'].setChecked(True)
+        self._show_source()
+        for button in self.source_buttons.values():
+            button.toggled.connect(lambda on: self._show_source() if on else None)
+        return page
+
+    def _explanation(self, key: str) -> QLabel:
+        label = QLabel(next(text for k, _name, text in self.SOURCES if k == key))
+        label.setWordWrap(True)
+        return label
+
+    @staticmethod
+    def _add_file_panel(box, panel):
+        """Add *panel*, which reviews a chosen file, to the layout *box* below
+        its heading. Both are hidden until a file is chosen."""
+        heading = QLabel()
+        heading.setTextFormat(Qt.PlainText)
+        font = heading.font()
+        font.setBold(True)
+        heading.setFont(font)
+        box.addWidget(heading)
+        box.addWidget(panel, stretch=1)
+        box.addStretch()
+        heading.hide()
+        panel.hide()
+        panel.titleChanged.connect(lambda text: (heading.setText(text), heading.show()))
+        panel.closeRequested.connect(panel.hide)
+
+    def source(self) -> str:
+        """The way to get gates that is chosen: 'markers', 'import' or 'model'."""
+        return next(key for key, button in self.source_buttons.items() if button.isChecked())
+
+    def _show_source(self):
+        """Show the options of the chosen way to get gates."""
+        chosen = self.source()
+        for key, panel in self._source_panels.items():
+            panel.setVisible(key == chosen)
+        self._open_marker_panel()
+
+    def _open_marker_panel(self):
+        """Offer the populations of the current panel, if they are in view."""
+        if self.source() == 'markers' and self.toolbox.currentIndex() == self._page_source:
+            self.marker_panel.open()
+
+    def show_source(self, key: str | None = None):
+        """Open the section that makes or loads gates, at the way *key*."""
+        self.toolbox.setCurrentIndex(self._page_source)
+        if key is not None:
+            self.source_buttons[key].setChecked(True)
 
     # ------------------------------------------------------------------
     # Public refresh hook — called by PluginWidget on tab activation.
@@ -3651,9 +3787,9 @@ class HierarchyTab(QWidget):
 
     def _on_page_changed(self, index: int):
         """The gate preview follows the gate list, so it is hidden while
-        an import page is open."""
-        self._preview_panel.setVisible(index not in (self._page_flowjo, self._page_markers,
-                                                    self._page_model))
+        gates are being made or loaded."""
+        self._preview_panel.setVisible(index == self._page_gates)
+        self._open_marker_panel()
 
     def _on_default_sep_axis_toggled(self, _checked: bool = False):
         self.state.default_sep_axis = 'y' if self.rb_sep_y.isChecked() else 'x'
@@ -3673,10 +3809,16 @@ class HierarchyTab(QWidget):
 
         Called by BuilderPages whenever the Import/Setup tab becomes
         active.  This is a cheap operation; it does not load any sample
-        data.
+        data. The first time, a model that has gates opens at its gate
+        list, and one without at the section that makes them.
         """
         self._repopulate_tree()
         self.update_model_transforms_note()
+        if not self._opened:
+            self._opened = True
+            self.toolbox.setCurrentIndex(
+                self._page_gates if self.state.gate_definitions else self._page_source)
+        self._open_marker_panel()
 
     # ------------------------------------------------------------------
     # Tree population and serialisation
@@ -3714,18 +3856,23 @@ class HierarchyTab(QWidget):
             self.tree.setUpdatesEnabled(True)
             self._suppress_item_changed = False
 
-        self.btn_convert_all.setEnabled(any(
+        self.btn_convert_all.setVisible(any(
             g.get('algorithm') == ag_core.ALGORITHM_IMPORTED for g in self.state.gate_definitions))
+        self.btn_refresh.setVisible(bool(self.state.gate_definitions))
         self._apply_filter()
         n = self.state.n_gates()
         if n == 0:
-            self.lbl_summary.setText("No gates loaded — click 'Import from Unmixed Data'.")
+            self.lbl_summary.setText("No gates yet. Make or load them in the section above, or add one by hand.")
         else:
             trained = sum(1 for g in self.state.gate_definitions
                           if self.state.is_trained(g.get('gate_name', '')))
             self.lbl_summary.setText(
                 f"{n} gate{'s' if n != 1 else ''} in model; "
                 f"{trained} trained, {n - trained} untrained."
+                + (" Next: calculate them on the Train page." if any(
+                    g.get('algorithm') != ag_core.ALGORITHM_IMPORTED
+                    and not self.state.is_trained(g.get('gate_name', ''))
+                    for g in self.state.gate_definitions) else "")
             )
 
         self._update_preview()
@@ -4061,11 +4208,9 @@ class HierarchyTab(QWidget):
         if self.state.gate_definitions:
             ans = QMessageBox.question(
                 self, "Import from Unmixed Data",
-                "This will replace the current set of gates with a fresh "
-                "snapshot of controller.unmixed_gating.\n\n"
-                "Use 'Refresh from Unmixed Data' instead to merge new gates "
-                "without losing your edits.\n\n"
-                "Continue with full replacement?",
+                f"This will replace the current {self.state.n_gates()} gate(s), and their "
+                "training, with the gates drawn on the Unmixed Data plots.\n\n"
+                "To keep them, use 'Add new gates from Unmixed Data' instead.\n\nContinue?",
             )
             if ans != QMessageBox.Yes:
                 return
@@ -4073,9 +4218,10 @@ class HierarchyTab(QWidget):
         self._repopulate_tree()
         if n == 0:
             self.bus.statusMessage.emit(
-                "[Automated Gating] No gates found in controller.unmixed_gating."
+                "[Automated Gating] There are no gates on the Unmixed Data plots."
             )
         else:
+            self.toolbox.setCurrentIndex(self._page_gates)
             self.bus.statusMessage.emit(
                 f"[Automated Gating] Imported {n} gate{'s' if n != 1 else ''} "
                 "from Unmixed Data."
@@ -4104,6 +4250,7 @@ class HierarchyTab(QWidget):
             self.state.gate_definitions.append(gate_def)
         self._repopulate_tree()
         self._select_gate_by_name(added[0]['gate_name'])
+        self.toolbox.setCurrentIndex(self._page_gates)
         self.bus.statusMessage.emit(
             f"[Automated Gating] Added {len(added)} gate(s) from Unmixed Data: "
             + ", ".join(f"'{g['gate_name']}'" for g in added[:5])
@@ -4122,9 +4269,9 @@ class HierarchyTab(QWidget):
             "FlowJo workspaces (*.wsp *.wspt);;All files (*)",
         )
         if path:
-            self.toolbox.setItemEnabled(self._page_flowjo, True)
+            self.show_source('import')
+            self.flowjo_panel.show()
             self.flowjo_panel.open_workspace(path)
-            self.toolbox.setCurrentIndex(self._page_flowjo)
 
     def _on_flowjo_import_requested(self, gate_defs, report, replace: bool, name: str):
         """Add or replace the model's gates with the imported ones."""
@@ -4143,18 +4290,13 @@ class HierarchyTab(QWidget):
         self._repopulate_tree()
         n_dropped = len(report['plan'].dropped)
         tail = f", {n_dropped} population(s) not imported" if n_dropped else ''
+        self.toolbox.setCurrentIndex(self._page_gates)
         self.flowjo_panel.collapse(f"{len(gate_defs)} gate(s) {'replaced' if replace else 'added'}{tail}")
         self.bus.statusMessage.emit(
             f"[Automated Gating] Imported {len(gate_defs)} gate(s) from {name}{tail}. "
             "Review them on the Hierarchy tab before training."
         )
         self.gatesImported.emit()
-
-    def _on_markers_clicked(self):
-        """Open the page that makes gates from marker names."""
-        self.toolbox.setItemEnabled(self._page_markers, True)
-        self.marker_panel.open()
-        self.toolbox.setCurrentIndex(self._page_markers)
 
     def _on_marker_gates_requested(self, gate_defs, plan, replace: bool, species: str):
         """Add the gates made from marker names, or make them the model."""
@@ -4191,9 +4333,9 @@ class HierarchyTab(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, "Load saved model", start_dir,
                                               "Gating model (*.agmodel)")
         if path:
-            self.toolbox.setItemEnabled(self._page_model, True)
+            self.show_source('model')
+            self.model_panel.show()
             self.model_panel.open_model(path)
-            self.toolbox.setCurrentIndex(self._page_model)
 
     def _on_model_import_requested(self, model, path: str, alignment, messages):
         """Replace the model's gates with the saved model's, after confirming."""
@@ -4206,6 +4348,7 @@ class HierarchyTab(QWidget):
                 return
         if self.import_saved_model(model, path, alignment, messages):
             self.model_panel.collapse(f"{self.state.n_gates()} gate(s) imported")
+            self.toolbox.setCurrentIndex(self._page_gates)
 
     def import_saved_model(self, model: dict, path: str, alignment: dict, messages=()) -> bool:
         """Replace the gates with a saved model's, renamed to this experiment's
@@ -4360,6 +4503,7 @@ class HierarchyTab(QWidget):
     def _on_refresh_clicked(self):
         added, stale = self._merge_from_unmixed_gating()
         self._repopulate_tree()
+        self.toolbox.setCurrentIndex(self._page_gates)
         msg = (
             f"[Automated Gating] Refresh: added {added}, "
             f"stale {stale}."
@@ -4550,7 +4694,7 @@ class HierarchyTab(QWidget):
         g = self.state.gate_by_name(gate_name)
         if g is None:
             return
-        dlg = GateParamDialog(g, parent=self)
+        dlg = GateParamDialog(g, parent=self, tail_fraction=self.state.tail_fraction)
         dlg.exec()
 
     def _make_blank_gate_def(self) -> dict:
@@ -4790,7 +4934,7 @@ class HierarchyTab(QWidget):
             deepcopy(self.state.gate_definitions),
             _experiment_channels(self.controller),
             deepcopy(self.tf.objects),
-            parent=self,
+            tail_fraction=self.state.tail_fraction, parent=self,
         )
         worker.finished.connect(self._on_recommendations_ready)
         self._recommend_worker = worker
@@ -5041,6 +5185,7 @@ class HierarchyTab(QWidget):
             reference=reference, modes=modes, default_mode=ag_core.MODE_FIXED,
             axis_limits=_axis_limits(transforms), transforms=transforms,
             tissue=tissue_of_sample(getattr(self.controller, 'current_sample_path', None) or ''),
+            tail_fraction=self.state.tail_fraction,
         )
         return result.population_mask(gate_def['parent_gate'], gate_def.get('parent_popul'))
 
@@ -5418,7 +5563,8 @@ class _TrainingWorker(QThread):
     With *backgating*, thresholds that cut into a population below them are
     moved (ag_backgating; payload['gate_defs'] carries the moves). With
     *stability*, the gates are calculated again on halves of the samples and
-    those that change are flagged (ag_training_checks).
+    those that change are flagged (ag_training_checks). *tail_fraction* is
+    the tail strictness (ag_core.run_gating).
     """
 
     progress = Signal(str)
@@ -5427,8 +5573,9 @@ class _TrainingWorker(QThread):
     def __init__(self, experiment_dir, sample_keys, snapshot, gate_defs, channels,
                  transforms, events_per_sample: int, display_cap: int, seed: int,
                  done: dict | None = None, backgating: bool = False, stability: bool = False,
-                 parent=None):
+                 tail_fraction: float | None = None, parent=None):
         super().__init__(parent)
+        self._tail_fraction = tail_fraction
         self._done = dict(done or {})
         self._backgating = backgating
         self._stability = stability
@@ -5502,7 +5649,7 @@ class _TrainingWorker(QThread):
         gate_defs = self._gate_defs
         limits = _axis_limits(self._transforms)
         training = {'axis_limits': limits, 'stop_check': self._stopping,
-                    'transforms': self._transforms}
+                    'transforms': self._transforms, 'tail_fraction': self._tail_fraction}
         moves = []
         if self._backgating:
             out = ag_backgating.train_with_backgating(
@@ -5528,6 +5675,7 @@ class _TrainingWorker(QThread):
                     rows = ag_training_checks.gate_stability(
                         gate_defs, result, data, index, samples, seed=self._seed,
                         axis_limits=limits, transforms=self._transforms, stop_check=self._stopping,
+                        tail_fraction=self._tail_fraction,
                         progress=lambda i, n: self.progress.emit(
                             f"Checking stability on halves of the samples ({i + 1}/{n})"))
                     unstable = ag_training_checks.note_stability(rows, result.status)
@@ -5590,6 +5738,7 @@ class TrainTab(QWidget):
 
     trained = Signal()              # training finished successfully (or paused)
     boundaries_changed = Signal()   # a boundary was adjusted by hand
+    tail_changed = Signal()         # another tail strictness was chosen
 
     def __init__(self, state: GatingModelState, bus, controller, tf=None, blocked_reason=None,
                  parent=None):
@@ -5611,6 +5760,7 @@ class TrainTab(QWidget):
         self._run_inputs_fingerprint = ''
         self._run_gate_fingerprints: dict = {}
         self._run_backgated = False
+        self._run_tail_fraction = self.state.tail_fraction
         self._previous_boundaries: dict = {}
 
         self._build_ui()
@@ -5667,8 +5817,7 @@ class TrainTab(QWidget):
         self.picker = OrderedMultiSamplePicker()
         top_layout.addWidget(self.picker)
 
-        opts_row = QHBoxLayout()
-        opts_row.addWidget(QLabel("Events per sample:"))
+        opts_row = WrapRow(QLabel("Events per sample:"))
         self.sb_events = block_wheel(QSpinBox())
         self.sb_events.setRange(0, 10_000_000)
         self.sb_events.setSingleStep(10_000)
@@ -5703,8 +5852,23 @@ class TrainTab(QWidget):
         self.chk_stability.toggled.connect(
             lambda on: setattr(self.state, 'check_stability', bool(on)))
         opts_row.addWidget(self.chk_stability)
-        opts_row.addStretch()
-        top_layout.addLayout(opts_row)
+        top_layout.addWidget(opts_row)
+
+        tail_row = WrapRow(QLabel("Tail strictness:"))
+        self.cb_tail = block_wheel(QComboBox())
+        self.cb_tail.setToolTip(
+            "How many negative cells a tail threshold leaves above it, for all gates at once. "
+            "0.01% puts every threshold far from the negative cells; 1% or 5% moves it closer, "
+            "which keeps more dim positive cells and lets more negative cells in. It applies to "
+            "tail, robust_tail, positive_tail, blend and sloped thresholds. Gates with a tail "
+            "fraction of their own keep it. After a change, calculate the gates again.")
+        self._show_tail_fraction()
+        self.cb_tail.currentIndexChanged.connect(self._on_tail_strictness)
+        tail_row.addWidget(self.cb_tail)
+        self.lbl_tail = QLabel("")
+        self.lbl_tail.setStyleSheet("color: #555;")
+        tail_row.addWidget(self.lbl_tail)
+        top_layout.addWidget(tail_row)
 
         run_row = QHBoxLayout()
         self.btn_run = QPushButton("Calculate Gates")
@@ -5775,6 +5939,8 @@ class TrainTab(QWidget):
             box.blockSignals(True)
             box.setChecked(bool(on))
             box.blockSignals(False)
+        self._show_tail_fraction()
+        self._mark_tail()
         self._populate_picker()
         self._rebuild_grid()
         if self.state.training_progress and self._worker is None:
@@ -5794,6 +5960,42 @@ class TrainTab(QWidget):
     def _on_controls_toggled(self, checked: bool):
         self.state.include_controls = bool(checked)
         self._populate_picker()
+
+    def _show_tail_fraction(self):
+        """List the tail strictness choices, with the model's own value when it
+        is another, and select the model's."""
+        choices = dict(TAIL_STRICTNESS_CHOICES)
+        choices.setdefault(self.state.tail_fraction,
+                           ag_core.tail_fraction_text(self.state.tail_fraction))
+        self.cb_tail.blockSignals(True)
+        self.cb_tail.clear()
+        for value in sorted(choices):
+            self.cb_tail.addItem(choices[value], value)
+        self.cb_tail.setCurrentIndex(self.cb_tail.findData(self.state.tail_fraction))
+        self.cb_tail.blockSignals(False)
+
+    def _on_tail_strictness(self, _index: int):
+        self.state.set_tail_fraction(self.cb_tail.currentData())
+        self._mark_tail()
+        self._rebuild_grid()
+        self.tail_changed.emit()
+
+    def _mark_tail(self):
+        """Say beside the tail strictness which gates keep their own value and
+        whether the gates need calculating again."""
+        try:
+            own = self.state.own_tail_gates()
+        except ValueError:          # the hierarchy has a cycle
+            own = []
+        parts = []
+        if self.state.tail_changed_since_training():
+            parts.append("Changed since training: calculate the gates again.")
+        if own:
+            parts.append(f"{len(own)} gate{'s keep their' if len(own) > 1 else ' keeps its'} own.")
+        self.lbl_tail.setText(' '.join(parts))
+        self.lbl_tail.setToolTip(
+            "Gates with a tail fraction of their own: " + ", ".join(own)
+            + ". Change it on the Hierarchy page (Tail fraction)." if own else "")
 
     # ------------------------------------------------------------------
     # Hierarchy status
@@ -5958,7 +6160,13 @@ class TrainTab(QWidget):
         note = str(noted.get('message') or '')
         for ch in sorted(ag_core.gate_channels(eff), key=len, reverse=True):
             note = note.replace(ch, pnn_labels.get(ch, ch))
-        lbl.setToolTip(note)
+        summary = self.state.training_summary
+        tail = ag_core.gate_tail_text(
+            eff, summary.get('tail_fraction') if tb else self.state.tail_fraction, tb,
+            noted.get('tail_axes') if tb else None)
+        if tail:
+            tail = f"Tail fraction {tail}" + (' (x / y)' if eff.get('gate_type') == '2dsep' else '')
+        lbl.setToolTip('\n'.join(t for t in (tail, note) if t))
         lbl.setAlignment(Qt.AlignCenter)
         layout.addWidget(lbl)
 
@@ -6156,7 +6364,8 @@ class TrainTab(QWidget):
                                     reference=self.state.trained_boundaries,
                                     default_mode=ag_core.MODE_FIXED,
                                     axis_limits=_axis_limits(transforms), transforms=transforms,
-                                    tissue=self._last_event_tissue)
+                                    tissue=self._last_event_tissue,
+                                    tail_fraction=self.state.tail_fraction)
         for gate_name, entries in result.boundaries.items():
             stored = self.state.trained_boundaries.get(gate_name, {})
             for pop, entry in entries.items():
@@ -6180,6 +6389,8 @@ class TrainTab(QWidget):
             payload['backgating'] = True
         if with_gates:
             payload['gates'] = self.state.gate_definitions
+            if self.state.tail_fraction != ag_core.DEFAULT_TAIL_FRACTION:
+                payload['tail_fraction'] = self.state.tail_fraction
         return hashlib.sha256(json.dumps(ag_core.to_jsonable(payload), sort_keys=True,
                                          default=str).encode('utf-8')).hexdigest()
 
@@ -6195,8 +6406,8 @@ class TrainTab(QWidget):
             resume = box.addButton("Resume", QMessageBox.AcceptRole)
         else:
             box.setText(f"Training was paused with {n_done} of {total} gate(s) trained, but the "
-                        "training samples, events per sample, gates or transforms have changed "
-                        "since, so it cannot be resumed.\n\nOverwrite trains every gate again.")
+                        "training samples, events per sample, tail strictness, gates or transforms "
+                        "have changed since, so it cannot be resumed.\n\nOverwrite trains every gate again.")
             resume = None
         overwrite = box.addButton("Overwrite", QMessageBox.DestructiveRole)
         box.addButton(QMessageBox.Cancel)
@@ -6299,6 +6510,7 @@ class TrainTab(QWidget):
         self._run_inputs_fingerprint = self._fingerprint(selected, with_gates=False)
         self._run_gate_fingerprints = self.state.gate_fingerprints()
         self._run_backgated = bool(self.state.backgating)
+        self._run_tail_fraction = self.state.tail_fraction
         self._previous_boundaries = dict(self.state.trained_boundaries)
 
         import honeychrome.settings as hc_settings
@@ -6316,7 +6528,8 @@ class TrainTab(QWidget):
             deepcopy(self.tf.objects),
             events_per_sample=self.state.events_per_sample,
             display_cap=display_cap, seed=TRAINING_SEED, done=done,
-            backgating=self.state.backgating, stability=self.state.check_stability, parent=self,
+            backgating=self.state.backgating, stability=self.state.check_stability,
+            tail_fraction=self.state.tail_fraction, parent=self,
         )
         self._worker.progress.connect(self._on_worker_progress)
         self._worker.finished.connect(lambda *_: token.release())
@@ -6393,11 +6606,18 @@ class TrainTab(QWidget):
         if self._run_backgated:
             self._take_shifts(payload['gate_defs'])
             self._run_gate_fingerprints = GatingModelState(
-                gate_definitions=payload['gate_defs']).gate_fingerprints()
+                gate_definitions=payload['gate_defs'],
+                tail_fraction=self._run_tail_fraction).gate_fingerprints()
             if stopped:
                 self._run_fingerprint = self._fingerprint(self.state.training_samples)
+        # Gates kept from an earlier run keep the record of what they depend on.
+        before = self.state.training_summary.get('gate_status') or {}
+        for name, status in payload['status'].items():
+            if 'tail_axes' not in status and 'tail_axes' in (before.get(name) or {}):
+                status['tail_axes'] = before[name]['tail_axes']
         self.state.trained_boundaries = payload['boundaries']
         self.state.training_summary = {
+            'tail_fraction': self._run_tail_fraction,
             'training_sample_names': list(payload['per_sample'].keys()),
             'n_events_per_sample': {k: v['n_events_used'] for k, v in payload['per_sample'].items()},
             'events_cap_per_sample': int(self.state.events_per_sample),
@@ -6416,6 +6636,7 @@ class TrainTab(QWidget):
         self._last_event_data = payload['display_events']
         self._last_event_tissue = payload.get('display_tissue')
         self._last_gate_masks = payload['display_parent_masks']
+        self._mark_tail()
         self._rebuild_grid()
         self.toolbox.setCurrentIndex(self._page_tiles)
 
@@ -6907,7 +7128,8 @@ class _ReviewPlot(QWidget):
             log.exception("polygon edit failed")
 
 
-def _review_gating(defs, trained, data, index, limits, stop_check, transforms=None):
+def _review_gating(defs, trained, data, index, limits, stop_check, transforms=None,
+                   tail_fraction=None):
     """Gate the review events with the hierarchy as reviewed: trained
     boundaries, shapes as drawn for gates still using them, and the
     trainable form of converted gates not yet trained."""
@@ -6922,7 +7144,8 @@ def _review_gating(defs, trained, data, index, limits, stop_check, transforms=No
         modes[name] = ag_core.MODE_RECALCULATE
     return ag_core.run_gating(defs, data, index, reference=reference, modes=modes,
                               default_mode=ag_core.MODE_FIXED, axis_limits=limits,
-                              stop_check=stop_check, keep_partial=True, transforms=transforms)
+                              stop_check=stop_check, keep_partial=True, transforms=transforms,
+                              tail_fraction=tail_fraction)
 
 
 class _OverlapWorker(QThread):
@@ -6935,8 +7158,9 @@ class _OverlapWorker(QThread):
     MAX_EVENTS = 50_000
 
     def __init__(self, gate_defs, trained, data, pnn, limits, limit, transforms=None,
-                 parent=None):
+                 tail_fraction: float | None = None, parent=None):
         super().__init__(parent)
+        self._tail_fraction = tail_fraction
         self._defs = gate_defs
         self._trained = trained
         self._data = data
@@ -6953,7 +7177,8 @@ class _OverlapWorker(QThread):
         try:
             index = {c: i for i, c in enumerate(self._pnn)}
             result = _review_gating(self._defs, self._trained, self._data, index, self._limits,
-                                    lambda: self._abort, transforms=self._transforms)
+                                    lambda: self._abort, transforms=self._transforms,
+                                    tail_fraction=self._tail_fraction)
             if self._abort:
                 self.finished.emit(False, "Cancelled.", {})
                 return
@@ -7014,8 +7239,9 @@ class _FlagWorker(QThread):
     def __init__(self, gate_defs, trained, data, pnn, limits, recommendations,
                  shift_limit: float, fraction_limit: float, zeros: dict | None = None,
                  transforms=None, antigens: dict | None = None, species: str | None = None,
-                 found: dict | None = None, parent=None):
+                 found: dict | None = None, tail_fraction: float | None = None, parent=None):
         super().__init__(parent)
+        self._tail_fraction = tail_fraction
         self._antigens = antigens
         self._species = species
         self._found = found             # evidence gathered on these events before
@@ -7036,7 +7262,8 @@ class _FlagWorker(QThread):
 
     def run(self):
         try:
-            flags = self._execute()
+            with ag_core.model_tail_fraction(self._tail_fraction):
+                flags = self._execute()
         except Exception as exc:
             log.exception("conversion check failed")
             self.finished.emit(False, str(exc), {})
@@ -7056,7 +7283,8 @@ class _FlagWorker(QThread):
             return None
         gathered = ag_review.ConversionEvidence(
             defs, self._data, index, result, self._limits, self._zeros, self._transforms,
-            self._antigens, self._species, found=self._found)
+            self._antigens, self._species, found=self._found,
+            tail_fraction=self._tail_fraction)
         candidates = [g for g in ag_core.ordered_gate_defs(defs)
                       if g.get('template') and g['gate_name'] not in self._trained]
         calc = ag_core.GateCalculator(self._limits, self._transforms)
@@ -7772,7 +8000,8 @@ class ReviewTab(QWidget):
         self._result = ag_core.run_gating(
             subset, self._data_t, {c: i for i, c in enumerate(pnn)},
             reference=reference, modes=modes, default_mode=ag_core.MODE_FIXED,
-            axis_limits=self._axis_limits(), transforms=self.tf.objects, tissue=self._tissue)
+            axis_limits=self._axis_limits(), transforms=self.tf.objects, tissue=self._tissue,
+            tail_fraction=self.state.tail_fraction)
         for name in kept:
             self._result.status[name] = previous.status[name]
         self._gated = names
@@ -8100,7 +8329,8 @@ class ReviewTab(QWidget):
             gate_defs, self._data_t,
             {c: i for i, c in enumerate(_experiment_channels(self.controller))}, self._result,
             self._axis_limits(), self._zeros(), dict(self.tf.objects), self._antigens(),
-            self.state.species or None, found=self._evidence)
+            self.state.species or None, found=self._evidence,
+            tail_fraction=self.state.tail_fraction)
 
     def _gate_evidence(self, g: dict) -> dict:
         """What the review events say about converting an imported gate
@@ -8603,27 +8833,36 @@ class ReviewTab(QWidget):
     def _add_tail_fraction(self, row, g: dict, axis: str):
         """Tail fraction of a 'tail' axis: the share of the mirrored negative
         population left above the threshold (smaller is stricter)."""
-        gp = g.get('gate_param') or {}
-        key = f'tail_fraction_{axis}' if g.get('gate_type') == '2dsep' else 'tail_fraction'
+        suffix = f'_{axis}' if g.get('gate_type') == '2dsep' else ''
+        own = ag_core.own_tail_fraction(g.get('gate_param'), suffix)
         spin = block_wheel(DecadeSpinBox())
         spin.setKeyboardTracking(False)
-        spin.setValue(float(gp.get(key, gp.get('tail_fraction', ag_core.DEFAULT_TAIL_FRACTION))))
+        spin.setValue(self._model_tail(g) if own is None else own)
         spin.setToolTip("Tail fraction: the share of the negative population left above the "
                         "threshold (0.0001 = 0.01%), taking that population as symmetric about "
                         "its peak; for positive_tail, the share of the positive population left "
                         "below it. Smaller is stricter. A sloped boundary traces this quantile of the negatives in "
-                        "each slice, whatever the algorithm. The arrows step by factors of ten; "
-                        "type any other value.")
-        spin.valueChanged.connect(lambda v, n=g['gate_name'], k=key: self._on_tail_fraction(n, k, v))
+                        "each slice, whatever the algorithm. A threshold follows the tail "
+                        "strictness of the Train page until another value is set here. The arrows "
+                        "step by factors of ten; type any other value.")
+        spin.valueChanged.connect(
+            lambda v, n=g['gate_name'], s=suffix: self._on_tail_fraction(n, s, v))
         row.addWidget(QLabel("Tail fraction:"))
         row.addWidget(spin)
 
-    def _on_tail_fraction(self, gate_name: str, key: str, value: float):
+    def _model_tail(self, g: dict) -> float:
+        """The tail fraction of *g* without one of its own: the tail strictness
+        for threshold gates, the default for the debris cut of a cells gate."""
+        return self.state.tail_fraction if g.get('gate_type') in ag_core.THRESHOLD_TYPES \
+            else ag_core.DEFAULT_TAIL_FRACTION
+
+    def _on_tail_fraction(self, gate_name: str, suffix: str, value: float):
         g = self.state.gate_by_name(gate_name)
         if g is None:
             return
         self._adopt_layout(g)
-        g.setdefault('gate_param', {})[key] = float(value)
+        ag_core.set_own_tail_fraction(g.setdefault('gate_param', {}), suffix,
+                                      None if value == self._model_tail(g) else float(value))
         self._after_config_change(g)
 
     def _add_threshold_factor(self, row, g: dict, axis: str):
@@ -8940,16 +9179,15 @@ class ReviewTab(QWidget):
                 sample = sample[np.sort(rng.choice(len(sample), self._PROPOSAL_EVENTS, replace=False))]
             calc = ag_core.GateCalculator(limits, self.tf.objects)
             try:
-                resolved, reason = ag_core.resolve_replicates(eff, self._data_t, index,
-                                                              self._result, by_name,
-                                                              transforms=self.tf.objects,
-                                                              axis_limits=limits)
+                with ag_core.model_tail_fraction(self.state.tail_fraction):
+                    resolved, reason = ag_core.resolve_replicates(
+                        eff, self._data_t, index, self._result, by_name,
+                        transforms=self.tf.objects, axis_limits=limits)
+                    boundary = {} if resolved is None else calc.calculate(
+                        sample, resolved, index, trained=self._result.boundaries, by_name=by_name)
                 if resolved is None:
                     log.info("review: %s not calculated: %s", name, reason)
-                    boundary = {}
                 else:
-                    boundary = calc.calculate(sample, resolved, index,
-                                              trained=self._result.boundaries, by_name=by_name)
                     if calc.notes:
                         log.info("review: %s: %s", name, '; '.join(calc.notes))
             except Exception as exc:
@@ -9500,7 +9738,8 @@ class ReviewTab(QWidget):
                              self.sb_flag_shift.value(), self.sb_flag_fraction.value() / 100.0,
                              zeros=self._zeros(), transforms=dict(self.tf.objects),
                              antigens=self._antigens(), species=self.state.species or None,
-                             found=self._evidence, parent=self)
+                             found=self._evidence, tail_fraction=self.state.tail_fraction,
+                             parent=self)
         worker.progress.connect(lambda done, total: self.lbl_flag.setText(
             f"Checking {done} of {total} gate(s) … (click again to stop)"))
         worker.finished.connect(self._on_flags_ready)
@@ -9535,7 +9774,8 @@ class ReviewTab(QWidget):
                                 deepcopy(self.state.trained_boundaries), np.array(self._data_t),
                                 _experiment_channels(self.controller), self._axis_limits(),
                                 self.sb_overlap.value() / 100.0,
-                                transforms=dict(self.tf.objects), parent=self)
+                                transforms=dict(self.tf.objects),
+                                tail_fraction=self.state.tail_fraction, parent=self)
         worker.finished.connect(self._on_overlaps_ready)
         self._overlap_worker = worker
         self.btn_overlap.setText("Stop checking")
@@ -9686,9 +9926,10 @@ class ReviewTab(QWidget):
             return
         # What OK writes with nothing changed (the dialog fills in defaults).
         probe = deepcopy(g)
-        GateParamDialog(probe).accept()
+        GateParamDialog(probe, tail_fraction=self.state.tail_fraction).accept()
         before = json.dumps(probe.get('gate_param') or {}, sort_keys=True, default=str)
-        if GateParamDialog(g, parent=self).exec() != QDialog.Accepted:
+        dialog = GateParamDialog(g, parent=self, tail_fraction=self.state.tail_fraction)
+        if dialog.exec() != QDialog.Accepted:
             return
         if json.dumps(g.get('gate_param') or {}, sort_keys=True, default=str) == before:
             return
@@ -10022,7 +10263,8 @@ def build_model_from_state(state: GatingModelState, controller,
     boundaries are in: the builder's own, stored for every channel so that
     the model is applied in the transforms it was trained in. Channels
     without one take the experiment's display transform. *application* is
-    the model's ``application`` block (per-gate modes and drift settings).
+    the model's ``application`` block (per-gate modes and drift settings),
+    which also gets the tail strictness.
 
     Main thread: reads the experiment's channel names, its display
     transforms and the training samples' AF assignments.
@@ -10048,6 +10290,7 @@ def build_model_from_state(state: GatingModelState, controller,
         exp_name = str(controller.experiment_dir.name)
     except Exception:
         exp_name = ''
+    application = {**(application or {}), 'tail_fraction': state.tail_fraction}
     metadata = {
         'created': datetime.now().isoformat(),
         'honeychrome_version': getattr(honeychrome, '__version__', ''),
@@ -10076,6 +10319,11 @@ def apply_model_to_state(model: dict, state: GatingModelState):
     state.trained_boundaries = dict(model.get('trained_boundaries', {}))
     ag_flowjo.upgrade_gate_definitions(state.gate_definitions)
     summary = dict(model.get('training_summary', {}))
+    state.tail_fraction = float((model.get('application') or {}).get(
+        'tail_fraction', ag_core.DEFAULT_TAIL_FRACTION))
+    if state.trained_boundaries:
+        # A model of the R package is trained with the strictness it has.
+        summary.setdefault('tail_fraction', state.tail_fraction)
     state.training_summary = summary
     state.training_samples = list(summary.get('training_sample_names', []))
     cap = summary.get('events_cap_per_sample')
@@ -10212,6 +10460,7 @@ class BuilderPages(QObject):
         self.train_tab.trained.connect(self._write_session)
         self.train_tab.boundaries_changed.connect(self._write_session)
         self.train_tab.trained.connect(self.modelTrained)
+        self.train_tab.tail_changed.connect(self.modelTrained)
         self.train_tab.boundaries_changed.connect(self.modelTrained)
         # Training ends in the background, possibly while another page is
         # shown: every page is refreshed when next shown.
@@ -10363,7 +10612,7 @@ class BuilderPages(QObject):
             bool(self.state.model_transforms),
             "Use the transforms the loaded model was trained in." if self.state.model_transforms
             else "Available after loading a saved model that stores its transforms "
-                 "(Import/Setup → Load saved model…).")
+                 "(Import/Setup → Load saved model).")
 
     def _on_model_imported(self, info: dict):
         """A saved model replaced the gates on the Import/Setup page."""
@@ -10463,6 +10712,7 @@ class BuilderPages(QObject):
             s.setValue('include_controls', bool(self.state.include_controls))
             s.setValue('backgating', bool(self.state.backgating))
             s.setValue('check_stability', bool(self.state.check_stability))
+            s.setValue('tail_fraction', float(self.state.tail_fraction))
             s.setValue('species', self.state.species)
             s.setValue('last_model_path',
                        str(self.state.model_metadata.get('last_model_path', '') or ''))
@@ -10514,6 +10764,10 @@ class BuilderPages(QObject):
         self.state.backgating = _settings_bool(s.value('backgating', None), False)
         self.state.check_stability = _settings_bool(s.value('check_stability', None), False)
         self.state.species = str(s.value('species', '') or '')
+        try:
+            self.state.tail_fraction = ag_core.checked_tail_fraction(s.value('tail_fraction', None))
+        except ValueError:
+            self.state.tail_fraction = ag_core.DEFAULT_TAIL_FRACTION
 
         last_path = s.value('last_model_path', '')
         if last_path:

@@ -564,6 +564,10 @@ class GatingRunState:
     def reference_boundaries(self) -> dict:
         return dict((self.applied_model or {}).get('trained_boundaries') or {})
 
+    def tail_fraction(self) -> float | None:
+        """The model's tail strictness, or None for the default."""
+        return ((self.applied_model or {}).get('application') or {}).get('tail_fraction')
+
     def gated_samples(self) -> list[str]:
         """Samples with results, in run order."""
         order = [k for k in self.run_samples if k in self.summaries]
@@ -622,6 +626,8 @@ def run_fingerprint(state: 'GatingRunState', model_sha: str) -> str:
                               for ch, p in (state.transform_params or {}).items()}}
     if state.borrow_below:
         payload['borrow_below'] = state.borrow_below
+    if state.tail_fraction() is not None:
+        payload['tail_fraction'] = state.tail_fraction()
     return hashlib.sha256(json.dumps(ag_core.to_jsonable(payload), sort_keys=True)
                           .encode('utf-8')).hexdigest()
 
@@ -903,8 +909,9 @@ class _GatingWorker(QThread):
     def __init__(self, experiment_dir, keys, snapshot, gate_defs, reference, modes,
                  drift_limit, drift_action, channels, transforms, marker_channels,
                  display_events, display_dir=None, fingerprint: str = '',
-                 borrow_below: int = 0, parent=None):
+                 borrow_below: int = 0, tail_fraction: float | None = None, parent=None):
         super().__init__(parent)
+        self._tail_fraction = tail_fraction
         self._display_dir = display_dir
         self._fingerprint = fingerprint
         self._experiment_dir = experiment_dir
@@ -968,6 +975,7 @@ class _GatingWorker(QThread):
                     drift_action=self._drift_action, axis_limits=limits,
                     stop_check=self._stopping, transforms=self._transforms,
                     borrow_below=self._borrow_below, tissue=tissue_of_sample(key),
+                    tail_fraction=self._tail_fraction,
                 )
             except ag_core.GatingStopped:
                 break
@@ -1650,7 +1658,7 @@ class RunTab(QWidget):
             st.drift_limit, st.drift_action, channels, deepcopy(transforms),
             list(st.marker_channels), st.display_events,
             display_dir=self._display_dir(), fingerprint=fingerprint,
-            borrow_below=st.borrow_below, parent=self,
+            borrow_below=st.borrow_below, tail_fraction=st.tail_fraction(), parent=self,
         )
         # Slots ignore a worker that has been abandoned (see abandon_run).
         worker.progress.connect(lambda msg, w=worker: w is self._worker and self._on_progress(msg))
@@ -4093,7 +4101,7 @@ class ResultsTab(QWidget):
         self._show_variance_tables(stats, labels, antigens)
 
     def _show_variance_tables(self, stats: dict, labels: dict, antigens: dict):
-        """'Variance' tabs: per population (and marker), each term's FDR and
+        """'ANOVA' tabs: per population (and marker), each term's FDR and
         the share of variation it explains (anova_stats.run_anova). They
         cover every group at once, so they do not change with the
         comparison shown: the tables built for one statistics run are kept
@@ -4107,8 +4115,8 @@ class ResultsTab(QWidget):
         for table, _title in cached_tabs:
             table.deleteLater()
         built = []
-        for key, title in (('anova_freq', 'Variance: Frequencies'),
-                           ('anova_markers', 'Variance: Markers')):
+        for key, title in (('anova_freq', 'ANOVA: Frequencies'),
+                           ('anova_markers', 'ANOVA: Markers')):
             table_df = stats.get(key)
             if table_df is None:
                 continue
@@ -5988,6 +5996,8 @@ class ResultsTab(QWidget):
             f"{DRIFT_ACTIONS.get(st.drift_action)}",
             "Tail thresholds of recalculated gates borrowed from a larger population below: "
             + (f"{st.borrow_below} events" if st.borrow_below else "off"),
+            "Tail strictness of the gates without a tail fraction of their own: "
+            + ag_core.tail_fraction_text(st.tail_fraction() or ag_core.DEFAULT_TAIL_FRACTION),
             f"Time QC available: {ag_builder.time_qc_available()}",
             "",
             "Samples (AF profiles; events in file; events gated; group; flags):",
@@ -6637,7 +6647,8 @@ class PluginWidget(QWidget):
             # copy and completed in place.
             model = self.builder.model()
             sha = model_sha(model, converted=True)
-            if sha != st.model_sha or not st.applied_model:
+            if sha != st.model_sha or not st.applied_model \
+                    or model['application'].get('tail_fraction') != st.tail_fraction():
                 try:
                     model = ag_core.normalize_model(model, copy=False)[0]
                 except Exception:
@@ -6669,6 +6680,9 @@ class PluginWidget(QWidget):
             return (f"{len(untrained)} gate(s) have no trained boundary yet: "
                     + ", ".join(untrained[:8]) + (" …" if len(untrained) > 8 else "")
                     + ". Train them on the Train page.")
+        if bs.tail_changed_since_training():
+            return ("The tail strictness was changed after the gates were trained. Calculate the "
+                    "gates again on the Train page, or set it back.")
         if self._model_stale and not self.run_tab.is_running():
             self._sync_applied_model()
         return ''

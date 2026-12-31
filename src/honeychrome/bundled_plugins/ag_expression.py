@@ -65,7 +65,9 @@ STEADIER = {'MAIT': 'CD4 Tconv'}
 #   on         cell types of the parent population
 #   algorithm, components, cut   as in the gate parameters
 #   within     second marker of the gate and the side of it whose cells are used
-#   source     calculate on this population above instead of the parent
+#   beside     only for a gate on two markers, of which this is the other
+#   source     calculate on the population of this cell type instead of the
+#              parent: one above it, else any of the model
 #   species    species the rule is for; both when absent
 #   negatives_may_lack   lower the threshold where nearly all cells are positive
 #   outline    by the second marker, 'ellipse': in tissues where the dim cells
@@ -89,6 +91,11 @@ STEADIER = {'MAIT': 'CD4 Tconv'}
 # CD38+ B cells they lack CD20 or are the brighter part in CD38.
 # Mouse macrophages with little CD45 are parted from the others where they
 # form a population of their own, else at the lower edge of the leukocytes.
+# On blood CD4 T cells the CXCR5+ and the PD-1+ cells are a shoulder on the
+# negative ones, and the negative ones are not centred on zero for PD-1, so
+# the mirror image of their lower half ends beyond nearly all positive cells.
+# The blend is cut where the shoulder begins. Follicular regulatory cells are
+# few and get the thresholds of the follicular helper cells.
 MARKER_RULES = (
     {'marker': 'CD45', 'on': ('Leukocyte',), 'algorithm': 'mixture', 'cut': 'separate',
      'within': {'CD11b': '+', 'CD64': '+', 'F4/80': '+'}, 'outline': {'CD11b': 'ellipse'}},
@@ -118,6 +125,14 @@ MARKER_RULES = (
      'components': 3, 'cut': 'upper'},
     {'marker': 'CD1c', 'on': ('cDC',), 'algorithm': 'robust_tail', 'source': 'DC'},
     {'marker': 'CD56', 'on': ('NK or ILC',), 'algorithm': 'blend', 'source': 'Non-T non-B'},
+    {'marker': 'CXCR5', 'on': ('CD4 Tconv',), 'species': HUMAN, 'algorithm': 'blend',
+     'beside': 'PD-1'},
+    {'marker': 'PD-1', 'on': ('CD4 Tconv',), 'species': HUMAN, 'algorithm': 'blend',
+     'beside': 'CXCR5'},
+    {'marker': 'CXCR5', 'on': ('CD4 Treg',), 'species': HUMAN, 'algorithm': 'blend',
+     'beside': 'PD-1', 'source': 'CD4 Tconv'},
+    {'marker': 'PD-1', 'on': ('CD4 Treg',), 'species': HUMAN, 'algorithm': 'blend',
+     'beside': 'CXCR5', 'source': 'CD4 Tconv'},
     {'marker': 'TCRgd', 'on': ('T cell',), 'species': HUMAN, 'algorithm': 'blend'},
     {'marker': 'TCRgd', 'on': ('T cell',), 'species': MOUSE, 'algorithm': 'mixture',
      'components': 3, 'cut': 'upper'},
@@ -135,12 +150,14 @@ CLEAN_UP_TAIL = 1e-2
 # Boundaries whose negatives and positives of the other marker are cut apart
 # (slope_negatives 'split'), as (marker, against, cell type or None,
 # algorithm, algorithm of the other marker or None, whether a drawn gate is
-# converted without a threshold on the other marker).
+# converted without a threshold on the other marker, whether the threshold is
+# level where the other marker is negative). CD56 against CD16 is level there:
+# the cells below it are few NK cells, too few to show where they end.
 SPLIT_RULES = (
-    ('FOXP3', 'CD127', None, 'mixture', 'mixture', False),
-    ('CD56', 'CD16', 'NK', 'mixture', None, False),
-    ('CD3', 'CD27', 'B cell', 'mixture', None, False),
-    ('CD123', 'CD45', None, 'blend', None, True),
+    ('FOXP3', 'CD127', None, 'mixture', 'mixture', False, False),
+    ('CD56', 'CD16', 'NK', 'mixture', None, False, True),
+    ('CD3', 'CD27', 'B cell', 'mixture', None, False, False),
+    ('CD123', 'CD45', None, 'blend', None, True, False),
 )
 # Thresholds that stay straight against another marker because the cells
 # positive for that one carry less of the marker itself.
@@ -574,9 +591,9 @@ def _carries(gate_def: dict, axis: str, marker: str, channel_map: dict) -> bool:
 
 
 def apply_marker_rules(gate_def: dict, line: list, channel_map: dict, reason: dict | None = None,
-                       species: str = HUMAN) -> tuple[dict, dict]:
+                       species: str = HUMAN, types: dict | None = None) -> tuple[dict, dict]:
     """(definition, reasons) with the first of MARKER_RULES that fits each
-    axis."""
+    axis. *types*: {'gate/pop': cell type} of the model's populations."""
     reason = dict(reason or {})
     if not is_threshold_gate(gate_def):
         return gate_def, reason
@@ -590,9 +607,12 @@ def apply_marker_rules(gate_def: dict, line: list, channel_map: dict, reason: di
             if cell_type not in rule['on'] or rule.get('species', species) != species \
                     or not _carries(gate_def, axis, rule['marker'], channel_map):
                 continue
+            other = 'y' if axis == 'x' else 'x'
+            if 'beside' in rule and not (two and _carries(gate_def, other, rule['beside'],
+                                                          channel_map)):
+                continue
             beside = None
             if 'within' in rule:
-                other = 'y' if axis == 'x' else 'x'
                 beside = next((m for m in rule['within']
                                if two and _carries(gate_def, other, m, channel_map)), None)
                 if beside is None:
@@ -614,7 +634,8 @@ def apply_marker_rules(gate_def: dict, line: list, channel_map: dict, reason: di
                     out['gate_marker_y'] = lower
                     gp['lower_on_positive'] = True
             _set_algorithm(out, axis, rule['algorithm'])
-            source = next((k for k, t in line if t and t == rule.get('source')), None)
+            source = next((k for k, t in [*line, *(types or {}).items()]
+                           if t and t == rule.get('source')), None)
             if source is not None:
                 threshold_on_population(out, axis, source)
             reason[axis] = f"rule for {rule['marker']} on {cell_type}"
@@ -676,9 +697,10 @@ def find_split_rule(gate_def: dict, cell_type: str | None, channel_map: dict) ->
         return None
     for axis in ag_core.threshold_axes(gate_def):
         pair = _pair(gate_def, axis, channel_map)
-        for marker, against, on, algorithm, other, alone in SPLIT_RULES:
+        for marker, against, on, algorithm, other, alone, level in SPLIT_RULES:
             if pair == (plain_marker(marker), plain_marker(against)) and on in (None, cell_type):
-                return {'axis': axis, 'algorithm': algorithm, 'other': other, 'alone': alone}
+                return {'axis': axis, 'algorithm': algorithm, 'other': other, 'alone': alone,
+                        'level': level}
     return None
 
 
@@ -692,6 +714,8 @@ def give_split_boundary(gate_def: dict, rule: dict) -> dict:
         gp.setdefault(ag_core.boundary_shape_key(gate_def, axis),
                       ag_core.BOUNDARY_SLOPED if own else ag_core.BOUNDARY_STRAIGHT)
     gp.setdefault('slope_negatives', ag_core.SLOPE_NEGATIVES_SPLIT)
+    if rule['level']:
+        gp.setdefault('slope_level', True)
     return out
 
 

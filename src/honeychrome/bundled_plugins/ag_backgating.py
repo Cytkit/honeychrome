@@ -11,6 +11,13 @@ where it lies on the marker, also beyond the threshold. A threshold that
 cuts into a population is moved to the population's far edge, but not into
 other cells, and the gates are trained and checked again.
 
+Some populations are told only by a marker that they lack, as CD8 T cells
+gated as the CD4- T cells of a panel without CD8. Without the marker of a
+gate higher up, such as CD3, all other CD4- cells look like them, whatever
+is positive further up the line. They count for a gate above them only when
+a marker between the two is positive on them (``stand_in``, set by
+ag_gating_plan.build_gates).
+
 Method
 ------
 A population runs on past a threshold up to the first of three places: the
@@ -166,11 +173,12 @@ def population_side(gate_def: dict, population: str, axis: str) -> str:
 
 class _Condition:
     """One thing that a population's cells meet: a side of a threshold, or
-    (without a side) a population of a gate."""
+    (without a side) a population of a gate. *stand_in*: that population is
+    told only by a marker it lacks."""
 
-    def __init__(self, gate, population, channels, axis='', side=''):
+    def __init__(self, gate, population, channels, axis='', side='', stand_in=False):
         self.gate, self.population, self.channels = gate, population, channels
-        self.axis, self.side = axis, side
+        self.axis, self.side, self.stand_in = axis, side, stand_in
 
 
 def _conditions(key: str, by_name: dict) -> list[_Condition]:
@@ -184,10 +192,13 @@ def _conditions(key: str, by_name: dict) -> list[_Condition]:
             break
         axes = ag_core.threshold_axes(g) if is_threshold_gate(g) else ()
         sides = [population_side(g, pop, a) for a in axes]
+        stand_in = bool(((g.get('populations') or {}).get(pop) or {}).get('stand_in'))
         if axes and all(sides):
-            out += [_Condition(name, pop, (_channel(g, a),), a, s) for a, s in zip(axes, sides)]
+            out += [_Condition(name, pop, (_channel(g, a),), a, s, stand_in)
+                    for a, s in zip(axes, sides)]
         else:
-            out.append(_Condition(name, pop, tuple(_channel(g, a) for a in backgated_axes(g))))
+            out.append(_Condition(name, pop, tuple(_channel(g, a) for a in backgated_axes(g)),
+                                  stand_in=stand_in))
         key = ag_core.population_key(g['parent_gate'], g.get('parent_popul')) \
             if g.get('parent_gate') else None
     return out
@@ -259,7 +270,8 @@ class _Check:
         it: {'gate', 'axis', 'channel', 'population', 'side', 'events',
         'lost', 'bound', 'foreign', 'move'}; the move is that of the
         threshold. Only populations positive for another marker, down to
-        this gate, count."""
+        this gate, count; below a stand-in type, that marker must lie between
+        the two."""
         g = self.by_name[name]
         channel = ag_core.axis_channel(g, axis)
         d = self.distance[name][axis]
@@ -270,8 +282,9 @@ class _Check:
             if not at or at[0] == 0:
                 continue
             here = next((line[i] for i in at if line[i].axis == axis), None)
+            first = max((i for i in range(at[0]) if line[i].stand_in), default=0)
             if here is None or not any(c.side == '+' and channel not in c.channels
-                                       for c in line[:at[-1] + 1]):
+                                       for c in line[first:at[-1] + 1]):
                 continue
             way = -1.0 if here.side == '+' else 1.0
             r = population_reach(way * d[self.without(key, channel)])

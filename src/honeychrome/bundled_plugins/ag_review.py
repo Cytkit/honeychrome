@@ -1697,12 +1697,14 @@ def evidence_key(gate_def: dict) -> tuple:
 class ConversionEvidence:
     """conversion_evidence of the gates of one model on one set of gated
     review events, each gathered once: *found* maps evidence_key to the
-    evidence and may be shared with the caller."""
+    evidence and may be shared with the caller. *tail_fraction* is that of
+    the gates without one of their own (ag_core.run_gating)."""
 
     def __init__(self, gate_defs: list[dict], data: np.ndarray, index: dict, result,
                  axis_limits: dict | None, zeros: dict, transforms: dict | None = None,
                  channel_map: dict | None = None, species: str | None = None,
-                 found: dict | None = None):
+                 found: dict | None = None, tail_fraction: float | None = None):
+        self._tail_fraction = tail_fraction
         self.found = {} if found is None else found
         self._about = (gate_defs, data, index, result, axis_limits, zeros,
                        ag_core.anchor_population(gate_defs))
@@ -1716,8 +1718,9 @@ class ConversionEvidence:
         key = evidence_key(gate_def)
         if key not in self.found:
             try:
-                self.found[key] = conversion_evidence(gate_def, *self._about, evidence_of=self.of,
-                                                      **self._more)
+                with ag_core.model_tail_fraction(self._tail_fraction):
+                    self.found[key] = conversion_evidence(gate_def, *self._about,
+                                                          evidence_of=self.of, **self._more)
             except Exception:
                 log.exception("conversion evidence of %s failed", gate_def.get('gate_name'))
                 self.found[key] = {}
@@ -2049,11 +2052,11 @@ def split_2dsep(gate_defs: list[dict], gate_name: str, steps: list[dict],
 
     def param_for(axis: str) -> dict:
         p = {'quantile_trim': ag_core.trim_quantile(params),
-             'tail_fraction': float(params.get(f'tail_fraction_{axis}',
-                                               params.get('tail_fraction',
-                                                          ag_core.DEFAULT_TAIL_FRACTION))),
              'mixture_components': int(params.get(f'mixture_components_{axis}',
                                                   params.get('mixture_components', 2)))}
+        fraction = ag_core.own_tail_fraction(params, f'_{axis}')
+        if fraction is not None:
+            p['tail_fraction'] = fraction
         for key in ('axis_lo', 'axis_hi'):
             value = params.get(f'{key}_{axis}', 0.0)
             if value:
@@ -2069,7 +2072,8 @@ def split_2dsep(gate_defs: list[dict], gate_name: str, steps: list[dict],
             p['threshold_shift_x'] = shift
         if params.get(f'boundary_shape_{axis}'):
             p['boundary_shape'] = params[f'boundary_shape_{axis}']
-        for key in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_negatives'):
+        for key in ('slope_slices', 'slope_min_events', 'slope_body', 'slope_negatives',
+                    'slope_level'):
             if key in params:
                 p[key] = params[key]
         return p
@@ -2266,7 +2270,7 @@ SYNC_PARAM_KEYS = (
     'mixture_cut', 'mixture_cut_x', 'mixture_cut_y',
     'threshold_factor', 'threshold_factor_x', 'threshold_factor_y',
     'boundary_shape', 'boundary_shape_x', 'boundary_shape_y', 'slope_slices', 'slope_min_events',
-    'slope_body', 'slope_negatives', 'debris_fsc_weight', 'debris_gap', 'debris_majority',
+    'slope_body', 'slope_negatives', 'slope_level', 'debris_fsc_weight', 'debris_gap', 'debris_majority',
     'landmarks', 'sample', 'within_x', 'within_y', 'lower_on_positive', 'negatives_may_lack',
 )
 

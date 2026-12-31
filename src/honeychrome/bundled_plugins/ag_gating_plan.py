@@ -163,6 +163,20 @@ def extend_signs(known: dict, definition: str | None) -> dict:
                         parse_signs(definition.removeprefix('clean '))}}
 
 
+def is_stand_in(cell_type: str | None, signs, known: dict, db: GatingDatabase) -> bool:
+    """Whether a gate tells a cell type only by the missing marker of another
+    type, as CD8 T cells gated as the CD4- T cells: all *signs* that it adds
+    are negative, although the first definition of the type has a positive
+    marker of its own. Backgating uses such a population with care (see
+    ag_backgating)."""
+    if cell_type not in db or not all(s == '-' for _m, s in signs):
+        return False
+    first = (db[cell_type]['gate_markers'] or '').split('|')[0]
+    if not first or _is(first, 'scatter:', 'not ', 'any ', 'clean ', SAME):
+        return False
+    return any(s != '-' and known.get(plain_marker(m), '-') == '-' for m, s in parse_signs(first))
+
+
 # ---------------------------------------------------------------------------
 # Plans from cell types
 # ---------------------------------------------------------------------------
@@ -799,6 +813,8 @@ class _Builder:
         key = self.by_signs(on, signs, r['population'], r['cell_type'])
         if key is None:
             self.note(r, 'not built: two of its markers share a dye')
+        elif is_stand_in(r['cell_type'], signs, known, self.db):
+            self.gates[key[0]]['populations'][key[1]]['stand_in'] = True
         return key, extend_signs(known, definition)
 
     # definitions -------------------------------------------------------------
@@ -903,7 +919,7 @@ def build_gates(plan: list[dict], channel_map: dict, species: str = HUMAN,
         out, why = expression.recommend_for_types(defs[i], defs, channel_map, types, table)
         _brighter_part(out, g['high'], why)
         above = expression.parent_line(out, defs, types)
-        out, why = expression.apply_marker_rules(out, above, channel_map, why, species)
+        out, why = expression.apply_marker_rules(out, above, channel_map, why, species, types)
         out, why = expression.apply_origin_rules(out, origin, why)
         keys = {p: ag_core.population_key(out['gate_name'], p) for p in out['populations']}
         if species == HUMAN and 'Viable cells' in {selected.get(k) for k in keys.values()}:

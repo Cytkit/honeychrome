@@ -85,7 +85,8 @@ larger positive population, such as CD4 T cells outnumbering CD8 and DN
 cells, is not taken for them); their lower half is mirrored about that peak
 (negatives are symmetric on a logicle axis). <b>Tail fraction</b> is the
 share of that mirrored population left above the threshold: smaller is
-stricter.</li>
+stricter. The <b>Tail strictness</b> of the Train page sets it for every
+gate without a tail fraction of its own.</li>
 <li><b>robust_tail</b>: as tail, but the width of the negative population
 is measured from the whole of its lower half instead of its few lowest
 events, so outliers below the negatives hardly move the threshold. The
@@ -231,7 +232,7 @@ channel with no such sample keeps its W.</li>
 <li><b>Reset to the experiment's transforms</b> returns to the main
 window's scales.</li>
 <li><b>Apply the model's transforms</b> uses the scales a saved model was
-trained in. It is available after <b>Load saved model…</b> on the
+trained in. It is available after <b>Load saved model</b> on the
 Import/Setup page, when the model stores them.</li>
 <li>Imported shapes and trained boundaries move with a scale, so they stay
 on the same events.</li>
@@ -250,18 +251,17 @@ populations in a fixed panel. To discover populations you do not know in
 advance, use clustering instead [1, 3].</p>
 <h4>What to do here</h4>
 <ol>
-<li>Bring in a gating strategy in one of four ways:
+<li>Under <b>Make or load gates</b>, choose one of three ways to get a gating
+strategy:
 <ul>
-<li><b>Import from Unmixed Data</b>: the gates drawn on the Unmixed Data
-plots.</li>
-<li><b>Import FlowJo…</b>: a FlowJo workspace (.wsp) or template
-(.wspt).</li>
-<li><b>From marker names</b>: no drawn gates at all. Tick the cell types
-you want and the gates are made from the markers of your panel.</li>
-<li><b>Load saved model…</b>: a model trained before, in this experiment or
+<li><b>From marker names</b>: no drawn gates at all. Tick the cell types you
+want, or press <b>Select all</b>, then <b>Make the gates</b>.</li>
+<li><b>Import gates</b>: gates drawn in a FlowJo workspace (.wsp) or template
+(.wspt), or on the Unmixed Data plots.</li>
+<li><b>Load saved model</b>: a model trained before, in this experiment or
 another.</li>
 </ul></li>
-<li>Check the gate list. Each row is one gate, coloured by its status:
+<li>Check the gates under <b>Gate hierarchy</b>. Each row is one gate, coloured by its status:
 <span style="color:#c0392b">red</span> imported (applies its shape as
 drawn), <span style="color:#946100">amber</span> converted but not trained,
 <span style="color:#0a7a23">green</span> trained.</li>
@@ -280,8 +280,14 @@ that can be calculated, and convert it.</li>
 <ul>
 <li>The antigens in the Spectral Model say which markers are stained. The
 cell type database says which markers define a cell type: T cells are CD3+
-CD19−, CD8 T cells are the CD8+ CD4− of them. The populations on the way to
-the ones you tick are added by themselves.</li>
+CD19−, CD8 T cells are the CD8+ CD4− of them.</li>
+<li>The populations are shown as a tree. Ticking one ticks those it is gated
+from; unticking one unticks those below it. After a search, <b>Select all</b>
+ticks only what was found.</li>
+<li><b>Gates that will be made</b> follows your choice. Double-click the
+markers of a population there to change its definition, or add a population of
+your own below any of them: + is above the threshold, − below it, hi the
+brighter part of the positive cells and dim the part below that.</li>
 <li><b>Take names from FlowJo</b> uses only the population names of a
 workspace. Its drawn gates are left out, which helps when they were drawn
 for other samples or another instrument.</li>
@@ -289,6 +295,10 @@ for other samples or another instrument.</li>
 marker that splits a population into two clear groups gets a threshold
 between them. A marker on few cells gets one at the edge of the negative
 cells.</li>
+<li>CXCR5 and PD-1 on human CD4 T cells are cut by <i>blend</i>, where the
+shoulder of positive cells begins, because follicular helper cells do not form
+a group of their own in blood. Follicular regulatory cells are few and get the
+same two thresholds.</li>
 <li>In training, each threshold is checked against how the cells really lie:
 two groups, one group, or a group with a shoulder. It is adapted where this
 differs from what was expected.</li>
@@ -321,7 +331,7 @@ coordinates. Entirely above the channel's zero is the positive side. Reaching
 zero or below is the negative side.</li>
 <li>How each gate is converted to a trainable gate is described in the
 Hierarchy page's help.</li>
-<li><b>Refresh from Unmixed Data</b> adds gates drawn since the last import and
+<li><b>Add new gates from Unmixed Data</b> adds gates drawn since the last import and
 keeps the settings you have changed. Gates no longer on the main plots are
 marked stale rather than deleted.</li>
 <li><b>Import selected from Unmixed Data…</b> adds only the gates you tick,
@@ -494,8 +504,10 @@ populations on one side only is drawn on that side only.</li>
 <span style="color:#c82878">bimodal</span>,
 <span style="color:#8c5f28">kde_min</span> and
 <span style="color:#1ea032">imported</span>.</li>
-<li><b>Tail fraction</b> starts at 0.0001. The arrows step by factors of
-ten, and any other value can be typed. <b>Factor</b> multiplies the
+<li><b>Tail fraction</b> starts at the <b>Tail strictness</b> of the Train
+page (0.0001 unless you changed it) and follows it until you set another
+value here. The arrows step by factors of ten, and any other value can be
+typed. <b>Factor</b> multiplies the
 calculated threshold in raw units (for example 2 for a stricter
 plasmablast gate).</li>
 <li>The tail algorithm uses the whole axis. The others ignore the lowest 1%
@@ -596,7 +608,8 @@ CD21 and CD27).</li>
 <li><b>Fixed rules.</b> FOXP3 against CD127, CD56 against CD16 on NK cells,
 CD3 against CD27 on B cells and CD123 against CD45 get a threshold calculated
 separately on the cells negative and positive for the second marker, joined by
-a slope. CD123 against CD45 converts to a <i>1dsep</i> gate on CD123.</li>
+a slope. Below the CD16 negative cells the CD56 threshold stays level, since
+the few cells there are too few to show where they end. CD123 against CD45 converts to a <i>1dsep</i> gate on CD123.</li>
 <li>The cell types come from the names of the populations and the markers from
 the antigens in the spectral model. Without them the rules above that depend
 on known expression are skipped.</li>
@@ -765,6 +778,9 @@ events, so a large file cannot dominate. <i>All</i> uses every event.</li>
 <li>Choose the checks (optional). <b>Backgate thresholds</b> moves thresholds
 that cut into the populations below them. <b>Check stability</b> marks gates
 that change with the samples used.</li>
+<li>Set the <b>Tail strictness</b> (optional): how many negative cells every
+tail threshold may leave above it. The default, 0.01%, is the strictest.
+Try 0.1% or 1% when the thresholds cut off dim positive cells.</li>
 <li>Click <b>Calculate Gates</b>.</li>
 <li>Open <b>Gate boundaries</b> and look through the tiles, with the
 hierarchy on their left. To move a boundary, click a tile's
@@ -802,6 +818,26 @@ population, but not into other cells, and the gates are calculated again. A
 move is at most 0.3 of the plot's width (0.15 for viability and CD45). It is
 kept as the gate's threshold shift, so new samples get it too. It is ticked
 by itself for gates made from marker names.</li>
+<li><b>Tail strictness</b> is the tail fraction of every gate without one of
+its own. A tail threshold measures the centre and the width of the negative
+population and goes as many widths above the centre as leave this fraction of
+a normal distribution above it: 3.7 widths for 0.01%, 3.1 for 0.1%, 2.3 for 1%
+and 1.6 for 5%. It applies to <i>tail</i>, <i>robust_tail</i>,
+<i>positive_tail</i>, <i>blend</i> and sloped thresholds, also where
+backgating, the stability check or a recalculated gate on the Run page work
+them out again. Straight <i>mixture</i>, <i>kde_min</i> and <i>otsu</i>
+thresholds and thresholds set by hand do not depend on it. Gates with a value
+of their own keep it and are counted beside the setting; gates made from
+marker names give 1% to regulatory T cells, CD8 T cells and NK cells, which
+are often only a little brighter than the negative cells. Hover over a tile's
+name to see the tail fraction it was calculated with. After a change the gates
+that depend on it have to be calculated again before gating samples; setting
+it back brings the trained gates back into use. The value is saved with the
+model.</li>
+<li>A cell type told only by a marker it lacks (CD8 T cells gated as CD4
+negative T cells) moves a gate higher up only when a marker between the two is
+positive on it. Without the CD3 gate, every CD4 negative cell would look like a
+CD8 T cell.</li>
 <li><b>Check stability</b> splits the training samples into two halves, up
 to ten times, and calculates every gate on each half. The two versions are
 applied to the same cells. A gate is marked when the cells they agree on
@@ -819,7 +855,7 @@ page.</li>
 trained so far. <b>Calculate Gates</b> then offers to <b>Resume</b> (train
 the rest on the same pooled events) or <b>Overwrite</b> (train every gate
 again). A paused run can be resumed only while the training samples, events
-per sample, gates and scales are unchanged.</li>
+per sample, tail strictness, gates and scales are unchanged.</li>
 <li>When some gates are trained already (after you add or edit gates),
 <b>Calculate Gates</b> offers to train only the gates that need it: those
 not trained, those changed since they were trained, and the gates below or
@@ -847,7 +883,7 @@ to keep a record of the model your results came from.</p>
 <ol>
 <li>Check the gate summary: every gate should be trained.</li>
 <li>Click <b>Save Model…</b> and choose a file name.</li>
-<li>In another experiment, open it with <b>Load saved model…</b> on the
+<li>In another experiment, open it with <b>Load saved model</b> on the
 Import/Setup page.</li>
 </ol>
 
