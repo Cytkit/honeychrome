@@ -51,3 +51,13 @@ def test_hyphen_separated_names():
     assert lm.match_marker('transfer-AU1-A647', marker, hyphen_separated=True) == 'AU1'
     assert lm.match_fluorophore('CD3-PE-XYZ', fluor, hyphen_separated=True) is None
     assert lm.match_fluorophore('CD8-PE-Cy7', fluor, hyphen_separated=True) == 'PE-Cy7'
+
+
+def test_injected_cd45_is_not_total_cd45():
+    marker = lm.get_marker_db()
+    for name in ('injected CD45', 'Injected CD45', 'injectedCD45', 'inj CD45', 'injCD45', 'ivCD45', 'iv CD45',
+                 'i.v. CD45', 'intravenous CD45', 'CD45 iv', 'CD45 i.v.'):
+        assert lm.match_marker(name, marker) == 'ivCD45', name
+    assert lm.match_fcs_channel_label('PE injected CD45-A', lm.get_fluorophore_db(), marker) == ('PE', 'ivCD45')
+    assert lm.match_marker('CD45', marker) == 'CD45'
+    assert lm.match_marker('CD45.1', marker) == 'CD45.1'
