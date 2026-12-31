@@ -89,8 +89,7 @@ class ExperimentStateStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             text = json.dumps({'experiment_id': self.experiment_id, 'values': self._values},
                               indent=1, default=_jsonable)
-            safe_save(text, str(self.path))
-            self._dirty = False
+            self._dirty = not safe_save(text, str(self.path))
         except Exception:
             log.exception("could not write %s", self.path)
 

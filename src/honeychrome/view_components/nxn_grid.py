@@ -395,8 +395,12 @@ class NxNGrid(QFrame):
         # whenever profiles selection is changed, set up new vertical and horizontal headers
         # request update of process plots since plots and hists may not be available
         old_vertical_headers = self.vertical_headers.copy()
-        if selected_label_list:
-            self.vertical_headers = selected_label_list
+        # a control without a profile yet (or without a label) is not in the unmixed data
+        unmixed_labels = [label for label in selected_label_list or [] if label in self.horizontal_headers]
+        if unmixed_labels:
+            self.vertical_headers = unmixed_labels
+        elif selected_label_list:
+            return
         else:
             self.set_headers_to_all_labels()
 

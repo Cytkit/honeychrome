@@ -44,8 +44,10 @@ class CytometryGridWidget(QScrollArea):
 
         if self.bus is not None:
             self.bus.showNewPlot.connect(self.add_new_plot)
+            self.bus.plotChangeRequested.connect(self.on_plot_changed)
 
         self.selected_plot = None
+        self.popout_toolbar = None
 
     def set_toolbar(self, toolbar):
         self.toolbar = toolbar
@@ -60,6 +62,20 @@ class CytometryGridWidget(QScrollArea):
             widget.setLineWidth(1)
             self.selected_plot = widget
             self.toolbar.update_button_state(self.selected_plot.plot['type'])
+
+    @Slot(str, int)
+    def on_plot_changed(self, mode, n_in_plot_sequence):
+        """Offer the gate tools that fit the selected plot after its type changed."""
+        if mode == self.mode and self.selected_plot is not None:
+            for toolbar in (self.toolbar, self.popout_toolbar):
+                if toolbar is not None:
+                    toolbar.update_button_state(self.selected_plot.plot['type'])
+
+    def clear_selection(self):
+        """Forget the selected plot, whose widget is being deleted."""
+        self.selected_plot = None
+        if self.toolbar is not None:
+            self.toolbar.update_button_state(None)
 
     def deselect_plot(self):
         if self.selected_plot is not None:
@@ -96,7 +112,11 @@ class CytometryGridWidget(QScrollArea):
         dialog.setLayout(layout)
 
         # Show dialog and wait for it to close
-        dialog.exec()
+        self.popout_toolbar = cytometry_toolbar_popout
+        try:
+            dialog.exec()
+        finally:
+            self.popout_toolbar = None
 
         # re initialise grid when closed
         plot_widget._mouse_events_enabled = True
@@ -204,7 +224,7 @@ class CytometryGridWidget(QScrollArea):
         hists.pop(n)
         widgets.pop(n)
         self.selected_plot.deleteLater()
-        self.selected_plot = None
+        self.clear_selection()
         self.debounce_timer.start(300)
         if self.bus:
             self.bus.autoSaveRequested.emit()
@@ -223,7 +243,7 @@ class CytometryGridWidget(QScrollArea):
         # Process events to help cleanup (optional)
         # QApplication.processEvents()
 
-        self.selected_plot = None
+        self.clear_selection()
         self.clear_layout(self.layout)
 
         # Create new widgets efficiently

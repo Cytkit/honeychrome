@@ -23,6 +23,7 @@ from honeychrome import __version__
 from honeychrome.settings import experiments_folder, send_debug_data, detailed_log
 from honeychrome.settings import q_settings as q_settings_app_config
 from honeychrome.settings import appearance as appearance_default
+from honeychrome.controller_components.user_errors import AnalysisInputError
 from honeychrome.controller_components.user_report import SENTRY_DSN, scrub_paths
 
 current_file_path = Path(__file__).resolve()
@@ -181,7 +182,7 @@ def configure_multiprocessing():
 
 def _sentry_before_send(event, hint):
     exc_info = hint.get('exc_info')
-    if exc_info and issubclass(exc_info[0], KeyboardInterrupt):
+    if exc_info and issubclass(exc_info[0], (KeyboardInterrupt, AnalysisInputError)):
         return None
     event.pop('server_name', None)
     return scrub_paths(event)

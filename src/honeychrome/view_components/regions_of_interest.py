@@ -145,6 +145,9 @@ class DraggableRoiLabel(pg.TextItem):
 
     def mouseDoubleClickEvent(self, event):
         """Open small dialog for editing text."""
+        if not self.gating.find_matching_gate_paths(self.gate_name):
+            logger.warning(f'DraggableRoiLabel: gate "{self.gate_name}" is no longer in the gating strategy')
+            return
         gate_names = ['root'] + [g[0] for g in self.gating.get_gate_ids()]
         dlg = LabelEditDialog(self.gate_name, existing_names=gate_names, parent=self.parent_roi.vb.parent())
         if dlg.exec() == QDialog.DialogCode.Accepted:

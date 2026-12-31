@@ -1379,6 +1379,12 @@ def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
                             gate_membership.pop(name, None)
                     continue
 
+                # the table is absent while a gate change is still rebuilding the tables
+                if gate.gate_type != 'QuadrantGate' and gate_id[0] not in lookup_tables:
+                    logger.warning(f'apply_gates_in_place: gate "{gate_id[0]}" has no lookup table yet - skipped')
+                    gate_membership.pop(gate_id[0], None)
+                    continue
+
                 if len(channels) == 1:
                     xchan = channels[0]
                     ix = pnn.index(xchan)
@@ -1431,9 +1437,6 @@ def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
                         mask = table[idx]
                         gate_membership[name] = mask * gate_membership[parent_id[0]]
                 else:
-                    if gate_id[0] not in lookup_tables:
-                        gate_membership.pop(gate_id[0], None)
-                        continue
                     table = lookup_tables[gate_id[0]]
                     idx = indices_data_digitized_flattened
                     if idx.size and (idx.max() >= len(table) or idx.min() < 0):

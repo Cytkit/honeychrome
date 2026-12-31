@@ -129,6 +129,7 @@ class Controller(QObject):
         self._method_thread = None
         self._method_worker = None
         self._method_job_pending = None
+        self._save_failure_shown = False
         self.methodUnmixRequested.connect(self._start_method_job, Qt.QueuedConnection)
         # AF profiles whose envelope is built from their source sample (envelope_builder)
         self._envelope_thread = None
@@ -523,13 +524,17 @@ class Controller(QObject):
             try:
                 self._save_cleaned_events()
                 self._save_autospectral_variants()
-                self.experiment.save()
+                saved = self.experiment.save()
             except OSError as e:
                 logger.warning(f'Controller: could not save experiment {self.experiment_dir} ({e})')
                 if self.bus:
                     self.bus.statusMessage.emit(f'Autosave failed: {e.strerror or e}. '
                                                 f'Check that the drive holding this experiment is connected.')
                 return
+            if not saved:
+                self._report_failed_save()
+                return
+            self._save_failure_shown = False
             logger.info(f'Controller: experiment saved {self.experiment_dir}')
             if self.bus:
                 QTimer.singleShot(100, lambda: self.bus.statusMessage.emit(f'Autosaved: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}'))
@@ -540,13 +545,33 @@ class Controller(QObject):
             experiment_path = Path(experiment_path).with_suffix('.kit')
             experiment_template.experiment_path = str(experiment_path)
             experiment_template.samples = samples_default.copy()
-            experiment_template.save()
+            if not experiment_template.save():
+                if self.bus:
+                    self.bus.warningMessage.emit(f'The template could not be saved to {experiment_path}. '
+                                                 f'Check that you have permission to change files in that folder.')
+                return
             add_recent_file(experiment_path)
             logger.info(f'Controller: experiment template saved {experiment_path}')
             if self.bus:
                 self.bus.popupMessage.emit(f'Experiment saved as a template: {experiment_path}'
                                            f'\n\n'
                                            f'(The new file has a copy of this experiment\'s settings, spectral process and cytometry; no samples.)')
+
+    def _report_failed_save(self):
+        """Tell the user the experiment file could not be written: a dialog the
+        first time, then the status bar until a save succeeds again."""
+        if self.bus is None:
+            return
+        self.bus.statusMessage.emit('Autosave failed: the experiment file could not be written.')
+        if not self._save_failure_shown:
+            self._save_failure_shown = True
+            self.bus.warningMessage.emit(
+                f'Your latest changes could not be saved to {self.experiment.experiment_path}.\n\n'
+                f'The file may be open in another program, or you may not have permission to change files in '
+                f'that folder (common on shared network drives). A copy of the experiment with your changes was '
+                f'left beside it, with a name ending in .tmp.\n\n'
+                f'Honeychrome will keep trying each time it saves. If this continues, move the experiment to a '
+                f'folder you can change.')
 
     @with_busy_cursor
     @Slot(str, str)
@@ -1643,6 +1668,8 @@ class Controller(QObject):
         else:
             self.current_sample_path = str(sample_rel_path)
 
+            (self.experiment_dir / sample_rel_path).parent.mkdir(parents=True, exist_ok=True)
+
             # define empty sample and save
             self.current_sample = Sample(np.array([]), sample_id=sample_name, channel_labels=self.experiment.settings['raw']['event_channels_pnn'])
             self.current_sample.metadata['tubename'] = sample_name
@@ -2380,25 +2407,30 @@ class Controller(QObject):
         data = self.data_for_cytometry_plots
         if data is None:
             return
-        if data['event_data'] is not None:
+        # one reference to the events too: live acquisition replaces them while this runs
+        events = data['event_data']
+        if events is not None:
             # apply gates to event data
             # if gates_to_calculate is none, then initialise gates_membership dict, otherwise reference it from data_for_cytometry_plots
+            gate_membership = data.get('gate_membership') or {}
+            if len(gate_membership.get('root', ())) != len(events):
+                gates_to_calculate = None  # the stored masks belong to other events
             recalc_all = gates_to_calculate is None
             if recalc_all:
                 gating = data['gating']
                 if gating is None:
                     return
 
-                gate_membership = {'root': np.ones(len(data['event_data']), dtype=np.bool_)}
+                gate_membership = {'root': np.ones(len(events), dtype=np.bool_)}
                 data.update({'gate_membership': gate_membership})
-                # data['gate_membership']['root'] = np.ones(len(data['event_data']), dtype=np.bool_)
                 gates_to_calculate = [g[0] for g in data['gating'].get_gate_ids()]
-            apply_gates_in_place(data, gates_to_calculate=gates_to_calculate)
+            snapshot = {**data, 'event_data': events, 'gate_membership': gate_membership}
+            apply_gates_in_place(snapshot, gates_to_calculate=gates_to_calculate)
             if recalc_all or gates_to_calculate:
-                statistics = calc_stats(data)
+                statistics = calc_stats(snapshot)
                 data['statistics'] = statistics
 
-            hists = calc_hists(data,
+            hists = calc_hists(snapshot,
                                indices_plots_to_calculate=indices_plots_to_calculate,
                                status_message_signal=status_message_signal,
                                density_cutoff=settings.density_cutoff_retrieved,
