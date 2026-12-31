@@ -6853,7 +6853,7 @@ class _ReviewPlot(QWidget):
         self.axis_y.linkToView(self.vb)
         self.axis_x.zoom_timer.timeout.connect(lambda: self._on_zoom('x'))
         self.axis_y.zoom_timer.timeout.connect(lambda: self._on_zoom('y'))
-        self.axis_x.setLabel(self._labels[0])
+        self.axis_x.setLabel(self._labels[0] if self._labels else '')
         self.axis_y.setLabel(self._labels[1] if len(self._labels) > 1 else 'Count')
         self.img = pg.ImageItem()
         self.vb.addItem(self.img)
@@ -6949,7 +6949,7 @@ class _ReviewPlot(QWidget):
         self.clear_overlays()
         names = ", ".join(g['gate_name'] for g in self.gates)
         short = names if len(names) <= _TITLE_NAMES_CHARS else names[:_TITLE_NAMES_CHARS - 1] + '…'
-        axes = f"{self._labels[0]} vs {self._labels[1]}" if len(self._labels) > 1 else self._labels[0]
+        axes = ' vs '.join(self._labels[:2]) or 'No channel'
         head = f"{self.caption} — {axes}" if self.caption else axes
         self.lbl_title.setText(f"<b>{head}</b><br><small>{short}</small>")
         self.lbl_title.setToolTip(names)
@@ -8242,7 +8242,8 @@ class ReviewTab(QWidget):
         new = []
         if group is not None:
             drawn = any(ag_review.has_drawn_shape(x) for x in group['gates'])
-            left = _ReviewPlot(group['channels'], group['gates'], self.controller, tile, self,
+            left = _ReviewPlot(group['channels'], [self._with_origin(x) for x in group['gates']],
+                               self.controller, tile, self,
                                caption="As drawn" if drawn else "Current",
                                transforms=self.tf.objects)
             left.gateEdited.connect(self._on_gate_edited)
@@ -8362,12 +8363,21 @@ class ReviewTab(QWidget):
         left = sum(1 for grp in groups for g in grp['gates']
                    if g.get('template') and g.get('algorithm') == ag_core.ALGORITHM_IMPORTED)
         right = sum(1 for grp in groups for g in grp['gates']
-                    if g.get('algorithm') != ag_core.ALGORITHM_IMPORTED)
+                    if g.get('gate_type') != 'replicate'
+                    and g.get('algorithm') != ag_core.ALGORITHM_IMPORTED)
         return (f"Editing: {left} gate(s) movable as drawn (left), {right} converted gate(s) "
                 "movable on the right.")
 
+    def _with_origin(self, g: dict) -> dict:
+        """The gate with its own type, channels and populations: those of the
+        gate it copies for a replicate gate, which stores none
+        (ag_core.effective_gate_def)."""
+        return ag_core.effective_gate_def(g, ag_core.gates_by_name(self.state.gate_definitions))
+
     def _trainable_algorithm(self, g: dict) -> str | None:
         """The learning algorithm a gate uses, or converts to while imported."""
+        if g.get('gate_type') == 'replicate':
+            return ag_core.ALGORITHM_REPLICATE
         if g.get('algorithm') != ag_core.ALGORITHM_IMPORTED:
             return g.get('algorithm')
         return ag_review.convert_target(
@@ -8386,7 +8396,7 @@ class ReviewTab(QWidget):
         """The trainable gate *g* is, or converts to while imported (see
         ag_review.proposed_definition)."""
         if g.get('algorithm') != ag_core.ALGORITHM_IMPORTED:
-            return g
+            return self._with_origin(g)
         return ag_review.proposed_definition(
             g, self.state.algorithm_recommendations.get(g['gate_name']),
             positive_fraction=self._positive_fractions(g), evidence=self._gate_evidence(g))
@@ -8477,6 +8487,15 @@ class ReviewTab(QWidget):
             btn.clicked.connect(lambda _c=False, n=name: self._use_drawn(n))
             title_row.addWidget(btn)
         title_row.addStretch()
+        if g.get('gate_type') == 'replicate':
+            origin = pd.get('replicate_of')
+            lbl = QLabel(f"Copies the gate '{origin}'" if origin else
+                         "The gate it copies is not in the model")
+            lbl.setToolTip("This gate has the boundary of the gate it copies. To move it, move or "
+                           "retrain that gate. To give it a boundary of its own, right-click its "
+                           "population in the hierarchy and choose Edit gate.")
+            column.addWidget(lbl)
+            return holder
         for note in self._conversion_notes(g, pd, evidence):
             lbl = QLabel(f"<small>{note}</small>")
             lbl.setWordWrap(True)
@@ -9011,6 +9030,8 @@ class ReviewTab(QWidget):
         g.setdefault('gate_param', {})[key] = value
         self._after_config_change(g)
 
+    _COPIES_TIP = "This gate copies another gate and has no settings of its own to hand on."
+
     def _feed_forward_button(self, g: dict) -> QWidget:
         """Give the same-named gates below this gate's population its
         configuration (see ag_review.feed_forward)."""
@@ -9018,11 +9039,13 @@ class ReviewTab(QWidget):
         btn.setFixedWidth(28)
         btn.setStyleSheet("QPushButton { font-weight: bold; font-size: 14pt; }")
         btn.setFocusPolicy(Qt.NoFocus)
-        converted = g.get('algorithm') != ag_core.ALGORITHM_IMPORTED
+        copies = g.get('gate_type') == 'replicate'
+        converted = not copies and g.get('algorithm') != ag_core.ALGORITHM_IMPORTED
         btn.setEnabled(converted)
         btn.setToolTip(
             f"Apply '{g['gate_name']}''s algorithm and settings to every gate of the same name "
             "below the population it is drawn on." if converted else
+            self._COPIES_TIP if copies else
             "Convert this gate to trainable first; its settings can then be applied to the gates "
             "of the same name below its population.")
         btn.clicked.connect(lambda _c=False, n=g['gate_name']: self._feed_forward(n))
@@ -9035,10 +9058,13 @@ class ReviewTab(QWidget):
         btn.setFixedWidth(28)
         btn.setStyleSheet("QPushButton { font-weight: bold; font-size: 14pt; }")
         btn.setFocusPolicy(Qt.NoFocus)
-        converted = g.get('algorithm') != ag_core.ALGORITHM_IMPORTED
+        copies = g.get('gate_type') == 'replicate'
+        converted = not copies and g.get('algorithm') != ag_core.ALGORITHM_IMPORTED
         others = len(ag_review.sync_members(self.state.gate_definitions, g['gate_name'])) - 1
         btn.setEnabled(converted and others > 0)
-        if not converted:
+        if copies:
+            tip = self._COPIES_TIP
+        elif not converted:
             tip = ("Convert this gate to trainable first; its settings can then be applied to "
                    "every gate of the same name.")
         elif others <= 0:
@@ -9065,7 +9091,7 @@ class ReviewTab(QWidget):
         btn.setToolTip(
             f"Choose gates that copy '{g['gate_name']}''s threshold instead of calculating their "
             "own: gates of the same name on other populations, or any gate on the same channel."
-            if usable else
+            if usable else self._COPIES_TIP if g.get('gate_type') == 'replicate' else
             "Only a converted threshold gate's threshold can be copied; convert this gate first.")
         btn.clicked.connect(lambda _c=False, n=g['gate_name']: self._reuse_threshold(n))
         return btn
@@ -9164,13 +9190,14 @@ class ReviewTab(QWidget):
         """Plot of one gate's trainable form."""
         name = g['gate_name']
         imported = g.get('algorithm') == ag_core.ALGORITHM_IMPORTED
-        chans = [c for c in ag_core.plot_channels(g) if c]
+        shown = self._with_origin(g)
+        chans = [c for c in ag_core.plot_channels(shown) if c]
         trained = (not imported) and self.state.is_trained(name)
         adjusted = trained and any((e or {}).get('adjusted') for e in
                                    (self.state.trained_boundaries.get(name) or {}).values())
         caption = ("Adjusted" if adjusted else "Trained") if trained else (
             f"Calculated on {self._samples_text()}")
-        plot = _ReviewPlot(chans, [g], self.controller, tile, self, caption=caption,
+        plot = _ReviewPlot(chans, [shown], self.controller, tile, self, caption=caption,
                            transforms=self.tf.objects)
         plot._base_caption = caption
         plot.axisZoomed.connect(self._on_axis_zoomed)
@@ -9185,13 +9212,17 @@ class ReviewTab(QWidget):
         thresholds are calculated on: a reference population, or the parent
         of the gate whose threshold is copied; one per distinct source."""
         out = []
-        for src in ag_core.replicate_sources(self._proposed_def(g)).values():
+        pd = self._proposed_def(g)
+        copied = pd.get('replicate_of')
+        for src in [{'gate': copied}] if copied else ag_core.replicate_sources(pd).values():
             if not src:
                 continue
             if src.get('gate'):
                 key = ('gate', src['gate'])
                 origin = self.state.gate_by_name(src['gate']) or {}
-                label = f"{origin.get('parent_popul') or 'root'} (threshold of '{src['gate']}')"
+                label = origin.get('parent_popul') or 'root'
+                if not copied:
+                    label += f" (threshold of '{src['gate']}')"
             else:
                 key = ('population', src['population'])
                 gate, pop = ag_core.split_population_key(
@@ -9223,9 +9254,10 @@ class ReviewTab(QWidget):
         holder = QWidget()
         row = QHBoxLayout(holder)
         row.setContentsMargins(0, 0, 0, 0)
-        chans = [c for c in ag_core.plot_channels(g) if c]
+        shown = self._with_origin(g)
+        chans = [c for c in ag_core.plot_channels(shown) if c]
         for key, label, mask in refs:
-            plot = _ReviewPlot(chans, [g], self.controller, tile, self,
+            plot = _ReviewPlot(chans, [shown], self.controller, tile, self,
                                caption=f"Reference: {label}", transforms=self.tf.objects)
             plot.axisZoomed.connect(self._on_axis_zoomed)
             self._connect_open(plot)
@@ -9763,7 +9795,8 @@ class ReviewTab(QWidget):
                 boundary = self._drawn_boundary(g)
                 boundaries[name] = boundary
                 texts.update(self._label_texts(g, boundary))
-                if editing and g.get('template') and g.get('algorithm') == ag_core.ALGORITHM_IMPORTED:
+                if editing and g.get('template') and not g.get('replicate_of') \
+                        and g.get('algorithm') == ag_core.ALGORITHM_IMPORTED:
                     editable.add(name)
             plot.draw_overlays(boundaries, texts, editable)
         for name, plot in self._trainable:
@@ -9780,6 +9813,7 @@ class ReviewTab(QWidget):
             plot.gates = [dict(shown, template=deepcopy(boundary or {}))]
             fallback = name in self._fallbacks
             editable = {name} if editing and boundary and not fallback and \
+                g.get('gate_type') != 'replicate' and \
                 g.get('algorithm') != ag_core.ALGORITHM_IMPORTED else set()
             plot.caption = ("Not calculated (choose a replicate source): imported boundary"
                             if fallback else getattr(plot, '_base_caption', plot.caption))

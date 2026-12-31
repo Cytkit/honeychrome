@@ -630,3 +630,21 @@ def test_cluster_id_leaves_out_cells_of_other_tissues():
     assert 'Microglia' in names('Brain') and 'Kupffer cell' not in names('Brain')
     assert not {'Microglia', 'Kupffer cell'} & names('Blood') and 'CD4' in {n[:3] for n in names('Blood')}
     assert 'Brain' in cluster_id.database_tissues()
+
+
+# -- what is logged about a gate ------------------------------------------------
+
+def test_a_slope_tried_and_not_needed_is_no_warning(caplog):
+    r = np.random.default_rng(4)
+    data = np.vstack([r.normal(.2, .04, (3000, 2)), r.normal(.7, .04, (3000, 2))])
+
+    def messages(**params):
+        caplog.clear()
+        gate = _gate('A', 'a', 'robust_tail', y='b', gtype='2dsep', boundary_shape_x='sloped', **params)
+        with caplog.at_level('DEBUG', logger=ag.log.name):
+            result = ag.run_gating([gate], data, {'a': 0, 'b': 1})
+        assert 'straight threshold was used' in result.status['A']['message']
+        return {m.levelname for m in caplog.records if 'straight threshold' in m.message}
+
+    assert messages(slope_negatives='auto') == {'DEBUG'}
+    assert messages(slope_negatives='split', slope_min_events=5000) == {'WARNING'}

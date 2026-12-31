@@ -368,3 +368,44 @@ def test_transforms_changed_by_hand_are_not_set_again(page):
     page.state.transforms_custom = True
     page._on_marker_gates_requested([{'gate_name': 'g'}], [], True, 'human')
     assert not page.state.auto_transform
+
+
+# -- the Hierarchy page ---------------------------------------------------------
+
+def test_a_gate_copying_another_is_shown_on_that_gates_channels(page, qtbot):
+    r = np.random.default_rng(3)
+    events = np.vstack([r.normal((200, 9000, 0), 60, (2000, 3)), r.normal((9000, 200, 9000), 60, (2000, 3))])
+    channels = page.controller.experiment.settings['unmixed']['event_channels_pnn'][3:6]
+    page.controller.experiment.settings['unmixed']['event_channels_pnn'] = channels
+    regions = {'donor': {'label': 'donor', 'region': 'x+y-'}, 'host': {'label': 'host', 'region': 'x-y+'}}
+
+    def gate(name, kind, parent=(None, 'root'), x=None, y=None, populations=None):
+        return {'gate_name': name, 'gate_type': kind, 'gate_marker_x': x, 'gate_marker_y': y,
+                'parent_gate': parent[0], 'parent_popul': parent[1], 'algorithm': 'mixture',
+                'gate_param': {}, 'populations': populations, 'stats_parent': {}, 'origin_gate': None}
+
+    copying = {'gate_name': 'Origin (T)', 'gate_type': 'replicate', 'origin_gate': 'Origin',
+               'parent_gate': 'T', 'parent_popul': 'T'}
+    state = ag_builder.GatingModelState()
+    state.gate_definitions = [
+        gate('Origin', '2dsep', x=channels[0], y=channels[1], populations=regions),
+        gate('T', '1dsep', x=channels[2], populations={'T': {'label': 'T', 'region': 'above'}}), copying]
+    transforms = {c: _transform(.5) for c in channels}
+    for transform in transforms.values():
+        transform.set_transform(id=1, limits=[0, 1])
+    tab = ag_builder.ReviewTab(state, page.bus, page.controller, tf=SimpleNamespace(objects=transforms))
+    qtbot.addWidget(tab)
+    tab._ensure_sample = lambda: None
+    tab._raw, tab._loaded_keys, tab._loaded_dir = events, ('1',), ''
+    tab._transform_events()
+    tab.chk_edit.setChecked(True)
+    tab.refresh()
+    tab.combo_pop.setCurrentIndex(tab.combo_pop.findData(ag_builder._pop_key_text('T', 'T')))
+    tab._rebuild_plots()
+    plots = [p for p in tab._plots if isinstance(p, ag_builder._ReviewPlot)]
+    plots += [p for _name, _key, p in tab._references]
+    assert len(plots) == 3 and all(list(p.channels) == channels[:2] for p in plots)
+    assert all({pop for _g, entries in p._shown for pop in entries} == {'donor', 'host'} for p in plots)
+    own, copied = (tab._result.boundaries[n] for n in ('Origin (T)', 'Origin'))
+    assert all(own[pop]['boundary'] == copied[pop]['boundary'] for pop in regions)
+    assert not tab._feed_forward_button(copying).isEnabled()

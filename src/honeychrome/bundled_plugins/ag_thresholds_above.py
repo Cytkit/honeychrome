@@ -408,7 +408,8 @@ def thresholds_from_above(gate_def: dict, data, channel_index: dict, result, by_
         if placed is not None:
             placed.add(axis)
         if notes is not None:
-            notes.append(f"{channel}: threshold taken from the populations above")
+            notes.append(ag_core.RoutineNote(
+                f"{channel}: threshold taken from the populations above"))
             if note:
                 notes.append(f"{channel}: {note}")
     return out
@@ -510,7 +511,8 @@ def borrow_thresholds(gate_def: dict, data, channel_index: dict, result, by_name
                     break
     if notes is not None:
         if taken:
-            notes.append(f"tail threshold calculated on {', '.join(dict.fromkeys(taken))}: {reason}")
+            notes.append(ag_core.RoutineNote(
+                f"tail threshold calculated on {', '.join(dict.fromkeys(taken))}: {reason}"))
         elif few:
             notes.append(f"{reason}, and no population above it has enough to calculate its "
                          "threshold on")

@@ -260,7 +260,8 @@ def checked_on_parent(gate_def: dict, data, channel_index: dict, result, by_name
                 out = change(out, **{f'fixed_threshold_{axis}': dip, ag_core.boundary_shape_key(
                     gate_def, axis): ag_core.BOUNDARY_STRAIGHT})
                 if notes is not None:
-                    notes.append(f'{channel}: threshold at the dip below the brightest cells')
+                    notes.append(ag_core.RoutineNote(
+                        f'{channel}: threshold at the dip below the brightest cells'))
             continue
         if not elsewhere or source.get('algorithm') != gp[f'borrowed_{axis}'] \
                 or min(len(x), len(y)) < MIN_CELLS:
@@ -275,8 +276,9 @@ def checked_on_parent(gate_def: dict, data, channel_index: dict, result, by_name
             continue
         out = _on_the_cells(out, axis, 'mixture')
         if notes is not None:
-            notes.append(f"{channel}: the threshold of {source['population']} lies beyond the "
-                         "positive cells; calculated on the cells themselves")
+            notes.append(ag_core.RoutineNote(
+                f"{channel}: the threshold of {source['population']} lies beyond the "
+                "positive cells; calculated on the cells themselves"))
     return out
 
 
@@ -369,7 +371,7 @@ def thresholds_by_shape(gate_def: dict, data, channel_index: dict, result, by_na
         else:
             out = ag_thresholds_above._with_algorithm(out, axis, wanted)
         if notes is not None:
-            notes.append(f'{channel}: ' + _explain(shape, placed, anchor_key))
+            notes.append(ag_core.RoutineNote(f'{channel}: ' + _explain(shape, placed, anchor_key)))
     if two and out is not gate_def:
         out = {**out, 'algorithm': out['gate_param'].get('algorithm_x') or out.get('algorithm')}
     return out

@@ -2431,6 +2431,23 @@ def _rect(x_lo: float, x_hi: float, y_lo: float = 0.0, y_hi: float = 1.0) -> lis
     return [[x_lo, y_lo], [x_hi, y_lo], [x_hi, y_hi], [x_lo, y_hi], [x_lo, y_lo]]
 
 
+class RoutineNote(str):
+    """A note on how a threshold was placed where the gate left that open,
+    such as a slope tried and not needed. Other notes are about a setting
+    that could not be used."""
+
+
+def log_notes(name: str, notes: list[str]):
+    """Log a gate's notes: routine ones for debugging only, others as a
+    warning. The gate's status holds them all."""
+    routine = [n for n in notes if isinstance(n, RoutineNote)]
+    others = [n for n in notes if not isinstance(n, RoutineNote)]
+    if others:
+        log.warning("gate %s: %s", name, '; '.join(others))
+    if routine:
+        log.debug("gate %s: %s", name, '; '.join(routine))
+
+
 class GateCalculator:
     """Compute one gate's boundary from its parent population's events.
 
@@ -2644,7 +2661,8 @@ class GateCalculator:
         knots, note = fit_sloped_threshold(values, cond, algorithm, params,
                                            boundary_shape(gate_def, axis), limits)
         if knots is None:
-            self.notes.append(f"{channel}: {note}")
+            tried = params.get('slope_negatives') == SLOPE_NEGATIVES_AUTO
+            self.notes.append((RoutineNote if tried else str)(f"{channel}: {note}"))
             return None
         knots, note = scale_knots(knots, threshold_factor(gate_def.get('gate_param'), suffix),
                                   self.transforms.get(channel))
@@ -3868,7 +3886,7 @@ def _run_gating(gate_defs, data, channel_index, reference, modes, default_mode, 
                                                         parent_tissue, ref)
                     notes.extend(calc.notes)
                     if notes:
-                        log.warning("gate %s: %s", name, '; '.join(notes))
+                        log_notes(name, notes)
                         status['message'] = '; '.join(notes)
             except Exception as exc:
                 log.warning("gate %s: calculation failed: %s", name, exc)
