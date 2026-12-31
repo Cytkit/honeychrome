@@ -644,6 +644,12 @@ FIT_LABELS = {'tail': 'tail', 'robust_tail': 'robust_tail', 'blend': 'blend', 'm
 MEMORY_MARKERS = {'CCR7': {'CD45RA': '-', 'CD45RO': '+'}, 'CD62L': {'CD45RA': '-', 'CD45RO': '+'}}
 FIT_MAX_EVENTS = 10_000
 EVIDENCE_MIN_EVENTS = 50
+# A conversion is poor when one of the gate's populations shares less than
+# this with the shape as drawn (population_agreements).
+AGREEMENT_LIMIT = 0.5
+# Populations with fewer events than this, drawn and calculated, say too
+# little about a conversion to be compared.
+AGREEMENT_MIN_EVENTS = 20
 # A threshold gate drawn on the same channels as a gate above it, with drawn
 # edges within this of that gate's, repeats it (see repeated_ancestor).
 REPEAT_EDGE = 0.05
@@ -1726,6 +1732,76 @@ class ConversionEvidence:
                 self.found[key] = {}
         return self.found[key]
 
+    def agreements(self, gate_def: dict) -> dict:
+        """{population: agreement} (population_agreements) of an imported
+        gate's shapes as drawn with the trainable gate it converts to, both
+        on the review events of its parent population. A 2dsep gate that
+        converts to two sequential gates is compared through both. {} when
+        the trainable gate cannot be calculated."""
+        evidence = self.of(gate_def)
+        if evidence and 'agreements' not in evidence:
+            try:
+                with ag_core.model_tail_fraction(self._tail_fraction):
+                    evidence['agreements'] = self._agreements(gate_def, evidence)
+            except Exception:
+                log.exception("agreement of %s not found", gate_def.get('gate_name'))
+                evidence['agreements'] = {}
+        return evidence.get('agreements') or {}
+
+    def _agreements(self, gate_def: dict, evidence: dict) -> dict:
+        defs, data, index, result, limits, zeros, anchor = self._about
+        name = gate_def['gate_name']
+        rows = np.flatnonzero(result.parent_masks[name])
+        if len(rows) > FIT_MAX_EVENTS:
+            rng = np.random.default_rng(42)
+            rows = np.sort(rng.choice(rows, FIT_MAX_EVENTS, replace=False))
+        calc = ag_core.GateCalculator(limits, self._more['transforms'])
+
+        def drawn_masks(g, events):
+            return ag_core.population_masks(g, g['template'], events, index, axis_limits=limits)
+
+        def calculated(definition, events, gated, by_name):
+            return calculated_masks(definition, events, data, index, gated, by_name, calc, limits,
+                                    self._more['transforms'])[1]
+
+        drawn = drawn_masks(gate_def, data[rows])
+        if not evidence.get('split'):
+            masks = calculated(proposed_definition(gate_def, evidence=evidence), data[rows], result,
+                               ag_core.gates_by_name(defs))
+            return population_agreements(drawn, masks) if masks else {}
+        # Each half is proposed on the shapes as drawn above it, as when the
+        # gate is split, then calculated on the cells the first half keeps.
+        labels = {c: a for c, a in self._more['cells'].channel_map.items() if a}
+        halves, new = split_2dsep(defs, name, evidence['split'], names=labels, keep_drawn=True)
+        by_name = ag_core.gates_by_name(halves)
+        gated = ag_core.GatingResult(dict(result.boundaries), dict(result.masks),
+                                     dict(result.parent_masks), dict(result.status))
+        masks, reached = {}, {}
+        for half in (by_name[n] for n in new):
+            first = half['gate_name'] == new[0]
+            above = result.parent_masks[name] if first else \
+                gated.masks[half['parent_gate']][half['parent_popul']]
+            full = np.zeros((len(half['populations']), len(data)), bool)
+            shapes = drawn_masks(half, data[above])
+            for k, pop in enumerate(half['populations']):
+                if pop in shapes:
+                    full[k, above] = shapes[pop]
+            gated.parent_masks[half['gate_name']] = above
+            gated.masks[half['gate_name']] = dict(zip(half['populations'], full))
+            gated.boundaries[half['gate_name']] = half['template']
+            found = conversion_evidence(half, halves, data, index, gated, limits, zeros, anchor,
+                                        evidence_of=self.of, **self._more)
+            on = np.ones(len(rows), bool) if first else reached[half['parent_popul']]
+            part = calculated(proposed_definition(half, evidence=found), data[rows[on]], gated,
+                              by_name) if on.any() else None
+            if part is None:
+                return {}
+            for pop, m in part.items():
+                whole = np.zeros(len(rows), bool)
+                whole[on] = m
+                (masks if pop in drawn else reached)[pop] = whole
+        return population_agreements(drawn, masks)
+
 
 def evidence_axes(evidence: dict) -> dict:
     """{axis: (algorithm, reason, parameters)} the rules propose for the
@@ -2606,18 +2682,63 @@ def reuse_threshold(gate_defs: list[dict], source_name: str, targets: dict) -> l
     return changed
 
 
+def population_agreements(drawn_masks: dict, calculated_masks: dict) -> dict:
+    """{population: events in both / events in the larger of the two} for the
+    populations with at least AGREEMENT_MIN_EVENTS in the larger: 1 when the
+    calculated boundary holds the cells of the drawn one, 0 when they share
+    none."""
+    out = {}
+    for pop, d in drawn_masks.items():
+        c = calculated_masks.get(pop)
+        larger = max(int(d.sum()), int(c.sum())) if c is not None else 0
+        if larger >= AGREEMENT_MIN_EVENTS:
+            out[pop] = float((c & d).sum()) / larger
+    return out
+
+
+def worst_agreement(agreements: dict | None) -> tuple:
+    """(population, agreement) that agrees least when below AGREEMENT_LIMIT,
+    else (None, None)."""
+    if agreements:
+        worst = min(agreements, key=agreements.get)
+        if agreements[worst] < AGREEMENT_LIMIT:
+            return worst, agreements[worst]
+    return None, None
+
+
+def calculated_masks(definition: dict, events: np.ndarray, data: np.ndarray, index: dict, result,
+                     by_name: dict, calc, axis_limits: dict | None,
+                     transforms: dict | None = None) -> tuple:
+    """(boundaries, {population: mask over *events*}) of a trainable gate
+    calculated on *events* of its parent population; replicated thresholds
+    come from the populations of *result* on *data*. (None, None) when it
+    cannot be calculated."""
+    eff = ag_core.effective_gate_def(definition, by_name)
+    resolved, _reason = ag_core.resolve_replicates(eff, data, index, result, by_name,
+                                                   transforms=transforms, axis_limits=axis_limits)
+    boundaries = None if resolved is None else calc.calculate(
+        events, resolved, index, trained=result.boundaries, by_name=by_name)
+    if not boundaries:
+        return None, None
+    return boundaries, ag_core.population_masks(eff, boundaries, events, index,
+                                                axis_limits=axis_limits)
+
+
 def conversion_check(gate_def: dict, drawn: dict, proposed: dict, drawn_fractions: dict,
                      proposed_fractions: dict, shift_limit: float = 0.1,
-                     fraction_limit: float = 0.1) -> dict | None:
+                     fraction_limit: float = 0.1, agreements: dict | None = None) -> dict | None:
     """Compare a gate's imported boundary (*drawn*) with its trainable form
     (*proposed*) on the same events.
 
     shift    : the largest move of a threshold, in transformed axis units
                (thresholds of both; None when either is a shape).
     fraction : the largest change of a population's fraction of the parent.
+    agreement: the lowest of *agreements* (population_agreements) when below
+               AGREEMENT_LIMIT, which shows a rare population replaced by
+               other cells where its fraction of the parent hardly moves.
 
-    Returns {'shift', 'fraction', 'message'} when either exceeds its limit,
-    else None.
+    Returns {'shift', 'fraction', 'agreement', 'message'} when shift or
+    fraction exceeds its limit or an agreement is poor, else None.
     """
     shift = None
     first_d = next(iter(drawn.values()), {}) if drawn else {}
@@ -2631,14 +2752,17 @@ def conversion_check(gate_def: dict, drawn: dict, proposed: dict, drawn_fraction
                    default=None)
     over_shift = shift is not None and shift > shift_limit
     over_fraction = fraction is not None and fraction > fraction_limit
-    if not (over_shift or over_fraction):
+    worst, agreement = worst_agreement(agreements)
+    if not (over_shift or over_fraction or worst):
         return None
     parts = []
     if shift is not None:
         parts.append(f"threshold moves {shift:.3f} axis units")
     if fraction is not None:
         parts.append(f"a population changes by {100 * fraction:.1f} percentage points")
-    return {'shift': shift, 'fraction': fraction,
+    if worst:
+        parts.append(f"only {100 * agreement:.0f}% of '{worst}' is shared")
+    return {'shift': shift, 'fraction': fraction, 'agreement': agreement,
             'message': "Trainable form far from the imported boundary: " + "; ".join(parts) + "."}
 
 

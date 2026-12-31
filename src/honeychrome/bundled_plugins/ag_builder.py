@@ -94,7 +94,7 @@ from ag_core import (  # noqa: E402
 )
 import ag_help_texts  # noqa: E402
 from ag_marker_panel import MarkerGatesPanel  # noqa: E402
-from ag_cell_types import tissue_of_events, tissue_of_sample  # noqa: E402
+from ag_cell_types import STACKED_SEPARATOR, stacked_labels, tissue_of_events, tissue_of_sample  # noqa: E402
 import transforms_panel as tp  # noqa: E402
 from ag_widgets import (  # noqa: E402
     DecadeSpinBox,
@@ -196,6 +196,21 @@ def _antigen_map(controller) -> dict:
         return {}
 
 
+def stacked_separator() -> str:
+    """The sign the user writes between the markers of a channel that
+    carries several, for all experiments."""
+    return str(QSettings('honeychrome', 'plugin_gating_model_builder').value(
+        'stacked_separator', STACKED_SEPARATOR) or STACKED_SEPARATOR)
+
+
+def _marker_labels(controller) -> dict:
+    """{channel: marker label, or the channel's own name without one}, with
+    the markers of one label joined as ag_cell_types.stacked_labels does."""
+    named = _antigen_map(controller)
+    return stacked_labels({ch: named.get(ch) or ch for ch in _experiment_channels(controller)},
+                          stacked_separator())
+
+
 def _channel_to_antigen(controller, channel: str) -> str:
     """The antigen of *channel* from the spectral model, or the channel name
     itself when it has none, so the caller always has something printable."""
@@ -228,7 +243,7 @@ def _set_landmarks(gate_def: dict, controller, species: str | None = None) -> bo
     gp = gate_def.setdefault('gate_param', {})
     if gp.get('landmarks') and species is None:
         return True
-    labels = {ch: _channel_to_antigen(controller, ch) for ch in _experiment_channels(controller)}
+    labels = _marker_labels(controller)
     found = ag_landmarks.choose_landmarks(labels, species)
     if found:
         gp['landmarks'] = found
@@ -499,6 +514,10 @@ class GatingModelState:
     transforms_custom
         True once the transforms were changed by hand (Auto-transform, axis
         drag, CSV load) since they were last reset or set to a model's.
+    auto_transform
+        True for a model made from marker names until it is first trained,
+        when the axes still at the default width are auto-transformed on the
+        training events.
     """
 
     gate_definitions: list = field(default_factory=list)
@@ -522,6 +541,7 @@ class GatingModelState:
     transform_samples: list = field(default_factory=list)
     model_transforms: dict = field(default_factory=dict)
     transforms_custom: bool = False
+    auto_transform: bool = False
 
     def is_trained(self, gate_name: str) -> bool:
         """Return True if a non-empty boundary exists for *gate_name*."""
@@ -3520,7 +3540,10 @@ class HierarchyTab(QWidget):
             sample_keys=lambda: analysis_sample_keys(self.controller),
             gate_names=lambda: [g.get('gate_name') for g in self.state.gate_definitions],
             start_dir=lambda: getattr(self.controller, 'experiment_dir', None) or '',
-            parent=self)
+            parent=self, separator=stacked_separator())
+        self.marker_panel.separatorChanged.connect(
+            lambda sign: QSettings('honeychrome', 'plugin_gating_model_builder').setValue(
+                'stacked_separator', sign))
         self.marker_panel.gatesRequested.connect(self._on_marker_gates_requested)
         self.model_panel = ModelImportPanel(self.controller, parent=self)
         self.model_panel.importRequested.connect(self._on_model_import_requested)
@@ -4281,6 +4304,7 @@ class HierarchyTab(QWidget):
             self.state.algorithm_recommendations = {}
             self.state.model_transforms = {}
             self.state.backgating = False
+            self.state.auto_transform = False
             self.state.species = ''
             self.update_model_transforms_note()
         offset = max((int(g.get('gate_number', 0)) for g in self.state.gate_definitions), default=0)
@@ -4309,6 +4333,7 @@ class HierarchyTab(QWidget):
             st.algorithm_recommendations = {}
             st.model_transforms = {}
             st.backgating = True
+            st.auto_transform = not st.transforms_custom
             st.species = species
             self.update_model_transforms_note()
         offset = max((int(g.get('gate_number', 0)) for g in st.gate_definitions), default=0)
@@ -5543,6 +5568,18 @@ class GateDetailWidget(QDialog):
         self.accept()
 
 
+def _take_transforms(new: dict, transforms: dict, gate_defs: list, boundaries: dict) -> None:
+    """Set the channels of *new* ({channel: transform parameters}) in
+    *transforms* ({channel: Transform}), in place, and keep the shapes of
+    *gate_defs* and *boundaries* where they are in the data."""
+    for ch, params in new.items():
+        before = ag_core.transform_params(transforms[ch])
+        transforms[ch].logicle_w = params['logicle_w']
+        transforms[ch].set_transform()
+        ag_core.remap_channel_transform(gate_defs, boundaries, ch, before,
+                                        ag_core.transform_params(transforms[ch]), points_per_edge=16)
+
+
 class _TrainingWorker(QThread):
     """Load training samples, pool them and calculate every gate.
 
@@ -5565,6 +5602,11 @@ class _TrainingWorker(QThread):
     *stability*, the gates are calculated again on halves of the samples and
     those that change are flagged (ag_training_checks). *tail_fraction* is
     the tail strictness (ag_core.run_gating).
+
+    With *auto_transform*, the logicle channels still at the default width
+    first get the width that suits the training events
+    (transforms_panel.auto_width_changes). payload['widths'] holds their new
+    parameters and payload['widths_skipped'] the channels left as they were.
     """
 
     progress = Signal(str)
@@ -5573,8 +5615,9 @@ class _TrainingWorker(QThread):
     def __init__(self, experiment_dir, sample_keys, snapshot, gate_defs, channels,
                  transforms, events_per_sample: int, display_cap: int, seed: int,
                  done: dict | None = None, backgating: bool = False, stability: bool = False,
-                 tail_fraction: float | None = None, parent=None):
+                 tail_fraction: float | None = None, auto_transform: bool = False, parent=None):
         super().__init__(parent)
+        self._auto_transform = auto_transform
         self._tail_fraction = tail_fraction
         self._done = dict(done or {})
         self._backgating = backgating
@@ -5641,6 +5684,13 @@ class _TrainingWorker(QThread):
         pooled = np.concatenate(chunks, axis=0)
         counts = [len(c) for c in chunks]
         del chunks
+        widths, skipped = {}, []
+        if self._auto_transform:
+            self.progress.emit("Setting the axis transforms from the training events")
+            widths, skipped = tp.auto_width_changes(
+                pooled, {k: v['n_events_used'] for k, v in per_sample.items()},
+                self._channels, self._transforms)
+            _take_transforms(widths, self._transforms, self._gate_defs, {})
         n_left = len(self._gate_defs) - len(self._done)
         self.progress.emit(f"Calculating {n_left} gate(s) on {len(pooled):,} pooled events …")
         data = ag_core.transform_columns(pooled, self._channels, self._transforms)
@@ -5707,6 +5757,8 @@ class _TrainingWorker(QThread):
             'one_sided': one_sided,
             'unstable': unstable,
             'untested': untested,
+            'widths': widths,
+            'widths_skipped': skipped,
         }
 
 
@@ -5738,6 +5790,7 @@ class TrainTab(QWidget):
 
     trained = Signal()              # training finished successfully (or paused)
     boundaries_changed = Signal()   # a boundary was adjusted by hand
+    transforms_changed = Signal()   # a run set the axis transforms
     tail_changed = Signal()         # another tail strictness was chosen
 
     def __init__(self, state: GatingModelState, bus, controller, tf=None, blocked_reason=None,
@@ -6529,7 +6582,8 @@ class TrainTab(QWidget):
             events_per_sample=self.state.events_per_sample,
             display_cap=display_cap, seed=TRAINING_SEED, done=done,
             backgating=self.state.backgating, stability=self.state.check_stability,
-            tail_fraction=self.state.tail_fraction, parent=self,
+            tail_fraction=self.state.tail_fraction,
+            auto_transform=self.state.auto_transform and not done, parent=self,
         )
         self._worker.progress.connect(self._on_worker_progress)
         self._worker.finished.connect(lambda *_: token.release())
@@ -6553,6 +6607,32 @@ class TrainTab(QWidget):
         self.lbl_status.setText(msg)
         ts = datetime.now().strftime('%H:%M:%S')
         self.bus.statusMessage.emit(f"[Automated Gating {ts}] {msg}")
+
+    def _take_widths(self, payload: dict):
+        """Keep the axis transforms that the run set from its events."""
+        self.state.auto_transform = False
+        widths = payload.get('widths')
+        if not widths:
+            return
+        _take_transforms(widths, self.tf.objects, self.state.gate_definitions, {})
+        self.state.transforms_custom = True
+        samples = self.state.training_samples
+        self._run_fingerprint = self._fingerprint(samples)
+        self._run_inputs_fingerprint = self._fingerprint(samples, with_gates=False)
+        self._run_gate_fingerprints = self.state.gate_fingerprints()
+        self.transforms_changed.emit()
+
+    @staticmethod
+    def _widths_text(payload: dict) -> str:
+        """Which axes were auto-transformed, in short."""
+        widths, skipped = payload.get('widths') or {}, payload.get('widths_skipped') or []
+        text = f"\n\nAuto-transform set {len(widths)} axes from these events (Transforms page)." \
+            if widths else ''
+        if skipped:
+            text += ("\n\nPlease check these axes on the Transforms page. They have too few cells "
+                     "below zero for Auto-transform: " + ', '.join(skipped[:6])
+                     + (f" and {len(skipped) - 6} more" if len(skipped) > 6 else '') + '.')
+        return text
 
     def _take_shifts(self, gate_defs: list[dict]):
         """Keep the threshold shifts found by backgating in the model's gates."""
@@ -6603,6 +6683,7 @@ class TrainTab(QWidget):
             return
 
         stopped = bool(payload.get('stopped'))
+        self._take_widths(payload)
         if self._run_backgated:
             self._take_shifts(payload['gate_defs'])
             self._run_gate_fingerprints = GatingModelState(
@@ -6657,7 +6738,7 @@ class TrainTab(QWidget):
                 f"{len(payload['per_sample'])} sample(s).")
         if problems:
             text += "\n\nNot trained:\n" + "\n".join(problems[:15])
-        text += self._checks_text(payload)
+        text += self._widths_text(payload) + self._checks_text(payload)
         QMessageBox.information(self, "Training Complete", text)
 
 
@@ -7222,14 +7303,15 @@ class _EvidenceWorker(QThread):
                 self.finished.emit(False, "Cancelled.", {})
                 return
             self.progress.emit(k, len(self._gates))
-            self._evidence.of(g)
+            self._evidence.agreements(g)
         self.finished.emit(True, '', self._evidence.found)
 
 
 class _FlagWorker(QThread):
-    """Compare every imported gate's boundary with its trainable form on the
-    review events (see ag_review.conversion_check); finished(ok, message,
-    {gate: flag}). progress(done, total) reports as it goes."""
+    """Compare every imported gate's boundary with its trained boundary, or
+    its trainable form until it is trained, on the review events (see
+    ag_review.conversion_check); finished(ok, message, {gate: flag}).
+    progress(done, total) reports as it goes."""
 
     progress = Signal(int, int)
     finished = Signal(bool, str, object)
@@ -7286,7 +7368,9 @@ class _FlagWorker(QThread):
             self._antigens, self._species, found=self._found,
             tail_fraction=self._tail_fraction)
         candidates = [g for g in ag_core.ordered_gate_defs(defs)
-                      if g.get('template') and g['gate_name'] not in self._trained]
+                      if g.get('template') and not (
+                          g['gate_name'] in self._trained
+                          and g.get('algorithm') == ag_core.ALGORITHM_IMPORTED)]
         calc = ag_core.GateCalculator(self._limits, self._transforms)
         rng = np.random.default_rng(TRAINING_SEED)
         flags = {}
@@ -7318,26 +7402,26 @@ class _FlagWorker(QThread):
                 continue
             proposed_def = ag_review.proposed_definition(g, self._recs.get(name), fractions,
                                                          evidence)
-            eff = ag_core.effective_gate_def(proposed_def, by_name)
             try:
-                resolved, _reason = ag_core.resolve_replicates(eff, self._data, index, result,
-                                                               by_name, transforms=self._transforms,
-                                                               axis_limits=self._limits)
-                if resolved is None:
-                    continue
-                proposed = calc.calculate(events, resolved, index, trained=result.boundaries,
-                                          by_name=by_name)
+                proposed = self._trained.get(name)
+                if proposed:
+                    proposed_masks = ag_core.population_masks(
+                        ag_core.effective_gate_def(proposed_def, by_name), proposed, events, index,
+                        axis_limits=self._limits)
+                else:
+                    proposed, proposed_masks = ag_review.calculated_masks(
+                        proposed_def, events, self._data, index, result, by_name, calc,
+                        self._limits, self._transforms)
                 if not proposed:
                     continue
-                proposed_masks = ag_core.population_masks(eff, proposed, events, index,
-                                                          axis_limits=self._limits)
             except Exception as exc:
                 log.info("conversion check of %s skipped: %s", name, exc)
                 continue
             flag = ag_review.conversion_check(
                 g, drawn, proposed, {p: float(m.mean()) for p, m in drawn_masks.items()},
                 {p: float(m.mean()) for p, m in proposed_masks.items()},
-                shift_limit=self._shift, fraction_limit=self._fraction)
+                shift_limit=self._shift, fraction_limit=self._fraction,
+                agreements=ag_review.population_agreements(drawn_masks, proposed_masks))
             if flag is not None:
                 flag['algorithm'] = algo
                 flags[name] = flag
@@ -7390,9 +7474,10 @@ class ReviewTab(QWidget):
     The hierarchy can be searched and narrowed to unconverted gates, gates
     whose same-named partners were set to different algorithms, or flagged
     gates. Flag conversions compares, for every gate with an imported
-    boundary, that boundary with its trainable form on the review sample
-    and flags the gates where a threshold moves, or a population changes,
-    by more than the limits set beside it. Each gate's arrow button gives
+    boundary, that boundary with its trained boundary (its trainable form
+    before training) on the review sample and flags the gates where a
+    threshold moves, or a population changes, by more than the limits set
+    beside it, or a population shares less than half its cells. Each gate's arrow button gives
     the gates of the same name below its population its configuration.
     """
 
@@ -7493,8 +7578,9 @@ class ReviewTab(QWidget):
         self.btn_convert_all = QPushButton("Convert all to trainable")
         self.btn_convert_all.setToolTip(
             "Convert every gate that still applies its shapes as drawn to its proposed "
-            "algorithm. Gates sharing a name with a gate you converted yourself follow "
-            "your choice.")
+            "algorithm. A gate stays as drawn, and is flagged, when any of its populations "
+            "would share less than half its cells with the shape as drawn. Gates sharing a "
+            "name with a gate you converted yourself follow your choice.")
         row.addWidget(QLabel("Population:"))
         row.addWidget(self.combo_pop)
         row.addWidget(QLabel("Review sample:"))
@@ -7509,8 +7595,9 @@ class ReviewTab(QWidget):
         flag_row = QHBoxLayout()
         self.btn_flag = QPushButton("Flag conversions")
         self.btn_flag.setToolTip(
-            "Compare every gate's imported boundary with its trainable form on the review "
-            "samples, and flag the gates whose trainable form lands far from it. Flagged "
+            "Compare every gate's imported boundary with its trained boundary (or its "
+            "trainable form, before training) on the review sample, and flag the gates that "
+            "land far from it or share less than half of a population's cells with it. Flagged "
             "gates are red in the hierarchy and listed by Show: Flagged conversions.")
         self.btn_flag.clicked.connect(self._on_flag_clicked)
         flag_row.addWidget(self.btn_flag)
@@ -8318,9 +8405,8 @@ class ReviewTab(QWidget):
         return out
 
     def _antigens(self) -> dict:
-        """{channel: antigen, or the channel's own name without one}."""
-        named = _antigen_map(self.controller)
-        return {ch: named.get(ch) or ch for ch in _experiment_channels(self.controller)}
+        """{channel: marker label, or the channel's own name without one}."""
+        return _marker_labels(self.controller)
 
     def _evidence_gatherer(self, gate_defs: list[dict]) -> 'ag_review.ConversionEvidence':
         """Gathers the evidence of *gate_defs* on the gated review events,
@@ -8668,7 +8754,7 @@ class ReviewTab(QWidget):
         species = block_wheel(QComboBox())
         for value, text in ((ag_landmarks.HUMAN, 'Human'), (ag_landmarks.MOUSE, 'Mouse')):
             species.addItem(text, value)
-        labels = {ch: self._axis_label(ch) for ch in _experiment_channels(self.controller)}
+        labels = _marker_labels(self.controller)
         current = (ag_landmarks.landmarks_species(landmarks) if landmarks
                    else ag_landmarks.guess_species(labels))
         species.setCurrentIndex(max(species.findData(current), 0))
@@ -9421,8 +9507,9 @@ class ReviewTab(QWidget):
 
     def _on_convert_all(self):
         """Convert every gate still as drawn to its proposed form (splitting
-        the 2dsep gates the review sample proposes to split first). The
-        review events' evidence for every gate is gathered in a worker
+        the 2dsep gates the review sample proposes to split first), except
+        those whose trainable form holds other cells (_poor_conversions),
+        which stay as drawn and are flagged. The review events' evidence for every gate is gathered in a worker
         first. Bulk conversions are not the user's choice for a gate, so
         same-named gates the user did set bring them in line."""
         if self._evidence_worker is not None:
@@ -9454,7 +9541,7 @@ class ReviewTab(QWidget):
                 QApplication.restoreOverrideCursor()
             self._evidence.update(kept)
         jobs = [deepcopy(g) for g in pending if g['gate_name'] in self._result.parent_masks
-                and ag_review.evidence_key(g) not in self._evidence]
+                and 'agreements' not in self._evidence.get(ag_review.evidence_key(g), {})]
         if not jobs:
             self._finish_convert_all()
             return
@@ -9477,9 +9564,30 @@ class ReviewTab(QWidget):
         self._evidence.update(evidence or {})
         self._finish_convert_all()
 
+    def _poor_conversions(self, gates: list[dict]) -> dict:
+        """{gate: flag} of the imported *gates* whose trainable form shares too
+        few cells with the shapes as drawn (ag_review.worst_agreement)."""
+        if self._data_t is None:
+            return {}
+        gathered = self._evidence_gatherer(self.state.gate_definitions)
+        flags = {}
+        for g in gates:
+            pop, share = ag_review.worst_agreement(gathered.agreements(g))
+            if pop is not None:
+                flags[g['gate_name']] = {
+                    'shift': None, 'fraction': None, 'agreement': share,
+                    'message': f"Kept as drawn: the trainable form shares only {100 * share:.0f}% "
+                               f"of '{pop}'."}
+        return flags
+
     def _finish_convert_all(self):
         pending = [g for g in self.state.gate_definitions
                    if g.get('algorithm') == ag_core.ALGORITHM_IMPORTED]
+        kept_drawn = self._poor_conversions(pending)
+        for g in pending:
+            self.state.conversion_flags.pop(g['gate_name'], None)
+        self.state.conversion_flags.update(kept_drawn)
+        pending = [g for g in pending if g['gate_name'] not in kept_drawn]
         made = self._split_imported([g['gate_name'] for g in pending
                                      if self._gate_evidence(g).get('split')])
         if made and self._data_t is not None:
@@ -9489,7 +9597,8 @@ class ReviewTab(QWidget):
             self._evidence.update(kept)
         converted = 0
         for g in [g for g in self.state.gate_definitions
-                  if g.get('algorithm') == ag_core.ALGORITHM_IMPORTED]:
+                  if g.get('algorithm') == ag_core.ALGORITHM_IMPORTED
+                  and g['gate_name'] not in kept_drawn]:
             if not self._convert_one(g):
                 continue
             g['sync_origin'] = ag_review.SYNC_AUTO
@@ -9504,7 +9613,10 @@ class ReviewTab(QWidget):
         self.bus.statusMessage.emit(
             f"[Automated Gating] Converted {converted} gate(s) to their proposed "
             f"algorithms; train to calculate them.{split}{tail}")
-        self.btn_convert_all.setEnabled(False)
+        self.btn_convert_all.setEnabled(bool(kept_drawn))
+        self.lbl_flag.setText(
+            f"{len(kept_drawn)} gate(s) kept as drawn because the converted gate held other "
+            "cells. Show: Flagged conversions lists them." if kept_drawn else '')
         if made:
             self._structure_changed()
         else:
@@ -10332,6 +10444,7 @@ def apply_model_to_state(model: dict, state: GatingModelState):
     metadata = model.get('metadata') or {}
     state.model_metadata.update(metadata)
     state.backgating = metadata.get('backgating') is True
+    state.auto_transform = False
     state.species = str(metadata.get('species') or '')
 
 
@@ -10457,6 +10570,8 @@ class BuilderPages(QObject):
             lambda name: setattr(self.state, 'transform_population', name))
         self.transforms_tab.samplesChanged.connect(
             lambda keys: setattr(self.state, 'transform_samples', list(keys)))
+        self.train_tab.transforms_changed.connect(self.transforms_tab.set_transforms)
+        self.train_tab.transforms_changed.connect(self.hierarchy_tab.update_model_transforms_note)
         self.train_tab.trained.connect(self._write_session)
         self.train_tab.boundaries_changed.connect(self._write_session)
         self.train_tab.trained.connect(self.modelTrained)
@@ -10711,6 +10826,7 @@ class BuilderPages(QObject):
             s.setValue('events_per_sample', int(self.state.events_per_sample))
             s.setValue('include_controls', bool(self.state.include_controls))
             s.setValue('backgating', bool(self.state.backgating))
+            s.setValue('auto_transform', bool(self.state.auto_transform))
             s.setValue('check_stability', bool(self.state.check_stability))
             s.setValue('tail_fraction', float(self.state.tail_fraction))
             s.setValue('species', self.state.species)
@@ -10762,6 +10878,7 @@ class BuilderPages(QObject):
         self.state.include_controls = _settings_bool(
             s.value('include_controls', None), self.state.include_controls)
         self.state.backgating = _settings_bool(s.value('backgating', None), False)
+        self.state.auto_transform = _settings_bool(s.value('auto_transform', None), False)
         self.state.check_stability = _settings_bool(s.value('check_stability', None), False)
         self.state.species = str(s.value('species', '') or '')
         try:

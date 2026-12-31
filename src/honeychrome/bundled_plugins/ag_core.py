@@ -3423,7 +3423,8 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
     SLOPE_NEGATIVES_AUTO) and, with *borrow_below* above 0,
     ag_thresholds_above.borrow_thresholds. An algorithm chosen from the
     expected expression that does not suit the cells is replaced
-    (ag_population_shape; *cache*: a dict shared by the gates of one run).
+    (ag_population_shape; *cache*: a dict shared by the gates of one run), and
+    so is one borrowed from a population that differs too much from the parent.
     *tail*, a dict, is given what axes_with_tail needs to tell which
     thresholds depend on the tail fraction: 'axes' already placed with it, and
     'gate_def', the definition before its replicated axes are fixed.
@@ -3433,6 +3434,8 @@ def resolve_replicates(gate_def: dict, data: np.ndarray, channel_index: dict,
     placed: set = set()
     gate_def = above.thresholds_from_above(gate_def, data, channel_index, result, by_name,
                                            transforms, notes, placed)
+    gate_def = ag_population_shape.checked_on_parent(gate_def, data, channel_index, result,
+                                                     by_name, transforms, notes)
     gate_def = ag_population_shape.thresholds_by_shape(gate_def, data, channel_index, result,
                                                        by_name, transforms, notes, cache, placed)
     gate_def = above.borrow_thresholds(gate_def, data, channel_index, result, by_name,

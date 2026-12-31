@@ -37,6 +37,9 @@ import numpy as np
 
 HUMAN, MOUSE = 'human', 'mouse'
 SPECIES = (HUMAN, MOUSE)
+# Written between the markers of a channel that carries several, as in
+# 'CD4_IgM'. The user can choose another sign (stacked_labels).
+STACKED_SEPARATOR = '_'
 HERE = Path(__file__).resolve().parent
 DATABASE_PATH = HERE / 'drc_cell_type_database.csv'
 
@@ -73,11 +76,58 @@ def plain_marker(name) -> str:
     return MARKER_SYNONYMS.get(text, text)
 
 
+@lru_cache(maxsize=None)
+def _names_with_punctuation() -> tuple:
+    """Marker names with a sign inside them, such as GATA-3, F4/80 or
+    TCR Va7.2, the longest first."""
+    names = {r['marker'] for f in ('ag_marker_expression.csv', 'ag_species_markers.csv')
+             for r in read_csv(f)}
+    return tuple(sorted((n for n in names if re.search('[^A-Za-z0-9]', n)),
+                        key=lambda n: (-len(n), n)))
+
+
+def split_label(label, separator: str = STACKED_SEPARATOR) -> list[str]:
+    """The markers of a channel label with several antigens on one dye,
+    divided at *separator*. A known marker name that holds the separator
+    stays whole: with '-', 'GATA-3-CD23' is GATA-3 and CD23."""
+    label = str(label or '')
+    if not separator or separator not in label:
+        return [label.strip()] if label.strip() else []
+    names = [re.escape(n) for n in _names_with_punctuation() if separator in n]
+    if not names:
+        return [p.strip() for p in label.split(separator) if p.strip()]
+    edge = re.escape(separator)
+    whole = re.compile(f"(?:(?<=^)|(?<={edge}))\\s*({'|'.join(names)})\\s*(?={edge}|$)",
+                       re.IGNORECASE)
+    kept: list[str] = []
+
+    def keep(match):
+        kept.append(match.group(1))
+        return f'\0{len(kept) - 1}\0'
+
+    parts = [p.strip() for p in whole.sub(keep, label).split(separator)]
+    return [re.sub('\0(\\d+)\0', lambda m: kept[int(m.group(1))], p) for p in parts if p]
+
+
+def stacked_labels(channel_map: dict, separator: str = STACKED_SEPARATOR) -> dict:
+    """*channel_map* ({channel: marker label}) with the markers of each label
+    joined by STACKED_SEPARATOR, whichever *separator* the user writes
+    between them. Everything that reads labels expects this form."""
+    if separator == STACKED_SEPARATOR:
+        return dict(channel_map)
+    out = {}
+    for channel, label in channel_map.items():
+        parts = split_label(label, separator)
+        out[channel] = label if channel == label or len(parts) < 2 else \
+            STACKED_SEPARATOR.join(p.replace(STACKED_SEPARATOR, ' ') for p in parts)
+    return out
+
+
 def carried_markers(label) -> list[str]:
     """The markers of one channel label: the label itself, then the parts of
     a label such as 'CD3_CD19' (two antigens on one dye)."""
     label = str(label)
-    return list(dict.fromkeys([label] + label.split('_')))
+    return list(dict.fromkeys([label] + label.split(STACKED_SEPARATOR)))
 
 
 def stained_channels(channel_map: dict) -> dict:
@@ -127,7 +177,7 @@ def detect_species(channel_map: dict) -> dict:
             found.setdefault(name, {**row, 'weight': float(row['weight'])})
     rows = sorted(found.values(), key=lambda r: -r['weight'])
     if not rows:
-        names = [n for label in channel_map.values() for n in str(label).split('_')]
+        names = [n for label in channel_map.values() for n in carried_markers(label)]
         mouse = any(re.match(r'Foxp3\b', n) for n in names)
         human = any(re.match(r'(FOX|Fox)P3\b', n) for n in names)
         if mouse != human:

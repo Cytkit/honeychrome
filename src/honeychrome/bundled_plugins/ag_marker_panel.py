@@ -24,12 +24,15 @@ import ag_core
 import ag_flowjo
 import ag_gating_plan as gating_plan
 import ag_review
-from ag_cell_types import (HUMAN, MOUSE, TISSUE_WORDS, detect_species,
-                           tissue_of_sample)
+from ag_cell_types import (HUMAN, MOUSE, STACKED_SEPARATOR, TISSUE_WORDS, detect_species,
+                           split_label, stacked_labels, tissue_of_sample)
 from ag_widgets import FilterBar, WrapRow, block_wheel, text_matches
 from honeychrome.view_components.help_notes import set_column_help
 
 log = ag_core.get_logger(__name__)
+
+# Signs offered between the markers of a channel that carries several.
+SEPARATORS = ('_', '/', '+', ',', ';', '|', '-')
 
 PATH_ROLE = int(Qt.UserRole) + 1
 _ALERT = '#a00000'
@@ -104,16 +107,20 @@ class MarkerGatesPanel(QWidget):
     channel_map  : callable -> {channel: marker or channel name}.
     sample_keys  : callable -> keys of the samples, whose names tell tissues.
     gate_names   : callable -> names of the gates in the model.
+    separator    : sign between the markers of a channel that carries several.
 
     Ticking a population ticks those it is gated from; unticking one unticks
     those below it. Each species keeps a selection of its own.
     ``gatesRequested(gate_defs, plan, replace, species)`` is emitted when the
-    gates are to be made.
+    gates are to be made, ``separatorChanged(sign)`` when another sign is chosen
+    for channels with several markers.
     """
 
     gatesRequested = Signal(object, object, bool, str)
+    separatorChanged = Signal(str)
 
-    def __init__(self, channel_map, sample_keys, gate_names, start_dir=None, parent=None):
+    def __init__(self, channel_map, sample_keys, gate_names, start_dir=None, parent=None,
+                 separator: str = STACKED_SEPARATOR):
         super().__init__(parent)
         self._channel_map = channel_map
         self._sample_keys = sample_keys
@@ -134,6 +141,8 @@ class MarkerGatesPanel(QWidget):
         self._timer = QTimer(self, singleShot=True, interval=150)
         self._timer.timeout.connect(self._update_plan)
         self._build_ui()
+        self.cb_separator.setCurrentIndex(max(self.cb_separator.findData(separator), 0))
+        self.cb_separator.currentIndexChanged.connect(lambda _i: self._on_separator())
 
     # -- construction ---------------------------------------------------------
 
@@ -168,6 +177,18 @@ class MarkerGatesPanel(QWidget):
         self.lbl_species.setStyleSheet("color: #777;")
         body.addWidget(WrapRow(QLabel("Species:"), self.cb_species, self.lbl_sample, self.cb_sample,
                                QLabel("Tissue:"), self.cb_tissue, self.lbl_species))
+        self.cb_separator = block_wheel(QComboBox())
+        for sign in SEPARATORS:
+            self.cb_separator.addItem(f"{sign}   (CD4{sign}IgM)", sign)
+        self.cb_separator.setToolTip(
+            "For panels with two or more markers on one fluorophore, told apart by the cells they "
+            "are on. Choose the sign you write between them in the antigen names of the Spectral "
+            "Model, e.g. CD4_IgM. Names such as PD-1 and F4/80 stay whole. The choice is kept "
+            "for all experiments.")
+        self.lbl_stacked = QLabel("")
+        self.lbl_stacked.setStyleSheet("color: #777;")
+        body.addWidget(WrapRow(QLabel("Stacked markers written with:"), self.cb_separator,
+                               self.lbl_stacked))
 
         split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
@@ -295,10 +316,28 @@ class MarkerGatesPanel(QWidget):
     def species(self) -> str:
         return self.cb_species.currentData() or HUMAN
 
+    def separator(self) -> str:
+        """The sign between the markers of a channel that carries several."""
+        return self.cb_separator.currentData() or STACKED_SEPARATOR
+
+    def _on_separator(self):
+        self.separatorChanged.emit(self.separator())
+        self.open()
+
+    def _show_stacked(self, channel_map: dict):
+        """Say which channels were read as carrying several markers."""
+        stacked = [" and ".join(split_label(label)) for channel, label in channel_map.items()
+                   if label != channel and len(split_label(label)) > 1]
+        self.lbl_stacked.setText(
+            f"{len(stacked)} channel{'s' if len(stacked) != 1 else ''} with several markers"
+            if stacked else "No channel with several markers")
+        self.lbl_stacked.setToolTip("\n".join(stacked))
+
     def open(self):
         """Read the panel of the experiment and offer its populations. What
         was ticked before stays when the panel is the same."""
-        channel_map = dict(self._channel_map() or {})
+        channel_map = stacked_labels(self._channel_map() or {}, self.separator())
+        self._show_stacked(channel_map)
         tissues = sorted({t for k in self._sample_keys() or () for t in tissue_of_sample(k).split(';')
                           if t and t != 'Blood'})
         if (channel_map, tissues) == (self._map, self._tissues) and self._offered:
@@ -316,7 +355,7 @@ class MarkerGatesPanel(QWidget):
             self.cb_species.setCurrentIndex(max(self.cb_species.findData(found['species'] or HUMAN), 0))
             self.cb_species.blockSignals(False)
             self._shown_species = self.species()
-            stained = sorted({m for label in channel_map.values() for m in str(label).split('_')},
+            stained = sorted({m for label in channel_map.values() for m in split_label(label)},
                              key=str.casefold)
             completer = _MarkerCompleter(stained, self.ed_markers)
             completer.setCaseSensitivity(Qt.CaseInsensitive)

@@ -41,7 +41,9 @@ a parent population:
 A marker without an entry gets ``blend``. Markers with a rule of their own
 are in MARKER_RULES. A threshold calculated on the parent itself is marked
 as chosen this way (gate_param ``expected_x/y``), so that training can
-overrule it when the cells look different (ag_population_shape).
+overrule it when the cells look different (ag_population_shape). One taken
+from other lymphocytes (4) is marked ``borrowed_x/y``, so that training can
+compare it with the cells of the parent.
 """
 
 from __future__ import annotations
@@ -95,7 +97,12 @@ STEADIER = {'MAIT': 'CD4 Tconv'}
 # negative ones, and the negative ones are not centred on zero for PD-1, so
 # the mirror image of their lower half ends beyond nearly all positive cells.
 # The blend is cut where the shoulder begins. Follicular regulatory cells are
-# few and get the thresholds of the follicular helper cells.
+# few and get the thresholds of the follicular helper cells. CD123 is often on
+# the fluorophore of a marker of NK cells (ag_gating_plan.STACKED_PARENTS);
+# basophils are then gated once these are out, at the threshold found on
+# dendritic cells, whose plasmacytoid ones are a clear CD123+ group. Most
+# conventional DCs carry some CD141, and cDC1 are the few bright ones. 'bright'
+# puts the threshold at the dip below such a group (ag_population_shape).
 MARKER_RULES = (
     {'marker': 'CD45', 'on': ('Leukocyte',), 'algorithm': 'mixture', 'cut': 'separate',
      'within': {'CD11b': '+', 'CD64': '+', 'F4/80': '+'}, 'outline': {'CD11b': 'ellipse'}},
@@ -119,6 +126,10 @@ MARKER_RULES = (
     {'marker': 'CD15', 'on': ('Non-T non-B',), 'species': HUMAN, 'algorithm': 'mixture'},
     {'marker': 'CD66b', 'on': ('Non-T non-B',), 'species': HUMAN, 'algorithm': 'mixture'},
     {'marker': 'CD123', 'on': ('Non-T non-B', 'Non-granulocyte', 'DC'), 'algorithm': 'kde_min'},
+    {'marker': 'CD123', 'on': ('Neither NK nor ILC',), 'species': HUMAN, 'algorithm': 'kde_min',
+     'source': 'DC', 'bright': True},
+    {'marker': 'CD141', 'on': ('cDC',), 'species': HUMAN, 'algorithm': 'robust_tail',
+     'bright': True},
     {'marker': 'CD20', 'on': ('CD27+CD38+ B cell',), 'algorithm': 'mixture'},
     {'marker': 'CD38', 'on': ('CD27+CD38+ B cell',), 'algorithm': 'mixture'},
     {'marker': 'CD38', 'on': ('B cell',), 'species': HUMAN, 'algorithm': 'mixture',
@@ -448,6 +459,7 @@ def recommend_for_types(gate_def: dict, gate_defs: list[dict], channel_map: dict
         _set_algorithm(out, axis, chosen['algorithm'])
         own = 'population' not in chosen
         _set(gp, f'expected_{axis}', chosen['algorithm'] if own and channel != viability else None)
+        _set(gp, f'borrowed_{axis}', chosen['algorithm'] if chosen.get('population') in others else None)
         if not own:
             threshold_on_population(out, axis, chosen['population'])
         reason[axis] = chosen['reason']
@@ -587,7 +599,7 @@ def recommend_algorithm(gate_def: dict, gate_defs: list[dict], channel_map: dict
 def _carries(gate_def: dict, axis: str, marker: str, channel_map: dict) -> bool:
     channel = ag_core.axis_channel(gate_def, axis)
     return plain_marker(marker) in {plain_marker(m) for m in
-                                    str(channel_map.get(channel) or channel).split('_')}
+                                    carried_markers(channel_map.get(channel) or channel)}
 
 
 def apply_marker_rules(gate_def: dict, line: list, channel_map: dict, reason: dict | None = None,
@@ -620,6 +632,8 @@ def apply_marker_rules(gate_def: dict, line: list, channel_map: dict, reason: di
             s = _suffix(gate_def, axis)
             gp.pop(f'replicate_{axis}', None)
             gp.pop(f'expected_{axis}', None)
+            gp.pop(f'borrowed_{axis}', None)
+            _set(gp, f'bright_group_{axis}', rule['algorithm'] if rule.get('bright') else None)
             _set(gp, f'mixture_components{s}', rule.get('components'))
             _set(gp, f'mixture_cut{s}', rule.get('cut'))
             if beside is not None:
@@ -634,8 +648,11 @@ def apply_marker_rules(gate_def: dict, line: list, channel_map: dict, reason: di
                     out['gate_marker_y'] = lower
                     gp['lower_on_positive'] = True
             _set_algorithm(out, axis, rule['algorithm'])
-            source = next((k for k, t in [*line, *(types or {}).items()]
-                           if t and t == rule.get('source')), None)
+            # A part of a gate that leads to a cell type also has its type.
+            sources = [k for k, t in [*line, *(types or {}).items()]
+                       if t and t == rule.get('source')]
+            source = next((k for k in sources if plain_name(k.rsplit('/', 1)[-1])
+                           == plain_name(rule['source'])), next(iter(sources), None))
             if source is not None:
                 threshold_on_population(out, axis, source)
             reason[axis] = f"rule for {rule['marker']} on {cell_type}"

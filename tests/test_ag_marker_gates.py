@@ -60,6 +60,29 @@ def test_species_from_the_markers():
     assert cell_types.detect_species(mouse)['species'] == 'mouse'
 
 
+def test_stacked_markers_are_divided_at_the_chosen_sign():
+    split = cell_types.split_label
+    assert split('CD4_IgM') == ['CD4', 'IgM']
+    assert split('TCRVa24_TCRVg9_CD24') == ['TCRVa24', 'TCRVg9', 'CD24']
+    assert split('LAG3-CD10') == ['LAG3-CD10']
+    assert split('LAG3-CD10', '-') == ['LAG3', 'CD10']
+    assert split('GATA-3-CD23', '-') == ['GATA-3', 'CD23']
+    assert split('T-bet - CD123', '-') == ['T-bet', 'CD123']
+    assert split('HLA-DR', '-') == ['HLA-DR']
+    assert split('F4/80/CD19', '/') == ['F4/80', 'CD19']
+    assert split('') == [] and split(None) == []
+
+
+def test_every_sign_reads_the_same_panel():
+    channels = {'A': 'CD4_IgM', 'B': 'GATA-3_CD23', 'C': 'CD3', 'FSC-A': 'FSC-A'}
+    wanted = cell_types.stained_channels(channels)
+    assert wanted['IGM'] == 'A' and wanted['CD23'] == 'B'
+    for sign in '/+,;|-':
+        written = {ch: label.replace('_', sign) for ch, label in channels.items()}
+        assert cell_types.stacked_labels(written, sign) == channels
+    assert cell_types.stacked_labels(channels) == channels
+
+
 def test_tissue_from_sample_names():
     assert cell_types.tissue_of_sample('Raw/Group 1/mouseBrain_01.fcs') == 'Brain'
     assert cell_types.tissue_of_sample('Raw/Spleen/M1.fcs') == 'Spleen'
@@ -476,6 +499,83 @@ def test_a_run_stopped_while_checking_keeps_the_last_complete_training():
                                            stop_check=lambda: len(rounds) > 1)
     assert set(out['result'].boundaries) == {'live', 'a', 'b'}
     assert out['moves'] == [] and 'threshold_shift_x' not in out['gate_defs'][0]['gate_param']
+
+
+# -- thresholds that the cells contradict ----------------------------------------------------------
+
+def _two_populations(positive=.6, share=.4, n=6000):
+    """The first half: B cells with a CD27 group at *positive*; the second
+    half: NK cells, whose CD27 threshold lies near 0.7."""
+    r = np.random.default_rng(3)
+    own = r.normal(np.where(r.random(n) < share, positive, .25), .05)
+    nk = r.normal(np.where(r.random(n) < .5, .55, .85), .04)
+    return np.column_stack([np.r_[own, nk], np.repeat([.8, .2], n)])
+
+
+def _borrowing_gates(**params):
+    lineage = _gate('lineage', 'L', 'mixture', populations={'B': 'above', 'NK': 'below'})
+    return [lineage, _gate('memory', 'CD27', 'replicate', 'lineage/B',
+                           replicate_x={'population': 'lineage/NK', 'algorithm': 'kde_min'}, **params)]
+
+
+def _memory(data, **params):
+    result = ag.train_boundaries(_borrowing_gates(**params), data, {'CD27': 0, 'L': 1})
+    return _threshold(result, 'memory')
+
+
+def test_a_borrowed_threshold_above_the_positive_cells_is_not_used():
+    data = _two_populations()
+    assert .65 < _memory(data) < .75
+    assert .35 < _memory(data, borrowed_x='kde_min') < .5
+
+
+@pytest.mark.parametrize('cells', [{'positive': .85}, {'share': 0.}, {'share': .01}])
+def test_a_borrowed_threshold_stays_without_a_group_below_it(cells):
+    data = _two_populations(**cells)
+    assert _memory(data, borrowed_x='kde_min') == _memory(data)
+
+
+def test_an_algorithm_changed_by_hand_is_not_checked():
+    data = _two_populations()
+    assert _memory(data, borrowed_x='mixture') == _memory(data)
+
+
+def test_the_few_brightest_cells_are_cut_at_the_dip_below_them():
+    r = np.random.default_rng(4)
+    dim, bright = r.normal(.35, .1, 6000), r.normal(.8, .03, 200)
+    index = {'M': 0}
+    gate = _gate('cDC1', 'M', 'robust_tail', bright_group_x='robust_tail')
+    cut = _threshold(ag.train_boundaries([gate], np.r_[dim, bright][:, None], index), 'cDC1')
+    assert .65 < cut < .76
+    plain = _gate('cDC1', 'M', 'robust_tail')
+    alone = [_threshold(ag.train_boundaries([g], dim[:, None], index), 'cDC1') for g in (gate, plain)]
+    assert alone[0] == alone[1]
+
+
+STACKED = ('Viability', 'CD45', 'CD3', 'CD19', 'CD56', 'CD161', 'CD16', 'CD14', 'HLA-DR', 'CD11c',
+           'CD141', 'CD27', 'IgD', 'CD38')
+
+
+def _made(*markers):
+    panel = {m: m for m in ('FSC-A', 'FSC-H', 'SSC-A', *STACKED, *markers)}
+    wanted = [r['cell_type'] for r in gating_plan.gateable_populations(panel, 'human', [])]
+    gates = gating_plan.build_gates(gating_plan.plan_populations(wanted, panel, 'human'), panel,
+                                    'human')['gate_defs']
+    return {p: g for g in gates for p in g['populations']}
+
+
+def test_basophils_come_after_nk_cells_when_they_share_a_channel():
+    alone, shared = _made('CD123', 'T-bet')['Basophil'], _made('T-bet_CD123')['Basophil']
+    assert alone['parent_popul'] == 'Non-T non-B'
+    assert shared['parent_popul'] == 'Neither NK nor ILC'
+    assert shared['populations']['Basophil']['stand_in']
+    assert shared['gate_param']['replicate_x'] == {'population': 'DC/DC', 'algorithm': 'kde_min'}
+    assert shared['gate_param']['bright_group_x'] == 'kde_min'
+
+
+def test_cdc1_are_the_brightest_for_cd141():
+    gate = _made('CD123')['cDC1']
+    assert gate['algorithm'] == gate['gate_param']['bright_group_x'] == 'robust_tail'
 
 
 # -- checks of the trained gates -------------------------------------------------------------

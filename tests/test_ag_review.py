@@ -617,6 +617,42 @@ def test_conversion_check_flags_large_moves_only():
     assert flag['fraction'] == pytest.approx(0.25)
 
 
+def test_conversion_check_flags_a_rare_population_replaced_by_other_cells():
+    g = _hist_gate('Plasmablasts', 1, None, 'root')
+    boundary = {'Plasmablasts': {'threshold_x': 0.40, 'threshold_y': None}}
+    drawn, calculated = np.zeros(1000, bool), np.zeros(1000, bool)
+    drawn[:10] = True
+    calculated[5:65] = True
+    shares = ag_review.population_agreements({'Plasmablasts': drawn}, {'Plasmablasts': calculated})
+    assert shares == {'Plasmablasts': pytest.approx(5 / 60)}
+    fractions = {'Plasmablasts': 0.010}, {'Plasmablasts': 0.060}
+    assert ag_review.conversion_check(g, boundary, boundary, *fractions) is None
+    flag = ag_review.conversion_check(g, boundary, boundary, *fractions, agreements=shares)
+    assert flag['agreement'] == pytest.approx(5 / 60) and 'Plasmablasts' in flag['message']
+
+
+def test_flag_conversions_covers_trained_gates():
+    from ag_builder import _FlagWorker
+    rng = np.random.default_rng(0)
+    data = np.column_stack([rng.normal(0.3, 0.05, 4000), rng.normal(0.3, 0.05, 4000)])
+    box = [[0.45, 0.0], [1.0, 0.0], [1.0, 1.0], [0.45, 1.0], [0.45, 0.0]]
+    g = {'gate_name': 'g', 'gate_number': 1, 'gate_type': '1dsep', 'gate_marker_x': 'a',
+         'gate_marker_y': 'b', 'sep_axis': 'x', 'parent_gate': None, 'parent_popul': 'root',
+         'algorithm': 'tail', 'gate_param': {},
+         'populations': {'bright': {'label': 'bright', 'region': 'above'}},
+         'template': {'bright': {'shape_channels': ['a', 'b'], 'boundary': box,
+                                 'region': 'above', 'label': 'bright'}}}
+    limits = {'a': (0.0, 1.0), 'b': (0.0, 1.0)}
+
+    def flags(threshold):
+        trained = {'g': {'bright': {'threshold_x': threshold, 'threshold_y': None,
+                                    'region': 'above'}}}
+        return _FlagWorker([g], trained, data, ['a', 'b'], limits, {}, 0.1, 0.1)._execute()
+
+    assert 'g' in flags(0.30)
+    assert flags(0.45) == {}
+
+
 # ---------------------------------------------------------------------------
 # Changing a gate between 1dsep and 2dsep, renaming its populations
 # ---------------------------------------------------------------------------
@@ -1387,3 +1423,56 @@ def test_repeated_calculations_are_remembered_by_content():
     assert len(calls) == 3
     total(a, {'k': 1})      # displaced by the two later calls
     assert len(calls) == 4
+
+
+# ---------------------------------------------------------------------------
+# Agreement of a conversion with the shapes as drawn
+# ---------------------------------------------------------------------------
+
+def _drawn_box(pop, region, x0, x1, y0, y1):
+    return {'shape_channels': ['a', 'b'], 'region': region, 'label': pop,
+            'boundary': [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]}
+
+
+def _drawn_2dsep(shapes):
+    return {'gate_name': 'g', 'gate_number': 1, 'gate_type': '2dsep', 'gate_marker_x': 'a',
+            'gate_marker_y': 'b', 'sep_axis': 'x', 'parent_gate': None, 'parent_popul': 'root',
+            'algorithm': 'imported', 'proposed_algorithm': 'mixture',
+            'proposal_rule': ag_review.RULE_FRACTION, 'gate_param': {},
+            'populations': {p: {'label': p, 'region': s['region']} for p, s in shapes.items()},
+            'template': shapes}
+
+
+def _agreements(gate, data):
+    index, limits = {'a': 0, 'b': 1}, {'a': (0.0, 1.0), 'b': (0.0, 1.0)}
+    result = ag_core.run_gating([gate], data, index, axis_limits=limits,
+                                reference=ag_review.reference_boundaries([gate], {}))
+    evidence = ag_review.ConversionEvidence([gate], data, index, result, limits,
+                                            {'a': 0.1, 'b': 0.1}, channel_map={'a': 'A', 'b': 'B'})
+    assert evidence.of(gate)['split']
+    return evidence.agreements(gate)
+
+
+def test_agreements_compare_a_split_gate_through_both_of_its_gates():
+    rng = np.random.default_rng(3)
+    low = rng.normal([0.2, 0.5], [0.04, 0.10], (4000, 2))
+    right_low = rng.normal([0.7, 0.2], [0.04, 0.04], (1000, 2))
+    right_high = rng.normal([0.7, 0.7], [0.04, 0.04], (1000, 2))
+    data = np.vstack([low, right_low, right_high])
+    clear = _agreements(_drawn_2dsep({
+        'neg': _drawn_box('neg', 'x-y-|x-y+', -0.1, 0.45, -0.1, 1.1),
+        'rare': _drawn_box('rare', 'x+y-', 0.45, 1.1, -0.1, 0.45),
+        'other': _drawn_box('other', 'x+y+', 0.45, 1.1, 0.45, 1.1)}), data)
+    assert set(clear) == {'neg', 'rare', 'other'} and min(clear.values()) > 0.9
+    assert ag_review.worst_agreement(clear) == (None, None)
+
+
+def test_agreements_show_a_rare_population_no_threshold_can_find():
+    rng = np.random.default_rng(3)
+    data = rng.normal([0.4, 0.5], [0.12, 0.12], (6000, 2))
+    poor = _agreements(_drawn_2dsep({
+        'main': _drawn_box('main', 'x-y-|x-y+', -0.1, 0.45, -0.1, 1.1),
+        'rare': _drawn_box('rare', 'x+y-', 0.55, 1.1, -0.1, 0.35),
+        'other': _drawn_box('other', 'x+y+', 0.55, 1.1, 0.35, 1.1)}), data)
+    pop, share = ag_review.worst_agreement(poor)
+    assert pop is not None and share < ag_review.AGREEMENT_LIMIT

@@ -40,6 +40,7 @@ import re
 import numpy as np
 
 import ag_core
+from ag_cell_types import carried_markers
 
 HUMAN, MOUSE = 'human', 'mouse'
 SPECIES = (HUMAN, MOUSE)
@@ -94,12 +95,13 @@ VIABILITY = re.compile(r'viab|live.?dead|\bl.?d\b|zombie|fixable|\bdead\b|7.?aad
 
 def _stained(labels: dict) -> dict:
     """{plain marker name: channel} from {channel: marker label}. A label
-    such as 'CD3 BUV395' is read by its first word too."""
+    such as 'CD3 BUV395' is read by its first word too, and one with several
+    markers, such as 'CD4_IgM', by each of them."""
     out = {}
     for channel, label in labels.items():
         text = str(label or channel).strip()
         words = text.split()
-        for name in ([text] + words[:1]):
+        for name in ([text] + words[:1] + carried_markers(text)):
             out.setdefault(_plain(name), channel)
     out.pop('', None)
     return out

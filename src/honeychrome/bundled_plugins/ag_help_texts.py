@@ -281,6 +281,12 @@ that can be calculated, and convert it.</li>
 <li>The antigens in the Spectral Model say which markers are stained. The
 cell type database says which markers define a cell type: T cells are CD3+
 CD19−, CD8 T cells are the CD8+ CD4− of them.</li>
+<li><b>Stacked markers</b> are two or more markers on one fluorophore, told
+apart by the cells they are on, such as CD4 on T cells and IgM on B cells.
+Write them as one antigen in the Spectral Model with the same sign between
+them throughout, e.g. <i>CD4_IgM</i>, and choose that sign under <b>Stacked
+markers written with</b>. The number of channels found stands beside it, and
+pointing at it lists them. The choice is kept for all experiments.</li>
 <li>The populations are shown as a tree. Ticking one ticks those it is gated
 from; unticking one unticks those below it. After a search, <b>Select all</b>
 ticks only what was found.</li>
@@ -291,6 +297,10 @@ brighter part of the positive cells and dim the part below that.</li>
 <li><b>Take names from FlowJo</b> uses only the population names of a
 workspace. Its drawn gates are left out, which helps when they were drawn
 for other samples or another instrument.</li>
+<li>The first training also runs <b>Auto-transform</b> on the training
+events, for every axis still at the default width. Without it the negative
+cells of a dim marker can be squeezed together or split in two, and thresholds
+end up in the wrong place. Axes you have set yourself stay as they are.</li>
 <li>How each threshold is found depends on what is expected of the marker. A
 marker that splits a population into two clear groups gets a threshold
 between them. A marker on few cells gets one at the edge of the negative
@@ -302,6 +312,14 @@ same two thresholds.</li>
 <li>In training, each threshold is checked against how the cells really lie:
 two groups, one group, or a group with a shoulder. It is adapted where this
 differs from what was expected.</li>
+<li>Some thresholds are borrowed from a population that shows the marker more
+clearly, such as CD27 on NK cells for B cells. When a borrowed threshold lies
+above the middle of the positive cells, it is not used, and the threshold is
+calculated on the cells themselves.</li>
+<li>Basophils are gated after NK cells are taken out when their CD123 shares
+a fluorophore with an NK cell marker such as T-bet. Their CD123 threshold comes from
+dendritic cells, where plasmacytoid cells are the bright group. cDC1 are the
+few cells brightest for CD141.</li>
 <li>Plasmablasts and mouse microglia get an elliptical outline when the
 cells form a group of their own, because straight thresholds cut them
 badly.</li>
@@ -463,8 +481,8 @@ drawn (left) and in its trainable form (right), level with each other.</li>
 to trainable</b>. Where it does not, choose another algorithm, change the
 <b>Tail fraction</b> or <b>Factor</b>, or choose <b>replicate</b> with a
 reference population.</li>
-<li>Or click <b>Convert all to trainable</b> to accept every proposal at
-once, then look through the populations that still need attention.</li>
+<li>Or click <b>Convert all to trainable</b> to accept every good
+proposal at once (poor matches stay as drawn, marked ⚠), then look through the populations that still need attention.</li>
 <li>Click <b>Flag conversions</b> and <b>Flag overlaps</b> to mark the gates
 to look at (⚠).</li>
 <li>When every population in the tree is amber or green, go to the
@@ -537,7 +555,10 @@ as drawn</b> reverses it. <b>Split…</b> replaces a 2dsep gate with
 sequential 1dsep gates. The red <b>−</b> deletes a gate and the gates below
 it, after asking.</li>
 <li><b>Convert all to trainable</b> first checks every gate on the review
-samples. Click it again to stop.</li>
+sample. Click it again to stop. A gate stays as drawn, and is marked ⚠, when
+any of its populations would share less than half its cells with the shape as
+drawn; choose <b>Flagged conversions</b> under <b>Show</b> to list these. You
+can still convert one yourself with <b>Convert to trainable</b>.</li>
 </ul>
 
 <h4>Details: replicated thresholds</h4>
@@ -715,10 +736,12 @@ population and shows the gates drawn on it.</li>
 by name, marker, channel or algorithm. <b>Show</b> narrows it as on the
 Import/Setup page.</li>
 <li><b>Flag conversions</b> compares each gate's imported shape with its
-trainable form on the review sample. It flags the gate when a threshold
-moves more than the set distance (in transformed units) or a population's
-share of its parent changes by more than the set number of percentage
-points.</li>
+trained boundary (its trainable form, before training) on the review sample.
+It flags the gate when a threshold moves more than the set distance (in
+transformed units), when a population's share of its parent changes by more
+than the set number of percentage points, or when a population shares less
+than half of its cells with the shape as drawn. The last catches rare
+populations, such as plasmablasts.</li>
 <li><b>Flag overlaps</b> looks for populations defined twice: two
 populations, neither below the other, that share at least the set share of
 their events. A branch defined twice is reported once. The Import/Setup

@@ -48,7 +48,7 @@ import ag_expression as expression
 import ag_landmarks
 from ag_cell_types import (HUMAN, MARKER_SYNONYMS, MOUSE, VIABILITY, GatingDatabase,
                            gating_database, offered_in, plain_marker, plain_name,
-                           stained_channels)
+                           split_label, stained_channels)
 
 SEP = ' > '
 SAME = 'same'
@@ -60,6 +60,13 @@ SIGNS = {'+': r'\+{1,3}|pos(itive)?', 'hi': 'hi(gh)?|bri(ght)?', 'dim': 'dim|int
          '-': '-|\u2212|neg(ative)?|lo(w)?'}
 _SIGN = re.compile(r'^(.+?)(\+|-|hi|dim)$')
 _SCATTER_AREA = {'x': re.compile('^FSC.*A$'), 'y': re.compile('^SSC.*A$')}
+
+
+# Cell types gated on a marker that may share its fluorophore with one of NK
+# cells, such as CD123 with T-bet, and the population that is gated first in
+# that case. Their marker alone cannot tell them from NK cells, so they do not
+# move the gates above them (see is_stand_in).
+STACKED_PARENTS = {'Basophil': 'Neither NK nor ILC'}
 
 
 class PlanError(ValueError):
@@ -181,12 +188,39 @@ def is_stand_in(cell_type: str | None, signs, known: dict, db: GatingDatabase) -
 # Plans from cell types
 # ---------------------------------------------------------------------------
 
+def shares_channel_with_nk_marker(cell_type: str, db: GatingDatabase, stained: dict) -> bool:
+    """Whether a positive marker of *cell_type* is on the channel of a marker
+    that most NK cells are expected to carry."""
+    definition = usable_definition(cell_type, db, stained)
+    if definition is None or _is(definition, 'scatter:', 'not ', 'any ', 'clean '):
+        return False
+    channels = {stained[plain_marker(m)]: plain_marker(m) for m, s in parse_signs(definition)
+                if s != '-'}
+    table = expression.marker_expression(db.species)
+    for marker, channel in stained.items():
+        if channels.get(channel, marker) != marker:
+            entry = table.entry('NK', marker)
+            if entry is not None and entry['percent'] > expression.MAJORITY:
+                return True
+    return False
+
+
+def gating_line(cell_type: str, db: GatingDatabase, stained: dict) -> list[str]:
+    """*cell_type* with the cell types it is gated from, topmost first
+    (see STACKED_PARENTS)."""
+    first = STACKED_PARENTS.get(cell_type)
+    if first in db and shares_channel_with_nk_marker(cell_type, db, stained) \
+            and resolve_line(first, db, stained) is not None:
+        return [*db.line(first), cell_type]
+    return db.line(cell_type)
+
+
 def resolve_line(cell_type: str, db: GatingDatabase, stained: dict) -> dict | None:
     """{population: definition} from the top of the hierarchy down to
     *cell_type*, or None when the panel cannot gate it."""
     known: dict = {}
     out: dict = {}
-    for t in db.line(cell_type):
+    for t in gating_line(cell_type, db, stained):
         definition = usable_definition(t, db, stained, known, out)
         if definition is None:
             if t != cell_type and db[t]['gate_optional']:
@@ -396,7 +430,7 @@ def opposite_sign(cell_type: str, db: GatingDatabase, stained: dict, known: dict
 
 def _panel_markers(channel_map: dict, db: GatingDatabase) -> list[str]:
     """Spellings of markers to look for in population names."""
-    antigens = list(dict.fromkeys(a for label in channel_map.values() for a in str(label).split('_')))
+    antigens = list(dict.fromkeys(a for label in channel_map.values() for a in split_label(label)))
     in_db = [m for info in db.values() for option in info['gate_markers'].split('|')
              if not _is(option, 'scatter:', 'not ', 'clean ') for m, _s in parse_signs(option)]
     plain = {plain_marker(m) for m in in_db}
@@ -813,7 +847,8 @@ class _Builder:
         key = self.by_signs(on, signs, r['population'], r['cell_type'])
         if key is None:
             self.note(r, 'not built: two of its markers share a dye')
-        elif is_stand_in(r['cell_type'], signs, known, self.db):
+        elif is_stand_in(r['cell_type'], signs, known, self.db) \
+                or (on['type'] and STACKED_PARENTS.get(r['cell_type']) == on['type']):
             self.gates[key[0]]['populations'][key[1]]['stand_in'] = True
         return key, extend_signs(known, definition)
 
@@ -866,6 +901,7 @@ def _brighter_part(gate_def: dict, axes, reason: dict) -> None:
         gp[f'mixture_cut{s}'] = 'upper'
         gp.pop(f'replicate_{axis}', None)
         gp.pop(f'expected_{axis}', None)
+        gp.pop(f'borrowed_{axis}', None)
         if two:
             gp[f'algorithm_{axis}'] = 'mixture'
         if axis == 'x':
@@ -932,7 +968,7 @@ def build_gates(plan: list[dict], channel_map: dict, species: str = HUMAN,
                   if k not in ('mixture_components', 'mixture_cut')
                   and k not in {f'{p}_{a}' for a in axes for p in
                                 ('algorithm', 'mixture_components', 'mixture_cut', 'replicate',
-                                 'expected')}}
+                                 'expected', 'borrowed')}}
             out = expression.give_split_boundary({**out, 'gate_param': gp}, rule)
             out['algorithm'] = out['gate_param'].get('algorithm_x') or rule['algorithm']
             why[rule['axis']] = (f"{rule['algorithm']} on the cells negative for the other marker, "

@@ -17,6 +17,12 @@ algorithms chosen by the user or by a rule for one marker, and mixtures of
 three components stay as they are, and so does every model without expected
 algorithms.
 
+Two further thresholds are looked at here. One that was borrowed from other
+lymphocytes, such as CD27 of B cells from NK cells, is compared with the cells
+it is used on: when these form two groups and it lies beyond the middle of the
+brighter one, it is calculated on the cells themselves. And a marker that all
+cells carry a little and a few cells much is cut below the few bright cells.
+
 Method
 ------
 Four measures on the display scale, for the lowest main density peak of the
@@ -47,6 +53,14 @@ negative  all others: the robust tail, unless a mixture was expected and at
           least half of the cells beyond 2 spreads are not mirrored (dim
           positive cells). In a gate that keeps one side of its other axis,
           the cells on that side must be negative as well.
+
+A borrowed threshold (gate_param ``borrowed_x/y``, the algorithm used on the
+other population) is given up for the 2-component mixture of the parent when
+the mixture's density falls between its components to BORROWED_DIP of the
+lower one or less, the smaller holds BORROWED_MINOR of the cells or more and
+the threshold lies above the mean of the upper one. For a bright group
+(``bright_group_x/y``, the algorithm used without one) the threshold is the
+dip above the main peak.
 """
 
 from __future__ import annotations
@@ -65,6 +79,8 @@ MIRRORED = 0.5
 DIP_RISE = 1.25             # the further peak against the density in the dip
 DIP_ABOVE = 0.005           # smallest share of cells above the dip
 BRIGHT = 0.25               # largest share of a brighter group
+BORROWED_DIP = 0.9
+BORROWED_MINOR = 0.05
 LOGICLE = 1                 # transform id of scales that extend below zero
 
 
@@ -108,8 +124,7 @@ def population_shape(x: np.ndarray, anchor: np.ndarray, zero: float = float('nan
     with np.errstate(divide='ignore', invalid='ignore'):
         shift = float(np.divide(peak - anchor_peak, ag_core.negative_spread(anchor, anchor_peak)))
         height = float(np.divide(peak - zero, usual))
-    fitted = x if len(x) <= FIT_EVENTS else \
-        x[np.random.default_rng(0).choice(len(x), FIT_EVENTS, replace=False)]
+    fitted = _sample_of(x)
     out = {'shape': 'negative', 'threshold': float('nan'), 'shift': shift, 'height': height,
            'mirrored': _mirrored_share(x, peak, ag_core.threshold_mixture(fitted)),
            'mirrored_edge': _mirrored_share(x, peak, peak + 2 * ag_core.negative_spread(x, peak))}
@@ -177,6 +192,92 @@ def _kept_side(gate_def, axis, data, mask, channel_index) -> np.ndarray:
     column = data[:, channel_index[channel]]
     beyond = column >= ag_core.threshold_blend(_values(column[mask]), ag_core.shared_tail_fraction())
     return mask & (beyond if sides == {'+'} else ~beyond)
+
+
+def _sample_of(x: np.ndarray) -> np.ndarray:
+    return x if len(x) <= FIT_EVENTS else \
+        x[np.random.default_rng(0).choice(len(x), FIT_EVENTS, replace=False)]
+
+
+def beyond_positive_cells(x: np.ndarray, threshold: float) -> bool:
+    """Whether *x* has two groups and *threshold* lies beyond the middle of
+    the brighter one."""
+    means, weights, spreads = (np.ravel(v) for v in ag_core._fitted_mixture(_sample_of(x), 2, 0))
+    if weights.min() < BORROWED_MINOR or threshold <= means.max() or spreads.min() <= 0:
+        return False
+    at = np.linspace(means.min(), means.max(), 101)[:, None]
+    density = (weights / spreads * np.exp(-((at - means) / spreads) ** 2 / 2)).sum(axis=1)
+    return bool(density.min() <= BORROWED_DIP * min(density[0], density[-1]))
+
+
+def _on_the_cells(gate_def: dict, axis: str, algorithm: str) -> dict:
+    """*gate_def* with *algorithm* on the cells of the parent in place of a
+    threshold taken from another population."""
+    out = ag_thresholds_above._with_algorithm(ag_thresholds_above._with_params(
+        gate_def, **{f'replicate_{axis}': None}), axis, algorithm)
+    return {**out, 'algorithm': algorithm} \
+        if axis == 'x' and gate_def['gate_type'] == '2dsep' else out
+
+
+def checked_on_parent(gate_def: dict, data, channel_index: dict, result, by_name: dict,
+                      transforms: dict | None = None, notes: list | None = None) -> dict:
+    """*gate_def* (an effective definition) with its borrowed thresholds
+    compared with the cells of the parent, and thresholds for a bright group
+    placed (see the module notes)."""
+    gp = gate_def.get('gate_param') or {}
+    axes = [a for a in ag_core.threshold_axes(gate_def)
+            if gp.get(f'borrowed_{a}') or gp.get(f'bright_group_{a}')] \
+        if gate_def.get('gate_type') in ag_core.THRESHOLD_TYPES else []
+    parent = result.population_mask(gate_def.get('parent_gate'), gate_def.get('parent_popul')) \
+        if axes and gate_def.get('parent_gate') else None
+    if parent is None:
+        return gate_def
+    out, change = gate_def, ag_thresholds_above._with_params
+    data = np.asarray(data)
+    for axis in axes:
+        channel = ag_core.axis_channel(gate_def, axis)
+        if channel not in channel_index or gp.get(f'fixed_threshold_{axis}') is not None:
+            continue
+        column = data[:, channel_index[channel]]
+        algorithm = ag_core.axis_algorithm(gate_def, axis)
+        source = gp.get(f'replicate_{axis}') or {}
+        elsewhere = algorithm == ag_core.ALGORITHM_REPLICATE and source.get('population')
+        there = result.population_mask(*ag_core.split_population_key(source['population'], by_name)) \
+            if elsewhere else parent
+        x = _values(column[parent])
+        y = _values(column[there]) if there is not None else np.empty(0)
+        if gp.get(f'bright_group_{axis}'):
+            if len(y) < MIN_CELLS or gp[f'bright_group_{axis}'] != (
+                    source.get('algorithm') if elsewhere else algorithm):
+                continue
+            dip = _dip_above(y, ag_core.negative_peak(y))
+            if np.isfinite(dip):
+                suffix = f'_{axis}' if gate_def['gate_type'] == '2dsep' else ''
+                dip, _note = ag_core.scale_threshold(dip, ag_core.threshold_factor(gp, suffix),
+                                                     (transforms or {}).get(channel))
+                if elsewhere:
+                    out = _on_the_cells(out, axis, source['algorithm'])
+                out = change(out, **{f'fixed_threshold_{axis}': dip, ag_core.boundary_shape_key(
+                    gate_def, axis): ag_core.BOUNDARY_STRAIGHT})
+                if notes is not None:
+                    notes.append(f'{channel}: threshold at the dip below the brightest cells')
+            continue
+        if not elsewhere or source.get('algorithm') != gp[f'borrowed_{axis}'] \
+                or min(len(x), len(y)) < MIN_CELLS:
+            continue
+        # As the gate would take it, on one line and before any move by backgating.
+        alone = change(gate_def, **{f'threshold_shift_{axis}': None, ag_core.boundary_shape_key(
+            gate_def, axis): ag_core.BOUNDARY_STRAIGHT})
+        alone, _reason = ag_core.fix_replicated_axes(alone, data, channel_index, result, by_name,
+                                                     transforms)
+        if alone is None or not beyond_positive_cells(
+                x, alone['gate_param'][f'fixed_threshold_{axis}']):
+            continue
+        out = _on_the_cells(out, axis, 'mixture')
+        if notes is not None:
+            notes.append(f"{channel}: the threshold of {source['population']} lies beyond the "
+                         "positive cells; calculated on the cells themselves")
+    return out
 
 
 def thresholds_by_shape(gate_def: dict, data, channel_index: dict, result, by_name: dict,

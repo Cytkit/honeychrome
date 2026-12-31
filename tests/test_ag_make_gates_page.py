@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import honeychrome
@@ -66,6 +67,36 @@ def page(qtbot):
     tab.show()
     tab.refresh()
     return tab
+
+
+# -- several markers on one channel ---------------------------------------------
+
+def test_choosing_the_sign_between_stacked_markers_offers_their_populations(qtbot):
+    markers = [m for m in HUMAN if m not in ('CD4', 'CD8', 'CD14', 'CD20')] + ['CD8-CD14', 'CD4-CD20']
+    p = mp.MarkerGatesPanel(lambda: panel_map([]) | {f'Dye {m}': m for m in markers},
+                            lambda: [], lambda: [])
+    qtbot.addWidget(p)
+    p.open()
+    assert 'CD8' not in shown(p) and p.lbl_stacked.text() == 'No channel with several markers'
+    chosen = []
+    p.separatorChanged.connect(chosen.append)
+    p.cb_separator.setCurrentIndex(p.cb_separator.findData('-'))
+    assert chosen == ['-'] and {'CD4', 'CD8'} <= shown(p)
+    assert p.lbl_stacked.text() == '2 channels with several markers'
+    assert 'CD4 and CD20' in p.lbl_stacked.toolTip()
+
+
+def test_the_sign_is_kept_and_used_for_the_panel(page):
+    combo = page.marker_panel.cb_separator
+    assert combo.currentData() == '_'
+    labels = page.controller.experiment.process['spectral_model']
+    labels[0]['antigen'] = 'CD4/IgM'
+    try:
+        combo.setCurrentIndex(combo.findData('/'))
+        assert ag_builder.stacked_separator() == '/'
+        assert ag_builder._marker_labels(page.controller)[labels[0]['label']] == 'CD4_IgM'
+    finally:
+        combo.setCurrentIndex(combo.findData('_'))
 
 
 # -- ticking populations ------------------------------------------------------
@@ -265,3 +296,75 @@ def _parents(widget):
     while widget is not None:
         yield widget
         widget = widget.parentWidget()
+
+
+# -- axis transforms of a model made from marker names -----------------------------
+
+def _transform(width):
+    from honeychrome.controller_components.transform import Transform
+    tr = Transform(scale_t=4194304, logicle_w=width)
+    tr.set_transform(id=1, limits=[-1000., 4194304.])
+    return tr
+
+
+def _events(seed, n=4000):
+    r = np.random.default_rng(seed)
+    x = np.where(r.random(n) < .4, r.normal(9000, 2500, n), r.normal(0, 900, n))
+    return np.column_stack([x, x, r.uniform(3000, 9000, n)]).astype(np.float32)
+
+
+CHANNELS = ['default', 'tuned', 'bright']
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    def load(_dir, key, _snap, **_):
+        x = _events(int(key))
+        return {'unmixed': x, 'n_events_file': len(x), 'n_events_kept': len(x), 'af_profiles': []}
+
+    monkeypatch.setattr(ag_builder, 'load_unmixed', load)
+    gate = {'gate_name': 'g', 'gate_type': '1dsep', 'gate_marker_x': 'default', 'gate_marker_y': None,
+            'parent_gate': None, 'parent_popul': 'root', 'algorithm': 'mixture', 'gate_param': {},
+            'populations': {'g+': {'label': 'g+', 'region': 'above'}}, 'stats_parent': {},
+            'origin_gate': None}
+
+    def make(**kwargs):
+        transforms = {c: _transform(.9 if c == 'tuned' else .5) for c in CHANNELS}
+        return ag_builder._TrainingWorker('', ['1', '2'], None, [gate], CHANNELS, transforms, 0, 0, 1,
+                                          **kwargs)
+    return make
+
+
+def test_training_sets_the_widths_nobody_has_set(worker):
+    untouched, w = worker(), worker(auto_transform=True)
+    assert untouched._execute()['widths'] == {}
+    out = w._execute()
+    assert list(out['widths']) == ['default'] and out['widths_skipped'] == ['bright']
+    width = out['widths']['default']['logicle_w']
+    assert .5 < width < 2.25 and w._transforms['default'].logicle_w == width
+    assert w._transforms['tuned'].logicle_w == .9
+    cut = next(iter(out['boundaries']['g'].values()))['threshold_x']
+    raw = w._transforms['default'].xform.inverse(np.array([cut]))[0]
+    assert 1500 < raw < 6000
+
+
+def test_the_model_takes_the_widths_of_its_first_training(page, worker):
+    page._on_marker_gates_requested([{'gate_name': 'g'}], [], True, 'human')
+    assert page.state.auto_transform
+    transforms = {c: _transform(.5) for c in CHANNELS}
+    train = SimpleNamespace(state=page.state, tf=SimpleNamespace(objects=transforms),
+                            _fingerprint=lambda _s, with_gates=True: 'new',
+                            transforms_changed=SimpleNamespace(emit=lambda: None))
+    page.state.gate_definitions = []
+    payload = worker(auto_transform=True)._execute()
+    ag_builder.TrainTab._take_widths(train, payload)
+    assert transforms['default'].logicle_w == payload['widths']['default']['logicle_w']
+    assert page.state.transforms_custom and not page.state.auto_transform
+    text = ag_builder.TrainTab._widths_text(payload)
+    assert 'set 1 axes' in text and 'bright' in text
+
+
+def test_transforms_changed_by_hand_are_not_set_again(page):
+    page.state.transforms_custom = True
+    page._on_marker_gates_requested([{'gate_name': 'g'}], [], True, 'human')
+    assert not page.state.auto_transform
