@@ -363,6 +363,15 @@ biology.
 <li><b>Tissue</b> leaves out cells that live only in another tissue. With
 <i>Blood</i>, for example, no monocyte cluster is called Microglia or
 Kupffer cell. <i>Any</i> compares with every cell type of the species.</li>
+<li><b>Score by</b> chooses what is compared. <i>Definitions</i> uses only
+which markers each cell type should and should not have. <i>Definitions +
+expression</i> also compares the percentage of positive cells in the cluster,
+marker by marker, with the percentage expected of each cell type, measured
+by CITE-seq, AbSeq and flow cytometry. The markers that define a cell type
+count double. In comparisons with hand-gated and model-gated human cells it
+more often found the right lineage (T, B, NK, myeloid), and was about as
+often right about the exact subset. It cannot help for cell types that are
+not in the expression table, such as neutrophils and macrophages.</li>
 <li>If the panel lacks the markers that tell two cell types apart, the
 suggestion cannot tell them apart either.</li>
 <li>Uncorrected autofluorescence, unmixing errors and under-clustering

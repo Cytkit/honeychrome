@@ -13264,6 +13264,20 @@ class ClusterAnnotationTab(QWidget):
             "sample cannot (cut on the anchor's cells, which include negatives)."
         )
         reference_row.addWidget(self.anchor_combo)
+        reference_row.addWidget(QLabel("Score by:"))
+        self.scoring_combo = block_wheel(QComboBox())
+        self.scoring_combo.addItem("Definitions", drc_cluster_id.SCORING_DEFINITIONS)
+        self.scoring_combo.addItem("Definitions + expression", drc_cluster_id.SCORING_EXPRESSION)
+        self.scoring_combo.setToolTip(
+            "How Suggested Type is chosen.\n"
+            "Definitions: the markers each cell type should and should not have.\n"
+            "Definitions + expression: also compares the percentage of positive\n"
+            "cells in the cluster with the percentage expected of each cell type,\n"
+            "measured by CITE-seq, AbSeq and flow cytometry.\n"
+            "Has no effect on MEM Label."
+        )
+        reference_row.addWidget(self.scoring_combo)
+
         reference_row.addStretch()
         table_layout.addLayout(reference_row)
 
@@ -14592,7 +14606,9 @@ class ClusterAnnotationTab(QWidget):
         species = self.species_combo.itemText(max(i, 0))
         tissue = (details.get('tissue') if details else self.tissue_combo.currentData()) or ''
         text = self.tissue_combo.itemText(self.tissue_combo.findData(tissue)) if tissue else ''
-        return f"{species} cell types" + (f" ({text.lower()})" if text else '')
+        by_expression = details.get('scoring') == drc_cluster_id.SCORING_EXPRESSION
+        return (f"{species} cell types" + (f" ({text.lower()})" if text else '')
+                + (", scored by definitions and expression" if by_expression else ''))
 
     def _compute_cluster_id_suggestions(self):
         """
@@ -14681,6 +14697,7 @@ class ClusterAnnotationTab(QWidget):
         species = self.species_combo.currentData()
         tissue = self.tissue_combo.currentData() or None
         mem_reference = self.mem_reference_combo.currentData()
+        scoring = self.scoring_combo.currentData()
         anchor, anchor_note = drc_cluster_id.resolve_run_anchor(
             self.controller, cl_run, self.anchor_combo.currentData() or '')
 
@@ -14731,6 +14748,7 @@ class ClusterAnnotationTab(QWidget):
                         live_mode=live_mode,
                         anchor=anchor,
                         mem_reference=mem_reference,
+                        scoring=scoring,
                     )
                     self_.finished.emit(True, '', result)
                 except Exception as exc:
@@ -16053,6 +16071,9 @@ class PluginWidget(QWidget):
                         s.setValue('cluster_id_species', cat.species_combo.currentData() or 'human')
                     if hasattr(cat, 'tissue_combo'):
                         s.setValue('cluster_id_tissue', cat.tissue_combo.currentData() or '')
+                    if hasattr(cat, 'scoring_combo'):
+                        s.setValue('cluster_id_scoring', cat.scoring_combo.currentData()
+                                   or drc_cluster_id.SCORING_DEFINITIONS)
                     if hasattr(cat, 'mem_reference_combo'):
                         s.setValue('cluster_id_mem_reference',
                                    cat.mem_reference_combo.currentData()
@@ -16502,6 +16523,7 @@ class PluginWidget(QWidget):
                 s, 'annotation_channels_checked')
             self._pending_cluster_id_species = s.value('cluster_id_species', 'human')
             self._pending_cluster_id_tissue = s.value('cluster_id_tissue', '')
+            self._pending_cluster_id_scoring = s.value('cluster_id_scoring', drc_cluster_id.SCORING_DEFINITIONS)
             self._pending_cluster_id_mem_reference = s.value(
                 'cluster_id_mem_reference', drc_cluster_id.MEM_REFERENCE_CLUSTERS)
             self._pending_cluster_id_anchor = s.value('cluster_id_anchor', '')
@@ -17119,6 +17141,10 @@ class PluginWidget(QWidget):
             idx = cat.tissue_combo.findData(getattr(self, '_pending_cluster_id_tissue', '') or '')
             if idx >= 0:
                 cat.tissue_combo.setCurrentIndex(idx)
+        if hasattr(cat, 'scoring_combo'):
+            idx = cat.scoring_combo.findData(getattr(self, '_pending_cluster_id_scoring', None))
+            if idx >= 0:
+                cat.scoring_combo.setCurrentIndex(idx)
         if hasattr(cat, 'mem_reference_combo'):
             idx = cat.mem_reference_combo.findData(getattr(
                 self, '_pending_cluster_id_mem_reference', drc_cluster_id.MEM_REFERENCE_CLUSTERS))

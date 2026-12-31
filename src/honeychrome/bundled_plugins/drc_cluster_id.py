@@ -14,7 +14,10 @@ Two independent scoring mechanisms feed the Cluster Annotation tab's
      statistic of the cluster's own data; safe to auto-adopt.
   2. Cell-type scoring -- score_cell_types(), using the marker-signature
      score published for ScType (Ianevski, Giri and Aittokallio 2022,
-     Nat Commun 13:1246) against drc_cell_type_database.csv.
+     Nat Commun 13:1246) against drc_cell_type_database.csv, or, with
+     SCORING_EXPRESSION, the agreement of each cluster's percentages of
+     positive cells with those expected of each cell type
+     (drc_expected_expression).
 
 Both score the run's clustering channels plus every other channel with an
 Antigen, viability dyes excepted (scoring_channels): every stained marker
@@ -71,6 +74,7 @@ from honeychrome.controller_components import cell_type_panel
 
 import ag_core
 from ag_cell_types import ANY_TISSUE, offered_in, tissue_of_notes
+import drc_expected_expression
 import drc_pipeline
 import drc_run_align
 import drc_run_archive
@@ -81,6 +85,11 @@ log = get_logger(__name__)
 # What MEM compares each cluster with.
 MEM_REFERENCE_ANCHOR = 'anchor'
 MEM_REFERENCE_CLUSTERS = 'clusters'
+
+# How the suggested cell type is scored: by the definitions' signs alone, or
+# by these and the expected percentages of positive cells.
+SCORING_DEFINITIONS = 'definitions'
+SCORING_EXPRESSION = 'expression'
 
 # The pooled reference population is capped at ANCHOR_MAX_EVENTS events.
 # Each training sample contributes a seeded subsample of about twice its
@@ -1392,6 +1401,7 @@ def load_cell_type_database(path: Path | str | None = None) -> list[dict]:
                 'positive': pos,
                 'negative': neg,
                 'tissue': tissue_of_notes(r.get('notes')),
+                'gate_parent': (r.get('gate_parent') or '').strip(),
             })
     log.info("loaded cell-type database: %d entries from %s", len(rows), path)
     if path == Path(__file__).parent / 'drc_cell_type_database.csv':
@@ -1656,7 +1666,8 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
                                     downsample_seed: int = 42,
                                     live_mode: str = drc_run_align.JOIN_NONE,
                                     anchor: str | None = None,
-                                    mem_reference: str = MEM_REFERENCE_CLUSTERS):
+                                    mem_reference: str = MEM_REFERENCE_CLUSTERS,
+                                    scoring: str = SCORING_DEFINITIONS):
     """
     One-call pipeline for the Cluster Annotation tab's controls.
 
@@ -1687,6 +1698,11 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
 
     min_score, pos_evidence_floor: forwarded to score_cell_types -- see
     its docstring.
+
+    scoring: SCORING_DEFINITIONS scores cell types with score_cell_types,
+    SCORING_EXPRESSION with
+    drc_expected_expression.score_expected_expression, which returns the
+    same columns and does not use min_score or pos_evidence_floor.
 
     af_state: unmixing snapshot (drc_pipeline.snapshot_af_state) taken on
     the main thread. Pass it when calling from a background worker thread.
@@ -1738,7 +1754,8 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
                            the shared-marker prefix was computed,
                            'n_reference_events': events in the pooled
                            reference, 'shared_markers': the prefix terms,
-                           e.g. ['CD3+', 'CD19-']}
+                           e.g. ['CD3+', 'CD19-'], 'scoring': the scoring
+                           used}
     """
     log_stage(log, "CLUSTER ID SUGGESTIONS")
     n_samples = len(cl_run.get('training_sample_ids', [])) or 1
@@ -1825,9 +1842,17 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
     if progress_callback is not None:
         progress_callback(2 * n_samples + 4)
 
-    cell_type_df = score_cell_types(thresholded, channel_marker_map, cell_type_db,
-                                     min_score=min_score,
-                                     pos_evidence_floor=pos_evidence_floor)
+    if scoring == SCORING_EXPRESSION:
+        otsu_thresholds = calculate_channel_thresholds(
+            controller, state, pooled, channels, unstained_thresholds={}, reference=reference)
+        fractions = drc_expected_expression.cluster_positive_fractions(
+            pooled, drc_expected_expression.positivity_thresholds(pooled, unstained_thresholds, otsu_thresholds))
+        cell_type_df = drc_expected_expression.score_expected_expression(
+            fractions, channel_marker_map, cell_type_db, species)
+    else:
+        cell_type_df = score_cell_types(thresholded, channel_marker_map, cell_type_db,
+                                         min_score=min_score,
+                                         pos_evidence_floor=pos_evidence_floor)
     if progress_callback is not None:
         progress_callback(2 * n_samples + 5)
 
@@ -1838,5 +1863,6 @@ def compute_cluster_id_suggestions(controller, state, cl_run: dict, channels: li
         'mem_reference': MEM_REFERENCE_ANCHOR if mem_against_anchor else MEM_REFERENCE_CLUSTERS,
         'n_reference_events': 0 if reference is None else int(len(reference['labels'])),
         'shared_markers': shared_terms,
+        'scoring': scoring,
     }
     return mem_labels, mem_scores, cell_type_df, unmatched_markers, details
