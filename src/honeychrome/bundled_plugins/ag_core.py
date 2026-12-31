@@ -1014,11 +1014,11 @@ def _name_counts(names: dict) -> dict[str, int]:
 
 def gate_population_names(gate_defs: list[dict]) -> dict:
     """population_display_names for every population of *gate_defs*, keyed
-    by population_key."""
+    by population_key; those of replicate gates are included."""
     return population_display_names(
         (population_key(g['gate_name'], pop), g['gate_name'],
          (info or {}).get('label') or pop, _gate_place(g))
-        for g in gate_defs for pop, info in (g.get('populations') or {}).items())
+        for g in effective_gate_defs(gate_defs) for pop, info in (g.get('populations') or {}).items())
 
 
 def transform_columns(unmixed: np.ndarray, channels: list[str], transforms: dict) -> np.ndarray:
@@ -2273,6 +2273,15 @@ def effective_gate_def(gate_def: dict, by_name: dict[str, dict]) -> dict:
         merged[key] = gate_def.get(key)
     merged['replicate_of'] = origin.get('gate_name')
     return merged
+
+
+def effective_gate_defs(gate_defs: list[dict]) -> list[dict]:
+    """The gates in their order, each replicate gate with its origin's type,
+    axes and populations (effective_gate_def). A replicate gate stores no
+    populations of its own, so anything that lists populations starts from
+    these."""
+    by_name = gates_by_name(gate_defs)
+    return [effective_gate_def(g, by_name) for g in gate_defs]
 
 
 def steps_with_view(gate_def: dict) -> bool:

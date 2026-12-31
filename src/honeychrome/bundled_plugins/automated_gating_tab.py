@@ -62,6 +62,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field, fields as dataclass_fields
 from datetime import datetime
+from html import escape
 from pathlib import Path
 
 import numpy as np
@@ -1764,7 +1765,7 @@ class RunTab(QWidget):
     def _populate_views(self):
         """Fill the population tree (when the model changed) and draw the
         selected population's gates."""
-        gates = self.state.gate_defs()
+        gates = ag_core.effective_gate_defs(self.state.gate_defs())
         key = (id(self.state.applied_model), len(gates))
         if key != self._tree_for:
             import ag_review
@@ -1781,7 +1782,7 @@ class RunTab(QWidget):
             self.pop_tree.set_filter(None)
             return
         labels = {}
-        for g in self.state.gate_defs():
+        for g in ag_core.effective_gate_defs(self.state.gate_defs()):
             for pop, info in (g.get('populations') or {}).items():
                 labels[(g['gate_name'], pop)] = f"{g['gate_name']} {(info or {}).get('label', pop)}"
         self.pop_tree.set_filter({k for k, lbl in labels.items() if text_matches(text, lbl)})
@@ -2460,6 +2461,7 @@ class ResultsTab(QWidget):
         # Populations page: the background gathering of the shown
         # population, and pooled group panels kept for the current results.
         self._pop_worker: _CallWorker | None = None
+        self._pop_outdated = False
         self._pop_cache: dict = {}
         self._pop_cache_lock = threading.Lock()
         self._popout_workers: list = []
@@ -5176,7 +5178,7 @@ class ResultsTab(QWidget):
             'The populations. A star marks those with a significant difference. Click one to see its gates and '
             'its values in each group.')
         self.pop_list.currentItemChanged.connect(lambda cur, _prev: self._draw_population(cur))
-        ll.addWidget(self.pop_list)
+        ll.addWidget(self.pop_list, stretch=1)
         self.lbl_pop_count = QLabel("")
         self.lbl_pop_count.setStyleSheet("color: #555; font-style: italic;")
         ll.addWidget(self.lbl_pop_count)
@@ -5273,6 +5275,13 @@ class ResultsTab(QWidget):
                     f"marker medians ({', '.join(dict.fromkeys(names))})")
         return hits
 
+    def _other_tests_text(self, pop_key: str, data: dict) -> str:
+        """The line under a population's p-value naming the tests that make
+        it significant besides the one shown; '' when there are none."""
+        shown = 'counts' if data['value_label'] == 'Events' else 'frequency'
+        tests = [t for t in (self._significant_populations() or {}).get(pop_key, []) if t != shown]
+        return f"<br>★ Significant: {escape(', '.join(tests))}" if tests else ''
+
     def _populate_population_list(self):
         current = self.pop_list.currentItem().data(Qt.UserRole) if self.pop_list.currentItem() else None
         if self.pop_filter.mode() != self.state.pop_filter:
@@ -5291,9 +5300,10 @@ class ResultsTab(QWidget):
                       if self._trend_mode() else "Significant: ")
         self.pop_list.blockSignals(True)
         self.pop_list.clear()
-        labels = _population_labels(self.state.gate_defs())
+        gate_defs = ag_core.effective_gate_defs(self.state.gate_defs())
+        labels = _population_labels(gate_defs)
         n_all = 0
-        for g in ag_core.ordered_gate_defs(self.state.gate_defs()):
+        for g in ag_core.ordered_gate_defs(gate_defs):
             for pop in (g.get('populations') or {}):
                 key = ag_core.population_key(g['gate_name'], pop)
                 n_all += 1
@@ -5524,10 +5534,12 @@ class ResultsTab(QWidget):
 
     def _request_population(self, pop_key: str):
         """Gather the shown population's data in the background, then draw it
-        (_on_population_data). While a request runs, a newer selection waits
-        for it to finish."""
+        (_on_population_data). While a request runs, a newer one (another
+        population, comparison or statistics run) waits for it to finish."""
         if self._pop_worker is not None:
+            self._pop_outdated = True
             return
+        self._pop_outdated = False
         request = self._population_request()
         self.lbl_pop_title.setText("<i>Pooling the groups' events</i>")
         worker = _CallWorker(lambda k=pop_key, r=request: self._population_data(k, r),
@@ -5539,8 +5551,8 @@ class ResultsTab(QWidget):
 
     def _on_population_data(self, ok: bool, error: str, data, pop_key: str):
         self._pop_worker = None
-        if self._shown_population != pop_key:
-            # Another population was selected meanwhile.
+        if self._pop_outdated or self._shown_population != pop_key:
+            # Another population was selected, or the results changed, meanwhile.
             _clear_layout(self.pop_view)
             if self._shown_population is not None:
                 self._request_population(self._shown_population)
@@ -5561,7 +5573,8 @@ class ResultsTab(QWidget):
         if data is None:
             title_label.setText("")
             return
-        title_label.setText(f"<b>{data['title']}</b><br>{data['p_text']}")
+        title_label.setText(f"<b>{data['title']}</b><br>{data['p_text']}"
+                            + self._other_tests_text(pop_key, data))
         st = self.state
         if not data['groups']:
             note = QLabel("Assign samples to groups on the Groups page to compare them.")
