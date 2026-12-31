@@ -769,7 +769,7 @@ Import/Setup page.</li>
 <h4>What the file holds</h4>
 <p>A <b>.agmodel</b> file holds the gate hierarchy, the trained boundaries,
 the scale of every channel (Transforms page), the training samples with
-their event counts and autofluorescence assignments, time-QC details, and
+their event counts and autofluorescence assignments, time QC details, and
 each gate's Fixed or Recalculate mode with the drift settings (Run
 page).</p>
 ''' + _GLOSSARY
@@ -832,7 +832,7 @@ data.</li>
 <li>Validation samples are gated too, whether or not <b>Gate</b> is
 ticked.</li>
 <li>Each sample is unmixed with its own autofluorescence profiles,
-restricted to its time-QC keep-mask when present, and gated through the
+restricted to its Time gate once time QC has been run, and gated through the
 whole hierarchy using every event.</li>
 <li><b>Pause</b> stops at the next gate and keeps every sample gated so far
 (the sample being gated is dropped). <b>Run Gating</b> then offers to

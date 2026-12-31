@@ -17,7 +17,7 @@ and three apply it, after Train:
               with a drift check against the stored boundary); pick samples
               and gate them in a background worker. Each sample is unmixed
               with its own autofluorescence profile assignment and
-              restricted to its time-QC keep-mask when present. Only counts,
+              restricted to its Time gate once time QC has been run. Only counts,
               parent counts, per-population marker medians and a display
               subsample (events and population memberships) are kept per
               sample; the gated views show one population's gates pooled
@@ -602,12 +602,18 @@ _PERSISTED_FIELDS = (
 
 
 def unmixing_digest(controller) -> str:
-    """Digest of what decides every sample's unmixed values (transfer matrix,
+    """Digest of what decides every sample's unmixed events (transfer matrix,
     spillover, AF assignments and spectra, the AutoSpectral tab's method and
-    spectral corrections). Main thread only."""
+    spectral corrections, and the Time gates once time QC has been run). Main
+    thread only."""
+    from honeychrome.controller_components import time_qc
     from honeychrome.controller_components.sample_loader import unmixing_signature
     keys = list((controller.experiment.samples.get('all_samples') or {}).keys())
-    payload = json.dumps(ag_core.to_jsonable(unmixing_signature(controller, keys)), sort_keys=True, default=str)
+    inputs = unmixing_signature(controller, keys)
+    time_gates = time_qc.signature(controller, keys)
+    if time_gates:
+        inputs['time_gates'] = time_gates
+    payload = json.dumps(ag_core.to_jsonable(inputs), sort_keys=True, default=str)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
@@ -878,7 +884,7 @@ class _GatingWorker(QThread):
     """Gate each sample with the applied model, off the main thread.
 
     Receives only values snapshotted on the main thread. For each sample:
-    load and unmix it with its own AF assignment (and time-QC keep-mask),
+    load and unmix it with its own AF assignment (and Time gate),
     transform, run the gate hierarchy, and emit sample_done(key, payload)
     with the compact summary, load counts and a display record (see
     ag_results.pack_display), which is also saved in *display_dir* with the
@@ -1508,7 +1514,8 @@ class RunTab(QWidget):
                 changed = False
             if changed:
                 lines.append("The unmixing has changed since these results were gated (AutoSpectral tab, "
-                             "AF profiles or spectral process): gate the samples again to update them.")
+                             "AF profiles or spectral process), or the Time gates have: gate the samples "
+                             "again to update them.")
         training = ((st.applied_model or {}).get('af') or {}).get('sample_af_profiles') or {}
         if training:
             seen = {tuple(v or []) for v in training.values()}

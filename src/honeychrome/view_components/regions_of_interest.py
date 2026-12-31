@@ -378,7 +378,7 @@ class ContextMenuRangeRegion(pg.LinearRegionItem):
 class RangeROI(pg.ROI):
     sigRangeChanged = Signal(float, float)  # min_x, max_x
 
-    def __init__(self, x1, x2, gate_name, gating, mode, vb, label_offset=None):
+    def __init__(self, x1, x2, gate_name, gating, mode, vb, label_offset=None, excluded_ranges=()):
         pen = pg.mkPen('g', width=3)
         handle_size = roi_handle_size
         super().__init__((0,0), pen=pen, removable=True)
@@ -390,6 +390,12 @@ class RangeROI(pg.ROI):
         self.v2.sigPositionChangeFinished.connect(self._line_moved)
         self.region = ContextMenuRangeRegion(values=(x1, x2))
         self.vb = vb
+        # stretches inside the range that the gate leaves out, shaded red
+        self.excluded = [pg.LinearRegionItem(values=r, movable=False, brush=pg.mkBrush(220, 50, 47, 90),
+                                             pen=pg.mkPen(220, 50, 47, 160)) for r in excluded_ranges]
+        for item in self.excluded:
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.vb.addItem(item)
         self.vb.addItem(self.region)
         self.vb.addItem(self.v1)
         self.vb.addItem(self.v2)
@@ -434,6 +440,8 @@ class RangeROI(pg.ROI):
 
     def request_remove(self, delete_gate=True):
         """Emit sigRemoveRequested (same as built-in ROI behavior)."""
+        for item in self.excluded:
+            self.vb.removeItem(item)
         self.vb.removeItem(self.region)
         self.vb.removeItem(self.v1)
         self.vb.removeItem(self.v2)

@@ -23,7 +23,7 @@ Builds the gating model that the Automated Gating plugin
 transforms, and their persistence; the plugin widget adds the first four
 before its Run, Results and Enrichment pages and Export after them. Samples are unmixed with their own
 autofluorescence profile assignments, exactly as the main window does, and
-time-QC keep-masks are applied when that module is installed. Gate
+without the events outside their Time gates once time QC has been run. Gate
 calculation and application live in ``ag_core.py``.
 
 Not a ``*_tab.py`` file, so plugin_loaders.py does not load it as a tab.
@@ -2981,6 +2981,12 @@ def time_qc_available() -> bool:
     return True
 
 
+def time_qc_active(controller) -> bool:
+    """True once time QC has set Time gates in this experiment."""
+    from honeychrome.controller_components import time_qc
+    return time_qc.is_active(controller)
+
+
 class ModelImportPanel(QWidget):
     """Page of the Import/Setup tab for loading a saved model (``.agmodel``).
 
@@ -3216,9 +3222,10 @@ class ModelImportPanel(QWidget):
     def _show_messages(self):
         msgs = list(self._read_warnings)
         qc = self.model.get('qc') or {}
-        if qc.get('enabled') and not time_qc_available():
-            msgs.append("The model was trained on time-QC-filtered events, but time QC is "
-                        "not available in this installation; samples are gated unfiltered.")
+        if qc.get('enabled') and not time_qc_active(self.controller):
+            msgs.append("The model was trained on samples cleaned with time QC, which has not been run on "
+                        "this experiment. Run it from the toolbar of the Unmixed Data tab to clean these "
+                        "samples too.")
         self.lbl_messages.setText("<br>".join(msgs))
 
 
@@ -5302,7 +5309,7 @@ class _TrainingWorker(QThread):
 
     Each sample contributes a seeded random subsample of at most
     ``events_per_sample`` events (0 = all), unmixed with its own AF
-    assignment and restricted to its time-QC keep-mask when present. The
+    assignment and restricted to its Time gate once time QC has been run. The
     pooled events are transformed and passed to ag_core.train_boundaries.
 
     Emits finished(ok, error, payload); payload holds the boundaries, the
@@ -5989,9 +5996,12 @@ class TrainTab(QWidget):
 
     def _fingerprint(self, selected: list[str], with_gates: bool = True) -> str:
         """What a training run's result depends on: samples, events per
-        sample, seed, the transforms and, with *with_gates*, the gate
-        definitions."""
-        payload = {'samples': list(selected), 'events': int(self.state.events_per_sample),
+        sample, seed, the transforms, the samples' Time gates once time QC
+        has been run and, with *with_gates*, the gate definitions."""
+        from honeychrome.controller_components import time_qc
+        time_gates = time_qc.signature(self.controller, selected)
+        samples = [[key, time_gates[key]] if key in time_gates else key for key in selected]
+        payload = {'samples': samples, 'events': int(self.state.events_per_sample),
                    'seed': TRAINING_SEED,
                    'transforms': {ch: {k: v for k, v in p.items() if k != 'limits'}
                                   for ch, p in self.tf.params().items()}}
@@ -6984,6 +6994,7 @@ class ReviewTab(QWidget):
         self._raw = None
         self._data_t = None
         self._loaded_keys = None
+        self._loaded_time_gates = {}
         self._loaded_dir = None
         self._wanted_keys = None
         self._sample_keys: list = []
@@ -7398,7 +7409,9 @@ class ReviewTab(QWidget):
             self._raw = self._data_t = self._result = self._loaded_keys = None
             self._gated = set()
             self._loaded_dir = experiment_dir
-        if keys == self._loaded_keys and self._raw is not None:
+        from honeychrome.controller_components import time_qc
+        time_gates = time_qc.signature(self.controller, keys)
+        if keys == self._loaded_keys and time_gates == self._loaded_time_gates and self._raw is not None:
             if self._data_signature != self._transform_signature():
                 self._transform_events()
             self._regate()
@@ -7423,12 +7436,12 @@ class ReviewTab(QWidget):
         worker = _ReviewWorker(self.controller.experiment_dir, keys, snap, per_sample,
                                channels=_experiment_channels(self.controller),
                                transforms=dict(self.tf.objects), parent=self)
-        worker.finished.connect(lambda ok, msg, data, k=keys, sig=signature:
-                                self._on_loaded(ok, msg, data, k, sig))
+        worker.finished.connect(lambda ok, msg, data, k=keys, sig=signature, gates=time_gates:
+                                self._on_loaded(ok, msg, data, k, sig, gates))
         self._worker = worker
         worker.start()
 
-    def _on_loaded(self, ok, message, data, keys, signature=None):
+    def _on_loaded(self, ok, message, data, keys, signature=None, time_gates=None):
         """The review events arrived: keep them, with the loader's transformed
         copy when the transforms have not changed since the load started."""
         self._worker = None
@@ -7438,6 +7451,7 @@ class ReviewTab(QWidget):
         raw, data_t = data
         self._raw = raw
         self._loaded_keys = tuple(keys)
+        self._loaded_time_gates = time_gates or {}
         if data_t is not None and signature is not None \
                 and signature == self._transform_signature():
             self._data_t = data_t

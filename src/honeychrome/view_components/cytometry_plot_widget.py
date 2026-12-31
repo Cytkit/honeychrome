@@ -711,7 +711,12 @@ class CytometryPlotWidget(QFrame):
 
         elif gate.gate_type == 'RectangleGate' and len(gate.dimensions) == 1:  # i.e. range gate
             dim_x = gate.dimensions[0]
-            roi = RangeROI(dim_x.min, dim_x.max, gate_name, self.gating, self.mode, self.vb, label_offset=label_offset)
+            # an open end is drawn at the end of the axis
+            axis_min, axis_max = self.transformations[self.plot['channel_x']].limits
+            x1 = axis_min if dim_x.min is None else dim_x.min
+            x2 = axis_max if dim_x.max is None else dim_x.max
+            roi = RangeROI(x1, x2, gate_name, self.gating, self.mode, self.vb, label_offset=label_offset,
+                           excluded_ranges=getattr(gate, 'excluded_ranges', ()))
             roi.sigRangeChanged.connect(lambda *args, r=roi: self.update_range(r))
 
         elif gate.gate_type == 'EllipsoidGate':
@@ -958,6 +963,14 @@ class CytometryPlotWidget(QFrame):
         gate = self._effective_gate(roi.label.gate_name)
         if gate is None:
             return
+        # an end that was open and still sits at the end of the axis stays open, so
+        # that a longer sample is not cut at the length of this one
+        previous = gate.dimensions[0]
+        axis_min, axis_max = self.transformations[self.plot['channel_x']].limits
+        if previous.min is None and min(x1, x2) <= axis_min:
+            dim_x.min = None
+        if previous.max is None and max(x1, x2) >= axis_max:
+            dim_x.max = None
         gate.dimensions = [dim_x]
 
         if self.bus is not None:

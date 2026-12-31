@@ -1277,6 +1277,30 @@ def define_ellipse_gate(pos, size, angle, channel_x, channel_y, transformations)
     return dim_x, dim_y, coordinates, covariance_matrix, distance_square
 
 
+def _exact_window(gate):
+    """(low, high, excluded ranges) of a range gate that lists the stretches it
+    leaves out (``excluded_ranges``); None for any other gate."""
+    excluded = getattr(gate, 'excluded_ranges', None)
+    if excluded is None or gate.gate_type != 'RectangleGate' or len(gate.dimensions) != 1:
+        return None
+    dimension = gate.dimensions[0]
+    return dimension.min, dimension.max, tuple(excluded)
+
+
+def _in_window(values: np.ndarray, window: tuple) -> np.ndarray:
+    """Which *values* lie in low <= value < high and outside every excluded
+    start <= value < end. A limit of None is open."""
+    low, high, excluded = window
+    inside = np.ones(len(values), dtype=np.bool_)
+    if low is not None:
+        inside &= values >= low
+    if high is not None:
+        inside &= values < high
+    for start, end in excluded:
+        inside &= ~((values >= start) & (values < end))
+    return inside
+
+
 def gate_lookup_tables(gate, gate_name: str, transformations: dict) -> dict:
     """
     Rasterise one gate's boundary onto the bin grid of its channels'
@@ -1290,6 +1314,12 @@ def gate_lookup_tables(gate, gate_name: str, transformations: dict) -> dict:
     ``gate`` is the effective gate to rasterise (a sample's custom gate or
     the template); ``transformations`` maps channel names to Honeychrome
     ``Transform`` objects.
+
+    A gate on one channel also has the entry ``(name, 'window')``: None, or
+    for a gate that lists the stretches it leaves out its exact limits, which
+    ``apply_gates_in_place`` then uses instead of the table. The bins of a
+    short acquisition's Time axis are about a second wide, coarser than the
+    stretches time QC leaves out.
     """
     import honeychrome.settings as hc_settings
 
@@ -1337,7 +1367,10 @@ def gate_lookup_tables(gate, gate_name: str, transformations: dict) -> dict:
     results = temp_gating_strategy.gate_sample(mask_as_fksample, verbose=True)
     if gate.gate_type == 'QuadrantGate':
         return {name: results.get_gate_membership(name) for name in gate.quadrants.keys()}
-    return {gate_name: results.get_gate_membership(gate_name)}
+    tables = {gate_name: results.get_gate_membership(gate_name)}
+    if len(channels) == 1:
+        tables[(gate_name, 'window')] = _exact_window(gate)
+    return tables
 
 
 def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
@@ -1434,11 +1467,15 @@ def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
                     if gate_id[0] not in lookup_tables:
                         gate_membership.pop(gate_id[0], None)
                         continue
-                    table = lookup_tables[gate_id[0]]
-                    idx = indices_data_digitized_flattened
-                    if idx.size and (idx.max() >= len(table) or idx.min() < 0):
-                        idx = np.clip(idx, 0, len(table) - 1)
-                    mask = table[idx]
+                    window = lookup_tables.get((gate_id[0], 'window')) if len(channels) == 1 else None
+                    if window is not None:
+                        mask = _in_window(x, window)
+                    else:
+                        table = lookup_tables[gate_id[0]]
+                        idx = indices_data_digitized_flattened
+                        if idx.size and (idx.max() >= len(table) or idx.min() < 0):
+                            idx = np.clip(idx, 0, len(table) - 1)
+                        mask = table[idx]
                     gate_membership[gate_id[0]] = mask * gate_membership[parent_id[0]]
 
     # return gate_membership

@@ -70,6 +70,8 @@ class EventBus(QObject):
     updateSourceChildGates = Signal(str, str)
     updateChildGateLabelOffset = Signal(str, tuple)
     changedGatingHierarchy = Signal(str, str)
+    gatesAndPlotsReplaced = Signal(str) # a scope's gates and plots were rearranged: rebuild its plot grid and gating tree
+    showTimeQC = Signal() # open the Time QC window
     axisTransformed = Signal(str)
     axesReset = Signal(list)
     histsStatsRecalculated = Signal(str, list)

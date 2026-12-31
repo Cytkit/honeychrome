@@ -36,6 +36,12 @@ class CytometryToolbar(QToolBar):
         self.addAction(self.action_polygon_gate)
         self.addAction(self.action_ellipse_gate)
         self.addAction(self.action_quadrant_gates)
+        self.addSeparator()
+        self.action_time_qc = QAction(icon('wave-sine'), "Time QC", self)
+        self.action_time_qc.setToolTip('Find clogs, bubbles and other disturbances in each sample, set its Time gate '
+                                       'to leave them out, and follow the instrument over the run.')
+        self.action_time_qc.triggered.connect(lambda: self.bus.showTimeQC.emit())
+        self.addAction(self.action_time_qc)
 
         grid_widget = self.parent()
         self.action_add_plot.triggered.connect(grid_widget.show_new_plot_widget)

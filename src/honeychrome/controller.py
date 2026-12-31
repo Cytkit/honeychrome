@@ -67,6 +67,7 @@ from honeychrome.controller_components.autospectral_functions import (
 from honeychrome.settings import af_index_channel
 from honeychrome.controller_components import af_posterior, experiment_paths, unmix_method
 from honeychrome.controller_components.job_gate import JobGate
+from honeychrome.controller_components import time_qc
 from honeychrome.controller_components.sample_loader import AFState
 
 base_directory = Path.home() / experiments_folder
@@ -786,7 +787,11 @@ class Controller(QObject):
         scope_overrides = self.custom_sample_gates.setdefault(scope, {})
         scope_overrides.setdefault(sample_id, {})[gate_name] = deepcopy(custom_gate)
         for path in members:
-            scope_overrides.setdefault(path, {})[gate_name] = deepcopy(custom_gate)
+            gate = deepcopy(custom_gate)
+            # stretches left out by time QC belong to one acquisition: each sample keeps its own
+            if hasattr(gate, 'excluded_ranges'):
+                gate.excluded_ranges = getattr(scope_overrides.get(path, {}).get(gate_name), 'excluded_ranges', ())
+            scope_overrides.setdefault(path, {})[gate_name] = gate
         if self.bus is not None:
             self.bus.changedGatingHierarchy.emit(scope, gate_name)
             self.bus.statusMessage.emit(
@@ -2646,6 +2651,8 @@ class Controller(QObject):
                 # keep the existing unmixed gating strategy where its channels still exist
                 if previous_unmixed is not None:
                     self._carry_over_unmixed_cytometry(previous_unmixed)
+                else:
+                    time_qc.copy_raw_time_gates(self)
         elif not (spectral_model and spectral_model_valid):
             unmixed_settings = settings_default['unmixed'].copy()
             self.experiment.settings['unmixed'].update(unmixed_settings)

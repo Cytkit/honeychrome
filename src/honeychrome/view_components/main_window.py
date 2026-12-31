@@ -519,6 +519,8 @@ class MainWindow(QMainWindow):
         self.bus.statusMessage.connect(self.status_message)
         self.bus.sampleBrowserVisibilityRequested.connect(self._set_sample_browser_visible)
         self.bus.showAutoSpectralPage.connect(self._show_autospectral_page)
+        self.time_qc_window = None
+        self.bus.showTimeQC.connect(self._show_time_qc)
 
         # widgets visibility state
         self._restore_visibility_state()
@@ -641,6 +643,16 @@ class MainWindow(QMainWindow):
         if index >= 0:
             self.tabs.setCurrentIndex(index)
 
+    @Slot()
+    def _show_time_qc(self):
+        """Open the Time QC window, or bring it to the front."""
+        if self.time_qc_window is None:
+            from honeychrome.view_components.time_qc_window import TimeQCWindow
+            self.time_qc_window = TimeQCWindow(self.bus, self.controller, parent=self)
+        self.time_qc_window.show()
+        self.time_qc_window.raise_()
+        self.time_qc_window.activateWindow()
+
     @Slot(bool)
     def set_focus_mode(self, on: bool):
         """Turn focus mode on or off for the tab on screen (focus_mode)."""
@@ -718,6 +730,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.save_state()
+        self.bus.showTimeQC.disconnect(self._show_time_qc)
+        if self.time_qc_window is not None:
+            self.time_qc_window.shutdown()
+            self.time_qc_window.hide()
 
         # Flush every plugin's own persisted state before tearing down.
         for plugin in getattr(self, 'tab_plugins', {}).values():

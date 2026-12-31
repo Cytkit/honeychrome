@@ -164,6 +164,7 @@ class View(QObject):
         # change spectral model, unmix!, change fine tuning matrix
         self.bus.spectralModelUpdated.connect(self.controller.refresh_spectral_process)
         self.bus.spectralProcessRefreshed.connect(lambda : self.init_plot_grids_and_gating_trees('unmixed'))
+        self.bus.gatesAndPlotsReplaced.connect(self.init_plot_grids_and_gating_trees)
         self.bus.channelLabelsChanged.connect(self.refresh_channel_labels)
         self.bus.requestUpdateProcessHists.connect(self.controller.reinitialise_data_for_process_plots)
 

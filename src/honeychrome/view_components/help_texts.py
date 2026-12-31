@@ -306,6 +306,19 @@ unmixed_data_help_text = '''
 <p>Select a sample in the sample panel to see it here. This is where to gate and analyse your samples. It needs a spectral model: set one up in the Spectral Process tab first.</p>
 ''' + plots_and_gates_help_text
 
+time_qc_help_text = '''
+<h3>Time QC finds the parts of each acquisition where the flow was disturbed, and leaves them out.</h3>
+<p>A clog, an air bubble or a surge changes how many events pass per second, or how bright they look. Those events do not represent the sample. Time QC cuts each acquisition into short time slices and compares them. In a steady acquisition every slice looks alike; slices that differ from the rest by much more than the usual wobble are left out.</p>
+<ul>
+<li>The result is the sample's own <b>Time gate</b>, the first gate below root in both Raw Data and Unmixed Data. Bad stretches in the middle of the acquisition are shaded red on the Time plot. Percentages, statistics and the analysis tabs then use only the events inside the gate.</li>
+<li>A sample without disturbances keeps the shared Time gate, which keeps every event. A sample with its own gate shows it in orange. Drag it to change it, or right-click it to revert to the shared one.</li>
+<li>If you copy a sample's Time gate to its group, only the start and end are copied. The bad stretches belong to that one acquisition.</li>
+<li>Single-stain controls are left alone unless you include them, because their events decide the spectra.</li>
+<li>A sample needs about 3,000 events to be checked. A lasting change, such as a new flow rate setting part way through, is not removed.</li>
+</ul>
+<p><b>Run</b> and <b>Plate</b> show how the instrument did over the whole run. A flow rate that falls from sample to sample points to a clog building up. A median signal that drifts points to the lasers, the fluidics or the staining time. A row, column or corner that stands out points to the plate or the sampler. The start time and the well come from the FCS files; plots that need them say so when they are missing.</p>
+'''
+
 sample_panel_help_text = '''
 <h3>The sample panel lists the samples of the experiment.</h3>
 <ul>
