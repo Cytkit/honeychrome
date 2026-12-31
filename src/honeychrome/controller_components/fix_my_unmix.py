@@ -100,7 +100,7 @@ Phase one
     hypernegative weight, the proportion check and the co-expression gate;
     with ``fitted_boundaries`` (on) the per-event positive and negative
     boundaries as well.
-    With ``tandem_majority`` (a share; 0 is off) a tandem's coefficient
+    With ``tandem_majority`` (a share, 0.75; 0 is off) a tandem's coefficient
     into its parent is read from the tandem's own cells alone. A tandem
     that has broken down emits its parent's light in proportion to its
     own, and the single-stain control cannot show by how much the sample's
@@ -126,13 +126,13 @@ Phase one
     row in; and ``smooth_fix`` adopts the tandem's parent-fraction row
     whole in the round that accepts it, the line being read from most of
     the tandem's cells and not from a noisy re-measurement.
-    ``tandem_majority_below`` (a slope; 0 is off) keeps a settled tandem
+    ``tandem_majority_below`` (a slope, 0.003; 0 is off) keeps a settled tandem
     open to one more correction: a later line that runs below zero in the
     parent by at least this slope is taken. Cells cannot hold less than
     none of the parent, so such a line says that the control still has
     more breakdown than the sample's cells. It shows on the brightest
     cells, where a fraction of a percent of the tandem's light is many
-    times the noise. With ``tandem_majority_whole`` the rows of tandems
+    times the noise. With ``tandem_majority_whole`` (on) the rows of tandems
     whose line was taken are not shrunk toward their control
     (``row_shrink_trust``), the control being what the line corrects.
     With ``proportion_check`` a measured lean loses its trust when the
@@ -554,7 +554,7 @@ class FixSettings:
     floor and a rise from there, in the place of a step up at the least
     number of events a row or a source is corrected with.
 
-    ``row_shrink_trust`` is 5 (0: off). With it the damped rounds of
+    ``row_shrink_trust`` is 16 (0: off). With it the damped rounds of
     ``smooth_fix`` hold a row at its start spectrum plus a trust times the
     correction the rounds have averaged, the trust being read from the
     rounds themselves. Every round that moves a row measures it on its own
@@ -713,11 +713,11 @@ class FixSettings:
     tandem_candidate: bool = True           # a tandem row: the parent-fraction row when the others fail
     tandem_min_coefficient: float = 0.01    # ... with a tandem -> parent coefficient of at least this
     tandem_parent_free: bool = True         # phase one: a tandem's coefficient into its parent is outside the plausibility bounds
-    tandem_majority: float = 0.0            # 0: off; else a tandem's coefficient into its parent is the line this share of its cells lie on
+    tandem_majority: float = 0.75           # 0: off; else a tandem's coefficient into its parent is the line this share of its cells lie on
     tandem_majority_width: float = 0.05     # ... with their parent over tandem ratio no wider than this about the line (its SD)
     tandem_majority_clear: float = 2.0      # ... and the line at least this many of those SDs from zero
-    tandem_majority_below: float = 0.0      # 0: off; else a taken tandem's later line below zero by this slope is taken too
-    tandem_majority_whole: bool = False     # a tandem whose line was taken is not shrunk toward its control
+    tandem_majority_below: float = 0.003    # 0: off; else a taken tandem's later line below zero by this slope is taken too
+    tandem_majority_whole: bool = True      # a tandem whose line was taken is not shrunk toward its control
     tandem_majority_parent_first: bool = False  # a tandem whose line was taken: the parent-fraction row before the others
     step: float = 1.0
     intercept: bool = True
@@ -759,7 +759,7 @@ class FixSettings:
     source_event_trust: float = 0.0         # 0: off; else k of the same trust as a source's weight in phase one
     row_event_count: str = 'own'            # the n of row_event_trust: 'own' events of phase two, or 'clear' positives
     event_trust_floor: float = 0.0          # events taken off n before either trust: none at the floor, rising from it
-    row_shrink_trust: float = 5.0           # 0: off; else rows shrink to the start by the rounds' disagreement times this
+    row_shrink_trust: float = 16.0          # 0: off; else rows shrink to the start by the rounds' disagreement times this
     eligibility_ramp: bool = True           # a pair's coverage, rise and span tests are ramps about their cuts
     eligibility_low: float = 0.5            # eligibility_ramp: no trust at this multiple of a cut
     eligibility_high: float = 2.0           # eligibility_ramp: full trust from this multiple
