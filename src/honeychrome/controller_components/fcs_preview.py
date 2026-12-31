@@ -8,8 +8,11 @@ from pathlib import Path
 from flowio import FlowData
 import numpy as np
 
+from honeychrome.controller_components.fcs_time import clock_correction
+
 PREVIEW_SEED = 42
 _BLOCK_ROWS = 16384
+_corrections = {}   # (path, size, time modified): fcs_time.ClockCorrection or None
 _BYTE_ORDER_PREFIX = {
     '1,2,3,4': '<', '1,2,3,4,5,6,7,8': '<',
     '4,3,2,1': '>', '8,7,6,5,4,3,2,1': '>',
@@ -67,18 +70,22 @@ def load_fcs_preview(path, max_events, col_order=None, metadata=None, seed=PREVI
     return PreviewSample(path, meta, events, labels), events
 
 
-def read_fcs_rows(path, rows, col_order=None, metadata=None):
-    """Raw events at the sorted row positions *rows*, as a float64 array.
+def _scale(values, file_column, meta):
+    """FlowIO's gain, log and time scaling of one channel, in place."""
+    channel = meta.channels[file_column + 1]
+    if file_column == meta.time_index:
+        values *= float(meta.text.get('timestep', '1').strip() or '1')
+    decades, log_zero = channel['pne']
+    if decades > 0:
+        values[:] = 10 ** (decades * values / channel['pnr']) * log_zero
+    gain = channel['png']
+    if gain not in (0, 1):
+        values /= gain
 
-    Reads only the pages of the DATA segment holding those rows. Values
-    carry the same gain, log and time scaling as FlowIO's as_array(), with
-    NaN replaced by 0. Only list-mode float32/float64 files are supported;
-    anything else raises ValueError so the caller can fall back to a full
-    load. A channel of *col_order* missing from the file also raises
-    ValueError.
-    """
-    path = Path(path)
-    meta = metadata if metadata is not None else read_preview_metadata(path)
+
+def _data_layout(path, meta):
+    """(dtype, byte offset) of the DATA segment; ValueError for a file that
+    cannot be read row by row."""
     text = meta.text
     kind = text.get('datatype', '').upper()
     if text.get('mode', 'L').upper() != 'L' or kind not in ('F', 'D'):
@@ -95,6 +102,52 @@ def read_fcs_rows(path, rows, col_order=None, metadata=None):
     row_bytes = meta.channel_count * dtype.itemsize
     if offset <= 0 or path.stat().st_size < offset + meta.event_count * row_bytes:
         raise ValueError('Invalid offset or truncated FCS DATA segment.')
+    return dtype, offset
+
+
+def file_clock_correction(path, metadata=None):
+    """fcs_time.clock_correction of a file. The whole Time channel has to be
+    read for it, so it is remembered until the file changes."""
+    path = Path(path)
+    stat = path.stat()
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key in _corrections:
+        return _corrections[key]
+    meta = metadata if metadata is not None else read_preview_metadata(path)
+    try:
+        dtype, offset = _data_layout(path, meta)
+    except ValueError:
+        from honeychrome.controller_components.functions import sample_from_fcs
+        correction = sample_from_fcs(path).clock_correction
+    else:
+        correction = None
+        if meta.time_index is not None and meta.event_count:
+            data = np.memmap(path, dtype=dtype, mode='r', offset=offset,
+                             shape=(meta.event_count, meta.channel_count))
+            try:
+                time = np.array(data[:, meta.time_index], dtype=np.float64)
+            finally:
+                del data
+            _scale(time, meta.time_index, meta)
+            correction = clock_correction(time)
+    _corrections[key] = correction
+    return correction
+
+
+def read_fcs_rows(path, rows, col_order=None, metadata=None):
+    """Raw events at the sorted row positions *rows*, as a float64 array.
+
+    Reads only the pages of the DATA segment holding those rows. Values
+    carry the same gain, log and time scaling as FlowIO's as_array(), with
+    NaN replaced by 0 and the clock running on where it restarts within the
+    file (fcs_time). Only list-mode float32/float64 files are supported;
+    anything else raises ValueError so the caller can fall back to a full
+    load. A channel of *col_order* missing from the file also raises
+    ValueError.
+    """
+    path = Path(path)
+    meta = metadata if metadata is not None else read_preview_metadata(path)
+    dtype, offset = _data_layout(path, meta)
 
     labels = meta.pnn_labels if col_order is None else list(col_order)
     columns = [meta.pnn_labels.index(name) for name in labels]
@@ -114,15 +167,11 @@ def read_fcs_rows(path, rows, col_order=None, metadata=None):
         del data
 
     for output_column, file_column in enumerate(columns):
-        channel = meta.channels[file_column + 1]
         values = events[:, output_column]
+        _scale(values, file_column, meta)
         if file_column == meta.time_index:
-            values *= float(text.get('timestep', '1').strip() or '1')
-        decades, log_zero = channel['pne']
-        if decades > 0:
-            values[:] = 10 ** (decades * values / channel['pnr']) * log_zero
-        gain = channel['png']
-        if gain not in (0, 1):
-            values /= gain
+            correction = file_clock_correction(path, meta)
+            if correction is not None:
+                values[:] = correction.apply(values, indices)
     np.nan_to_num(events, copy=False, nan=0.0, posinf=np.inf, neginf=-np.inf)
     return events

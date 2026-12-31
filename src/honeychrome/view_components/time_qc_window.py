@@ -317,7 +317,7 @@ class TimeQCWindow(QDialog):
         lines = [f'Checked {len(results)} sample{"" if len(results) == 1 else "s"}; '
                  f'{len(cleaned) or "none"} had disturbances'
                  + (' and their Time gates now leave them out.' if self._set_gates and cleaned else '.')]
-        unset = [r for r in results.values() if not r.summary['checked'] or r.summary['time_restarts']]
+        unset = [r for r in results.values() if not r.summary['checked']]
         if unset:
             lines.append(f'{len(unset)} could not be cleaned: see the Notes.')
         if failed:

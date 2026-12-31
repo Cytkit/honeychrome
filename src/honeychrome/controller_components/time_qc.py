@@ -32,10 +32,12 @@ The method in detail:
    are left out too.
 
 This is a translation of ``qc.time`` in the AutoGating R package, with the
-same defaults; the allowance for the clock's tick is added here, for files
-whose Time channel is coarse (10 ms on some instruments). The approach follows the published descriptions of PeacoQC
+same defaults. The approach follows the published descriptions of PeacoQC
 (Emmaneel et al., Cytometry A 2022) and flowAI (Monaco et al., Bioinformatics
 2016), in a simpler form.
+
+An acquisition that was stopped and resumed is checked, and gated, on a clock
+that runs on across the interruptions (fcs_time).
 
 The result is an ordinary Time gate directly below root, in the raw and the
 unmixed hierarchy. The shared (template) gate keeps every event. A sample with
@@ -100,7 +102,8 @@ class TimeQCResult:
                     fraction_rate, fraction_consecutive; a slice can be
                     flagged by more than one), n_bins, events_per_bin,
                     flagged (more than ``flag_removed`` was removed),
-                    time_restarts, duration, events_per_second (median over
+                    interruptions (times the acquisition was stopped and
+                    resumed), duration, events_per_second (median over
                     slices), rate_variation (robust coefficient of variation
                     of the events per second), and message.
     bins          : {column: array}, one value per slice (BIN_COLUMNS).
@@ -203,25 +206,25 @@ def _signal_check(values: np.ndarray, first: np.ndarray, counts: np.ndarray, set
 
 
 def _rate_check(time: np.ndarray, first: np.ndarray, last: np.ndarray, settings: dict) -> tuple:
-    """(flagged, events per unit time, slices whose duration is not positive)."""
+    """(flagged, events per unit of Time or NaN where the slice has no duration)."""
     duration = np.append(time[first[1:]], time[-1]) - time[first]
     events = np.append(np.diff(first), last[-1] - first[-1])
-    restart = ~np.isfinite(duration) | (duration <= 0)
+    timed = np.isfinite(duration) & (duration > 0)
     rate = np.full(len(first), np.nan)
-    rate[~restart] = events[~restart] / duration[~restart]
-    if restart.all():
-        return np.zeros(len(first), dtype=bool), rate, restart
+    rate[timed] = events[timed] / duration[timed]
+    if not timed.any():
+        return np.zeros(len(first), dtype=bool), rate
     at = np.arange(len(first))
-    log_rate = np.interp(at, at[~restart], np.log(rate[~restart]))
+    log_rate = np.interp(at, at[timed], np.log(rate[timed]))
     window = min(int(settings['rate_window']), len(first))
     window -= window % 2 == 0
     # The clock's tick limits how well a slice's duration is known: a difference that
     # two ticks explain is not a change in flow.
     steps = np.diff(time)
     tick = float(steps[steps > 0].min())
-    floor = float(np.log1p(2 * tick / np.median(duration[~restart])))
-    flagged = _outlying(log_rate - running_median(log_rate, window), settings['mad'], floor) & ~restart
-    return flagged, rate, restart
+    floor = float(np.log1p(2 * tick / np.median(duration[timed])))
+    flagged = _outlying(log_rate - running_median(log_rate, window), settings['mad'], floor) & timed
+    return flagged, rate
 
 
 def _short_gaps(flagged: np.ndarray, shortest: int) -> np.ndarray:
@@ -253,7 +256,7 @@ def time_qc(channel_blocks, time: np.ndarray, settings: dict | None = None) -> T
     summary = {
         'n_events': n, 'n_removed': 0, 'fraction_removed': 0.0, 'fraction_signal': 0.0,
         'fraction_rate': 0.0, 'fraction_consecutive': 0.0, 'n_bins': n_bins, 'events_per_bin': per_bin,
-        'flagged': False, 'checked': False, 'time_restarts': False,
+        'flagged': False, 'checked': False, 'interruptions': 0,
         'duration': float(time.max() - time.min()) if n else 0.0,
         'events_per_second': float('nan'), 'rate_variation': float('nan'), 'message': '',
     }
@@ -277,7 +280,7 @@ def time_qc(channel_blocks, time: np.ndarray, settings: dict | None = None) -> T
                 shift_channel[larger] = name
                 medians[name] = median
 
-    rate_flag, rate, restart = _rate_check(time, first, last, settings)
+    rate_flag, rate = _rate_check(time, first, last, settings)
     consecutive = _short_gaps(signal | rate_flag, int(settings['consecutive_bins']))
     removed = signal | rate_flag | consecutive
 
@@ -286,9 +289,6 @@ def time_qc(channel_blocks, time: np.ndarray, settings: dict | None = None) -> T
         return TimeQCResult(summary)
 
     known = rate[np.isfinite(rate)]
-    backwards = float(np.max(np.maximum.accumulate(time) - time))
-    typical = float(np.median(per_bin / known)) if len(known) else 0.0
-    restarts = bool(restart.any() or backwards > typical)
 
     def share(flags):
         return float(counts[flags].sum() / n)
@@ -296,13 +296,11 @@ def time_qc(channel_blocks, time: np.ndarray, settings: dict | None = None) -> T
     summary.update({
         'n_removed': int(counts[removed].sum()), 'fraction_removed': share(removed),
         'fraction_signal': share(signal), 'fraction_rate': share(rate_flag),
-        'fraction_consecutive': share(consecutive), 'checked': True, 'time_restarts': restarts,
+        'fraction_consecutive': share(consecutive), 'checked': True,
         'flagged': bool(share(removed) > settings['flag_removed']),
         'events_per_second': float(np.median(known)) if len(known) else float('nan'),
         'rate_variation': _mad(known) / float(np.median(known)) if len(known) else float('nan'),
     })
-    if restarts:
-        summary['message'] = 'Time restarts within the file, so no Time gate can be set'
     bins = {
         'first': first, 'last': last, 'start': time[first], 'end': np.append(time[first[1:]], np.inf),
         'rate': rate, 'shift': shift, 'signal_flag': signal, 'rate_flag': rate_flag,
@@ -330,11 +328,21 @@ def _read_columns(path, channels: list) -> np.ndarray:
 
 def check_file(path, channels: list, time_channel: str, settings: dict | None = None) -> TimeQCResult:
     """Time QC of every event in one FCS file."""
+    from honeychrome.controller_components.fcs_preview import file_clock_correction
+
     time = _read_columns(path, [time_channel])[:, 0]
     width = max(1, _MAX_BLOCK_VALUES // max(len(time), 1))
     blocks = ((channels[i:i + width], _read_columns(path, channels[i:i + width]))
               for i in range(0, len(channels), width))
-    return time_qc(blocks, time, settings)
+    result = time_qc(blocks, time, settings)
+    correction = file_clock_correction(path)
+    if correction is not None:
+        count = correction.interruptions()
+        result.summary['interruptions'] = count
+        if count:
+            note = f'Stopped and resumed {"once" if count == 1 else f"{count} times"}'
+            result.summary['message'] = '; '.join(filter(None, [result.summary['message'], note]))
+    return result
 
 
 def time_channel_name(experiment) -> str | None:
@@ -489,7 +497,7 @@ def apply_results(controller, results: dict) -> dict:
         name, added = ensure_time_gate(gating, plots, transformations, channel)
         open_template = _keeps_everything(gating.get_gate(name))
         for key, result in results.items():
-            if not result.summary['checked'] or result.summary['time_restarts']:
+            if not result.summary['checked']:
                 continue
             own = result.summary['n_removed'] or not open_template
             gate = sample_time_gate(result, name, transformations, channel) if own else None

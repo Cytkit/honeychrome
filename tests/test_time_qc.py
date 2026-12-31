@@ -224,14 +224,23 @@ def test_applying_to_the_group_keeps_each_samples_own_stretches(controller):
     assert controller.custom_sample_gates['raw'][DISTURBED][GATE].excluded_ranges
 
 
-def test_a_file_whose_time_restarts_gets_no_gate(tmp_path):
-    controller = synthetic.make_experiment(tmp_path, {'Raw/joined.fcs': dict(seed=1, clog=(0.4, 0.44))})
+def test_a_stopped_and_resumed_acquisition_is_gated_on_one_running_clock(tmp_path):
+    joined = 'Raw/joined.fcs'
+    controller = synthetic.make_experiment(tmp_path, {joined: dict(seed=1, clog=(0.4, 0.44))})
+    path = controller.experiment_dir / joined
+    whole = _run(controller, [joined])[joined].keep()
     events = acquisition(seed=1, clog=(0.4, 0.44))
-    events[20000:, 0] -= events[20000, 0]
-    synthetic.write_sample(controller.experiment_dir / 'Raw/joined.fcs', events)
-    results = _run(controller, ['Raw/joined.fcs'])
-    assert results['Raw/joined.fcs'].summary['time_restarts']
-    assert not controller.custom_sample_gates['raw']
+    for start in (9000, 20000):
+        events[start:, 0] -= events[start, 0]
+    synthetic.write_sample(path, events)
+    result = _run(controller, [joined])[joined]
+    assert result.summary['interruptions'] == 2
+    assert result.summary['message'] == 'Stopped and resumed 2 times'
+    np.testing.assert_array_equal(result.keep(), whole)
+    controller.load_sample(joined)
+    in_gate = SampleGating.from_controller(controller, 'raw').memberships(
+        joined, controller.raw_event_data[:, :3], RAW_PNN[:3], [GATE])[GATE]
+    np.testing.assert_array_equal(in_gate, whole)
 
 
 def test_excluded_ranges_in_gatingml():

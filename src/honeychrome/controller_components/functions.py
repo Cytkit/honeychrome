@@ -9,6 +9,7 @@ from queue import Empty
 from time import perf_counter, sleep
 from functools import wraps
 from pathlib import Path
+from honeychrome.controller_components.fcs_time import clock_correction
 from honeychrome.controller_components.transform import Transform
 from honeychrome.settings import linear_a, logicle_w, logicle_m, logicle_a, log_m
 from honeychrome.settings import (
@@ -97,6 +98,8 @@ def _load_fcs_with_repaired_delimiter(path):
 
 
 def sample_from_fcs(path, bus=None):
+    """The file as a FlowKit Sample. Its clock runs on where it restarts within
+    the file (fcs_time); the correction is kept as ``clock_correction``."""
     try:
         if bus:
             bus.statusMessage.emit(f'Loading sample {path}...')
@@ -139,6 +142,12 @@ def sample_from_fcs(path, bus=None):
         sample = _load_fcs_with_repaired_delimiter(path)
 
     _blank_na_keywords(sample.get_metadata(), path)
+    sample.clock_correction = None
+    if sample.time_index is not None and sample.event_count:
+        time = sample._raw_events[:, sample.time_index]
+        sample.clock_correction = clock_correction(time)
+        if sample.clock_correction is not None:
+            time[:] = sample.clock_correction.apply(time)
     return sample
 
 
