@@ -291,18 +291,19 @@ plots_and_gates_help_text = '''
 <li>Right-click an <b>axis</b> for a linear, log or logicle scale. Drag the top of an axis to change its range. On a logicle axis, drag near the bottom to change the width of the linear region around zero, for example when a negative population is squashed or split in two.</li>
 <li>In Unmixed Data, double-click a logicle <b>axis</b>, or right-click its title and choose <i>Auto</i>, to set the width of the linear region from the negative cells. The width comes from the viable single cells of up to six fully stained samples together, never from unstained samples, single-stain controls or beads. Draw the viability gate first: without one the Singlets or Cells gate is used, or all events, and dead cells and debris can make the scale too wide. The message afterwards names the population used. Right-click a plot and choose <i>Auto-transform All Channels</i> to do this for every logicle channel. The scales are shared by the whole experiment, and gates keep their place on the plot while the cells move, so check the gates on those channels afterwards. <i>Undo Auto-transform</i> puts the previous scales back, and <i>Reset Axes</i> the default ones.</li>
 <li>Double-click a plot to open it in a large window of its own.</li>
-<li>Right-click a plot to fit or reset its axes, delete its gates, export it or copy it.</li>
+<li>Right-click a plot to fit or reset its axes, copy, paste or delete its gates, export it or copy it as an image.</li>
 </ul>
 <h4>Gates</h4>
 <ul>
 <li>Select a 2D plot to draw a rectangle, polygon, ellipse or quadrant gate, or a 1D histogram to draw a range gate.</li>
 <li>Drag a gate to move it, or its corners to change its shape. On a polygon, click a highlighted line to add a corner and right-click a highlighted corner to remove it.</li>
 <li>Drag the label to move it and double-click it to rename the gate.</li>
-<li>Right-click a gate to plot its population, delete it, or customise it for this sample.</li>
+<li>Right-click a gate to plot its population, copy it, delete it, or customise it for this sample.</li>
+<li><b>Copy and paste gates:</b> right-click a gate, on a plot or in the gating hierarchy, and choose <i>Copy</i>, alone or with all gates below it. Then right-click a plot, or a population in the hierarchy, and choose <i>Paste</i>. The copies go below the population that the plot shows, or the one you clicked. Ctrl/Cmd + C copies the gates of the selected plot, or the selected gate in the hierarchy, each with the gates below, and Ctrl/Cmd + V pastes. Pasted gates keep their channels, so a gate that does not fit the axes of the plot gets a plot of its own. A copy whose name is in use is named after its new population, and editing it does not change the original.</li>
 <li>All samples share the same gates, so a change applies to every sample unless you customise the gate for one of them.</li>
 </ul>
 <h4>Gating hierarchy</h4>
-<p>The table beside the plots lists the gates with their statistics for the selected sample. Show or hide it with the button in the toolbar. Right-click it to copy the statistics.</p>
+<p>The table beside the plots lists the gates with their statistics for the selected sample. Show or hide it with the button in the toolbar. Right-click it to copy the statistics, or to copy and paste gates.</p>
 '''
 
 raw_data_help_text = '''

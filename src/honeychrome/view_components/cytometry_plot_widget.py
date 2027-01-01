@@ -13,6 +13,7 @@ from networkx import NetworkXError
 
 from honeychrome.controller_components.functions import define_quad_gates, define_range_gate, define_ellipse_gate, define_rectangle_gate, define_polygon_gate, get_set_or_initialise_label_offset, rename_label_offset, gate_channels
 from honeychrome.controller_components.transform import transforms_menu_items
+from honeychrome.controller_components.gate_clipboard import COPY_PASTE_MODES, quadrant_signs
 from honeychrome.controller_components.per_sample_gating_functions import displayed_gate_name
 import honeychrome.settings as settings
 from honeychrome.controller_components.cytometer_whitelist import get_detector_laser_map, LASER_LABEL_COLORS
@@ -20,7 +21,8 @@ from honeychrome.controller_components.cytometer_whitelist import get_detector_l
 import warnings
 
 from honeychrome.view_components.cytometry_plot_components import InteractiveLabel, NoPanViewBox, ZoomAxis, TransparentGraphicsLayoutWidget
-from honeychrome.view_components.regions_of_interest import RangeROI, EllipseROI, RectangleROI, QuadROI, PolygonROI, PolygonROIConstructor
+from honeychrome.view_components.regions_of_interest import RangeROI, EllipseROI, RectangleROI, QuadROI, PolygonROI, PolygonROIConstructor, \
+    add_paste_action
 import logging
 logger = logging.getLogger(__name__)
 
@@ -578,9 +580,27 @@ class CytometryPlotWidget(QFrame):
             undo.setEnabled(any(tr.width_before_auto is not None for tr in self.transformations.values()))
         menu.addAction("Reset Axes", self.reset_axes_transforms)
         menu.addAction("Delete Child Gates", self.remove_gate_and_roi) # remove all child gates
+        if self.bus is not None and self.mode in COPY_PASTE_MODES:
+            menu.addSeparator()
+            copy_gates = menu.addAction("Copy all gates on this plot, with the gates below them", self.copy_gates)
+            copy_gates.setEnabled(bool(self.plot['child_gates']))
+            paste_gates = add_paste_action(menu, self.bus, self.mode, self.data_for_cytometry_plots,
+                                           self.plot['source_gate'], self.n_in_plot_sequence)
+            paste_gates.triggered.connect(self.select_plot_on_parent_grid)
+            menu.addSeparator()
         menu.addAction("Export Image", self.export_image)
         menu.addAction("Copy to Clipboard", lambda : copy_widget_to_clipboard(self))
         menu.exec(ev.screenPos().toPoint())
+
+    def copy_gates(self):
+        """Copy every gate drawn on this plot, with the gates below them."""
+        self.bus.copyGatesRequested.emit(self.mode, list(self.plot['child_gates']), True)
+
+    def paste_gates(self):
+        """Paste the copied gates into the population this plot shows."""
+        self.bus.pasteGatesRequested.emit(self.mode, self.plot['source_gate'], self.n_in_plot_sequence)
+        # a plot added for the pasted gates is selected when it appears
+        self.select_plot_on_parent_grid()
 
     def export_image(self):
         base_directory = Path.home() / settings.experiments_folder
@@ -1042,6 +1062,10 @@ class CytometryPlotWidget(QFrame):
         gate = self._effective_gate(roi.gate_name)
         if gate is None:
             return
+        # the quadrants keep their names, which a pasted gate has of its own
+        names = {quadrant_signs(q): q.id for q in gate.quadrants.values()}
+        for quadrant in quadrants:
+            quadrant.id = names.get(quadrant_signs(quadrant), quadrant.id)
         gate.quadrants = {q.id: q for q in quadrants}
         gate.dimensions = quad_divs
 

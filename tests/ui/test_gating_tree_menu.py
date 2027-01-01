@@ -43,6 +43,7 @@ def tree(qtbot, gating, monkeypatch):
     monkeypatch.setattr(ghw, 'QMenu', _RecordingMenu)
     widget = GatingHierarchyWidget(bus=EventBus(), mode='raw')
     qtbot.addWidget(widget)
+    widget.data_for_cytometry_plots = {'gating': gating}
     widget.model.set_dict(gating.get_gate_hierarchy(output='dict'), {})
     widget.tree_view.expandAll()
     widget.resize(400, 400)

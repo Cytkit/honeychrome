@@ -76,6 +76,8 @@ class EventBus(QObject):
     autoAxesUndoRequested = Signal()
     histsStatsRecalculated = Signal(str, list)
     updateRois = Signal(str, int)
+    copyGatesRequested = Signal(str, list, bool)   # (mode, gate names, whether to copy the gates below them too)
+    pasteGatesRequested = Signal(str, str, int)    # (mode, population to paste into, plot pasted on or -1)
     refreshCustomRois = Signal(str)
 
     ### per-sample custom gates (one shared template, per-sample gate overrides)

@@ -58,6 +58,7 @@ from honeychrome.view_components.main_window import MainWindow
 from honeychrome.controller_components.functions import add_recent_file
 from honeychrome.settings import experiments_folder, file_extension
 from honeychrome.view_components.new_file_dialog import NewFileDialog
+from honeychrome.controller_components.gate_clipboard import GateCopyPaste
 from honeychrome import __version__
 
 import pyqtgraph as pg
@@ -157,6 +158,9 @@ class View(QObject):
         self.bus.autoAxesUndoRequested.connect(self.controller.auto_axes.undo)
         self.bus.modeChangeRequested.connect(self.controller.auto_axes.on_mode_change)
         self.bus.updateChildGateLabelOffset.connect(self.controller.update_child_gate_label_offset)
+
+        # copy and paste of gates, from the plots and the gating hierarchies
+        self.gate_copy_paste = GateCopyPaste(self.controller, self.bus, parent=self)
 
         # per-sample custom gates (customise / revert / adopt a single gate)
         self.bus.customiseGateRequested.connect(self.controller.customise_gate)

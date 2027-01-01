@@ -7,7 +7,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QTreeView, QWidget, QV
                                QMessageBox, QDialog)
 from PySide6.QtCore import Qt, QAbstractItemModel, QModelIndex, Slot, QMimeData
 
-from honeychrome.view_components.regions_of_interest import LabelEditDialog, rename_gate_in_experiment
+from honeychrome.controller_components.gate_clipboard import COPY_PASTE_MODES
+from honeychrome.view_components.regions_of_interest import LabelEditDialog, add_copy_paste_actions, rename_gate_in_experiment
 from honeychrome.view_components.help_notes import set_column_help
 
 import logging
@@ -283,7 +284,8 @@ class GatingHierarchyWidget(QWidget):
         self.tree_view.setWhatsThis(
             'The gates, each under its parent, with their statistics for the selected sample. Double-click a name'
             ' to rename the gate. Right-click for more, such as copying the statistics or customising a gate for '
-            'this sample. Ctrl/Cmd + C copies the whole table.')
+            'this sample. Ctrl/Cmd + C copies the selected gate with the gates below it, and Ctrl/Cmd + V pastes '
+            'them into the selected population. Ctrl/Cmd + C also puts the whole table on the clipboard as text.')
         self.model = DictTreeModel()
         self.tree_view.setModel(self.model)
         set_column_help(self.tree_view, {
@@ -351,8 +353,34 @@ class GatingHierarchyWidget(QWidget):
         if obj == self.tree_view and event.type() == event.Type.KeyPress:
             if event.matches(QKeySequence.Copy):
                 self.model.copy_hierarchy(None)
+                if self.mode in COPY_PASTE_MODES:
+                    self.copy_selected_gate()
                 return True  # Event handled
+            if event.matches(QKeySequence.Paste) and self.mode in COPY_PASTE_MODES:
+                self.paste_into_selected_gate()
+                return True
         return super().eventFilter(obj, event)
+
+    def _selected_item(self):
+        """The TreeItem of the selected row, or None."""
+        rows = self.tree_view.selectionModel().selectedRows()
+        return rows[0].internalPointer() if rows else None
+
+    def copy_selected_gate(self):
+        """Copy the selected gate and every gate below it, for pasting."""
+        item = self._selected_item()
+        if self.bus is not None and item is not None and item.name != 'root' and item.gate_type != 'Quadrant':
+            self.bus.copyGatesRequested.emit(self.mode, [item.name], True)
+
+    def paste_into_selected_gate(self):
+        """Paste the copied gates into the selected population."""
+        if self.bus is None:
+            return
+        item = self._selected_item()
+        if item is None:
+            self.bus.statusMessage.emit('Select the population to paste into first.')
+        else:
+            self.bus.pasteGatesRequested.emit(self.mode, item.name, -1)
 
     def set_toolbar(self, toolbar):
         self.toolbar = toolbar
@@ -381,6 +409,8 @@ class GatingHierarchyWidget(QWidget):
             menu = QMenu(self)
             copy_action = menu.addAction(f"Copy hierarchy statistics from {item_name} downwards")
             copy_action.triggered.connect(lambda : self.model.copy_hierarchy(index))
+            if self.bus is not None and item_name:
+                add_copy_paste_actions(menu, self.bus, self.mode, self.data_for_cytometry_plots, item_name)
 
             # Per-sample custom gates: customise this gate for the current sample,
             # or (if already customised) revert to / adopt as the shared template /
@@ -428,7 +458,8 @@ class GatingHierarchyWidget(QWidget):
         #
         # # Show the menu at cursor position
 
-        menu.exec(self.tree_view.viewport().mapToGlobal(position))
+        if index.isValid():
+            menu.exec(self.tree_view.viewport().mapToGlobal(position))
 
     def on_double_clicked(self, index):
         """Double-click a gate's name to rename it, as on the plots. Root and

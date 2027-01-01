@@ -10,6 +10,9 @@ import logging
 
 from honeychrome.settings import label_offset_default, roi_handle_size
 from honeychrome.controller_components.functions import rename_label_offset
+from honeychrome.controller_components.gate_clipboard import (
+    CLIPBOARD_KEY, COPY_PASTE_MODES, can_paste, has_gates_below, is_quadrant,
+)
 from honeychrome.controller_components.per_sample_gating_functions import displayed_gate_name
 
 logger = logging.getLogger(__name__)
@@ -228,6 +231,49 @@ def rename_gate_in_experiment(gating, data_for_cytometry_plots, bus, mode, old_n
         bus.updateSourceChildGates.emit(mode, new_name)
         bus.changedGatingHierarchy.emit(mode, new_name)
 
+
+def add_copy_paste_actions(menu, bus, mode, data_for_cytometry_plots, gate_name):
+    """Append the actions that copy ``gate_name`` and paste the copied gates
+    into its population, and return what was added. Shared by the gates on the
+    plots and the gating hierarchy tree. The root and single quadrants can only
+    be pasted into."""
+    if mode not in COPY_PASTE_MODES:
+        return []
+    data = data_for_cytometry_plots
+    gating = data['gating']
+    added = [menu.addSeparator()]
+    if gate_name != 'root' and not is_quadrant(gating, gate_name):
+        added.append(menu.addAction(
+            f"Copy '{gate_name}'", lambda: bus.copyGatesRequested.emit(mode, [gate_name], False)))
+        if has_gates_below(gating, gate_name):
+            added.append(menu.addAction(
+                f"Copy '{gate_name}' and all gates below it",
+                lambda: bus.copyGatesRequested.emit(mode, [gate_name], True)))
+    added.append(add_paste_action(menu, bus, mode, data, gate_name))
+    return added
+
+
+def add_paste_action(menu, bus, mode, data_for_cytometry_plots, target, plot_index=-1):
+    """Append the action that pastes the copied gates into population
+    ``target``, greyed out when there is nothing to paste or it cannot go
+    there."""
+    clipboard = data_for_cytometry_plots.get(CLIPBOARD_KEY)
+    action = menu.addAction(f"Paste {clipboard.label if clipboard else 'gates'} into '{target}'",
+                            lambda: bus.pasteGatesRequested.emit(mode, target, plot_index))
+    action.setEnabled(can_paste(data_for_cytometry_plots['gating'], clipboard, target))
+    return action
+
+
+def _build_copy_paste_actions(menu, label):
+    """The copy and paste actions for the gate that ``label`` belongs to."""
+    bus = getattr(label, 'bus', None)
+    gate_name = getattr(label, 'gate_name', None)
+    if bus is None or not gate_name or gate_name == 'root':
+        return []
+    plot_data = label.parent_roi.vb.parent().data_for_cytometry_plots
+    return add_copy_paste_actions(menu, bus, label.mode, plot_data, gate_name)
+
+
 def _build_custom_gate_actions(menu, label):
     """Append the per-sample custom gate actions to ``menu``, mirroring the
     gating hierarchy tree's context menu, and return what was added.
@@ -265,15 +311,17 @@ def _build_custom_gate_actions(menu, label):
 
 
 def exec_gate_menu(menu, label, screen_pos):
-    """Show an ROI's context menu with fresh per-sample custom gate actions.
+    """Show an ROI's context menu with fresh copy, paste and per-sample custom
+    gate actions.
 
-    Those actions are rebuilt on every right-click because whether the gate is
-    customised for the current sample changes as the user works, and the menus
-    themselves are built once in each ROI's ``__init__``.
+    Those actions are rebuilt on every right-click because what has been copied
+    and whether the gate is customised for the current sample change as the
+    user works, and the menus themselves are built once in each ROI's
+    ``__init__``.
     """
-    for action in getattr(menu, '_custom_gate_actions', ()):
+    for action in getattr(menu, '_rebuilt_actions', ()):
         menu.removeAction(action)
-    menu._custom_gate_actions = _build_custom_gate_actions(menu, label)
+    menu._rebuilt_actions = _build_copy_paste_actions(menu, label) + _build_custom_gate_actions(menu, label)
     menu.exec(screen_pos)
 
 

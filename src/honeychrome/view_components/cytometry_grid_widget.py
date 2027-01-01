@@ -1,10 +1,11 @@
 from PySide6.QtWidgets import QApplication, QWidget, QGridLayout, QLabel, QVBoxLayout, QScrollArea, QFrame, QMessageBox, \
     QDialog, QPushButton
-from PySide6.QtGui import QColor, QPalette, QResizeEvent
+from PySide6.QtGui import QColor, QKeySequence, QPalette, QResizeEvent, QShortcut
 from PySide6.QtCore import Qt, QTimer, Slot
 import sys
 
 import honeychrome.settings as settings
+from honeychrome.controller_components.gate_clipboard import COPY_PASTE_MODES
 from honeychrome.view_components.cytometry_plot_widget import CytometryPlotWidget
 from honeychrome.view_components.cytometry_toolbar_popout import CytometryToolbarPopout
 from honeychrome.view_components.new_plot_widget import NewPlotWidget
@@ -45,6 +46,11 @@ class CytometryGridWidget(QScrollArea):
         if self.bus is not None:
             self.bus.showNewPlot.connect(self.add_new_plot)
             self.bus.plotChangeRequested.connect(self.on_plot_changed)
+        if self.bus is not None and self.mode in COPY_PASTE_MODES:
+            for keys, action in ((QKeySequence.StandardKey.Copy, lambda: self.selected_plot.copy_gates()),
+                                 (QKeySequence.StandardKey.Paste, lambda: self.selected_plot.paste_gates())):
+                shortcut = QShortcut(keys, self, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                shortcut.activated.connect(lambda act=action: act() if self.selected_plot is not None else None)
 
         self.selected_plot = None
         self.popout_toolbar = None
