@@ -126,6 +126,15 @@ Phase one
     row in; and ``smooth_fix`` adopts the tandem's parent-fraction row
     whole in the round that accepts it, the line being read from most of
     the tandem's cells and not from a noisy re-measurement.
+    ``tandem_majority_below`` (a slope; 0 is off) keeps a settled tandem
+    open to one more correction: a later line that runs below zero in the
+    parent by at least this slope is taken. Cells cannot hold less than
+    none of the parent, so such a line says that the control still has
+    more breakdown than the sample's cells. It shows on the brightest
+    cells, where a fraction of a percent of the tandem's light is many
+    times the noise. With ``tandem_majority_whole`` the rows of tandems
+    whose line was taken are not shrunk toward their control
+    (``row_shrink_trust``), the control being what the line corrects.
     With ``proportion_check`` a measured lean loses its trust when the
     source's cells do not share it: an error moves every cell by the same
     proportion of its brightness, so with the lean taken out the cells lie
@@ -707,6 +716,8 @@ class FixSettings:
     tandem_majority: float = 0.0            # 0: off; else a tandem's coefficient into its parent is the line this share of its cells lie on
     tandem_majority_width: float = 0.05     # ... with their parent over tandem ratio no wider than this about the line (its SD)
     tandem_majority_clear: float = 2.0      # ... and the line at least this many of those SDs from zero
+    tandem_majority_below: float = 0.0      # 0: off; else a taken tandem's later line below zero by this slope is taken too
+    tandem_majority_whole: bool = False     # a tandem whose line was taken is not shrunk toward its control
     tandem_majority_parent_first: bool = False  # a tandem whose line was taken: the parent-fraction row before the others
     step: float = 1.0
     intercept: bool = True
@@ -2521,9 +2532,10 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('The tandem coefficient floor must be >= 0.')
     if not s.coexpression_min_amount > 0:
         raise ValueError('The co-expression gate reads parts above a size greater than 0.')
-    if not 0 <= s.tandem_majority <= 1 or not s.tandem_majority_width > 0 or s.tandem_majority_clear < 0:
-        raise ValueError('The tandem majority share must be within 0 to 1, its width above 0 and its '
-                         'distance from zero not negative.')
+    if not 0 <= s.tandem_majority <= 1 or not s.tandem_majority_width > 0 or s.tandem_majority_clear < 0 \
+            or s.tandem_majority_below < 0:
+        raise ValueError('The tandem majority share must be within 0 to 1, its width above 0, and its '
+                         'distance from zero and smallest slope below zero not negative.')
     if not (0.0 <= s.phase_two_present_frac <= 1.0 and 0.0 <= s.phase_two_present_corr <= 1.0
             and s.phase_two_present_mean >= 0.0 and 0.0 <= s.rescue_min_weight <= 1.0):
         raise ValueError('The present-dye shares and the rescue weight must lie between 0 and 1.')
@@ -3078,6 +3090,9 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     clear = s.line_min_slope <= abs(majority[1]) <= s.max_coefficient \
                         and (fnames[src] in majority_taken
                              or abs(majority[1]) >= s.tandem_majority_clear * majority[2])
+                    if not clear and s.tandem_majority_below > 0 and fnames[src] in majority_taken:
+                        # the parent is still over-subtracted: the tandem's cells lie below zero in it
+                        clear = -s.max_coefficient <= majority[1] <= -s.tandem_majority_below
                 else:
                     clear = False
                 if clear:
@@ -3892,7 +3907,7 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
     consensus = s.smooth_mode == 'consensus'
     round_rows, round_accepted = [], []
     unbounded = set()                       # rows adopted as a parent-fraction row, which the bounds do not apply to
-    majority_taken = set()                  # tandems whose majority line a round has taken
+    majority_taken = kwargs.get('majority_taken', set())    # tandems whose majority line a round has taken
     steps_taken = np.zeros(start.shape[0], dtype=int)
     # row_event_trust, row_shrink_trust: `current` is the correction the rounds have averaged, and `given` (what
     # a round starts from, and the result) holds each row at its start plus its trust times that correction
@@ -3961,6 +3976,8 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
                     by_rounds = shrink_trust(current - start, returned_sum, returned_squares, steps_taken,
                                              s.row_shrink_trust)
                 row_trust = by_events * by_rounds
+                if s.tandem_majority_whole:
+                    whole_rows.update(f for f, name in enumerate(result.fluor_names) if name in majority_taken)
                 row_trust[sorted(whole_rows)] = 1.0     # a row taken whole from a tandem's majority line stays whole
                 given = _normalise_rows(start + row_trust[:, None] * (current - start))
         log.append({'round': r + 1, 'n_events': int(len(keep)), 'stop_reason': result.settings['stop_reason'],

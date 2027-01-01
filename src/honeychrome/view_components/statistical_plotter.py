@@ -6,6 +6,7 @@ from honeychrome.controller_components.job_gate import acquire_job, guard_while_
 from honeychrome.controller_components.statistical_controller import StatisticsCalculator
 import honeychrome.settings as settings
 from honeychrome.view_components.busy_cursor import with_busy_cursor
+from honeychrome.view_components.exportable_plot_widget import write_export
 
 from PySide6.QtCore import Qt, QPoint, QRect, QSize
 
@@ -441,12 +442,16 @@ class StatisticsPlotWidget(QWidget):
             self.deleteLater()
 
     def export_graphic(self):
-        self.figure.savefig(f"{self.controller.experiment_dir /self.export_filename}.{settings.graphics_export_format_retrieved}", bbox_inches="tight")
+        path = f"{self.controller.experiment_dir /self.export_filename}.{settings.graphics_export_format_retrieved}"
+        if not write_export(self, path, lambda: self.figure.savefig(path, bbox_inches="tight")):
+            return
         QMessageBox.information(self, "Exported", f"Exported {settings.graphics_export_format_retrieved} graphic file: \n{self.export_filename}.{settings.graphics_export_format_retrieved}\nto {self.controller.experiment_dir}")
 
     def export_csv(self):
         from pandas import DataFrame
-        DataFrame(self.statistics_comparison['data']).to_csv(f"{self.controller.experiment_dir /self.export_filename}.csv")
+        path = f"{self.controller.experiment_dir /self.export_filename}.csv"
+        if not write_export(self, path, lambda: DataFrame(self.statistics_comparison['data']).to_csv(path)):
+            return
         QMessageBox.information(self, "Exported", f"Exported CSV file: \n{self.export_filename}.csv\nto {self.controller.experiment_dir}")
 
 

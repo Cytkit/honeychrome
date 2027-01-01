@@ -79,6 +79,7 @@ import numpy as np
 import pandas as pd
 
 from honeychrome.controller_components import moderated_stats as ms
+from honeychrome.controller_components.user_errors import AnalysisInputError
 
 log = logging.getLogger(__name__)
 
@@ -179,11 +180,11 @@ def run_anova(data_df: pd.DataFrame, group_vec: list[str], *,
     individual_vec = pairing if pairing is not None else block
     order = list(dict.fromkeys(groups))
     if len(order) < 2:
-        raise RuntimeError("The variance table needs at least two groups.")
+        raise AnalysisInputError("The variance table needs at least two groups.")
     n = len(rows)
     Y = data_df.iloc[rows].to_numpy(dtype=float).T
     if Y.shape[0] < 3:
-        raise RuntimeError("The variance table needs at least three features.")
+        raise AnalysisInputError("The variance table needs at least three features.")
 
     terms = [_Term(group_label, 'fixed', frozenset({'group'}), _indicators(groups, order[1:]))]
     base_cols = [np.ones((n, 1)), terms[0].cols]
@@ -208,8 +209,8 @@ def run_anova(data_df: pd.DataFrame, group_vec: list[str], *,
                 continue
             cols, is_num = _covariate_columns(cov[name])
             if not _full_rank(base_cols + [cols]):
-                raise RuntimeError(f"Covariate '{name}' is confounded with the groups (e.g. every "
-                                   "sample of one group shares one level). Remove it from the "
+                raise AnalysisInputError(f"Covariate '{name}' is confounded with the groups (e.g. every "
+                                         "sample of one group shares one level). Remove it from the "
                                    "adjustment list.")
             if is_num:
                 numeric.add(name)
@@ -253,8 +254,8 @@ def run_anova(data_df: pd.DataFrame, group_vec: list[str], *,
     try:
         full = ms.e_bayes(fitter(Y, X_full))
     except ValueError as exc:
-        raise RuntimeError(f"{exc} Too few features have enough observed samples for the "
-                           "variance table.") from exc
+        raise AnalysisInputError(f"{exc} Too few features have enough observed samples for the "
+                                 "variance table.") from exc
 
     def _rss(fit):
         return np.where(fit.df_residual > 0, fit.sigma2 * fit.df_residual, np.nan)

@@ -40,6 +40,7 @@ import re
 import numpy as np
 
 import ag_core
+from ag_cell_types import carried_markers
 
 HUMAN, MOUSE = 'human', 'mouse'
 SPECIES = (HUMAN, MOUSE)
@@ -94,12 +95,13 @@ VIABILITY = re.compile(r'viab|live.?dead|\bl.?d\b|zombie|fixable|\bdead\b|7.?aad
 
 def _stained(labels: dict) -> dict:
     """{plain marker name: channel} from {channel: marker label}. A label
-    such as 'CD3 BUV395' is read by its first word too."""
+    such as 'CD3 BUV395' is read by its first word too, and one with several
+    markers, such as 'CD4_IgM', by each of them."""
     out = {}
     for channel, label in labels.items():
         text = str(label or channel).strip()
         words = text.split()
-        for name in ([text] + words[:1]):
+        for name in ([text] + words[:1] + carried_markers(text)):
             out.setdefault(_plain(name), channel)
     out.pop('', None)
     return out
@@ -143,6 +145,28 @@ def choose_landmarks(labels: dict, species: str | None = None) -> dict | None:
         out['viability'] = viability
     if _find(stained, 'CD45') is not None:
         out['cd45'] = _find(stained, 'CD45')
+    return out
+
+
+def landmarks_of(stained: dict, species: str) -> dict | None:
+    """As choose_landmarks, from the stained channels of a panel
+    ({plain marker name: channel}, see ag_cell_types.stained_channels)."""
+    from ag_cell_types import VIABILITY as DYE, plain_marker
+
+    def among(markers):
+        return {m: stained[plain_marker(m)] for m in markers if plain_marker(m) in stained}
+
+    if species == MOUSE:
+        out = {'lymphoid': among(MOUSE_LYMPHOID), 'myeloid': among(MOUSE_MYELOID)}
+        if not all(out.values()):
+            return None
+    else:
+        out = {'markers': among(HUMAN_MARKERS)}
+        if not {'CD3', 'CD14'} <= set(out['markers']):
+            return None
+    for role, marker in (('viability', DYE), ('cd45', 'CD45')):
+        if marker in stained:
+            out[role] = stained[marker]
     return out
 
 

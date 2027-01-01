@@ -780,15 +780,26 @@ class CytometryPlotWidget(QFrame):
                            f'gate "{gate_name}" not found in gating strategy')
             return None
 
+    def _announce_gate_edit(self, gate_name):
+        """Recalculate for an edited gate once the mouse event that moved it has
+        ended. The recalculation keeps handling window events, and a second mouse
+        event must not start inside the first."""
+        if self.bus is not None:
+            QTimer.singleShot(0, lambda: self.bus.changedGatingHierarchy.emit(self.mode, gate_name))
+
     def _is_gate_custom(self, gate_name):
         sample_id = (self.data_for_cytometry_plots or {}).get('sample_id')
         is_custom = bool(self.gating.is_custom_gate(sample_id, gate_name))
         return is_custom
 
     def initiate_polygon_roi(self):
+        if self.plot['type'] != 'hist2d':
+            return
         polygon_roi_constructor = PolygonROIConstructor(self)
 
     def create_polygon_gate(self, vertices):
+        if self.plot['type'] != 'hist2d':
+            return
         # set name
         name_increment = 1
         while f'P{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -825,11 +836,12 @@ class CytometryPlotWidget(QFrame):
             return
         gate.vertices = vertices
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.label.gate_name)
+        self._announce_gate_edit(roi.label.gate_name)
         # print([gate, gate.vertices])
 
     def new_rectangle_gate(self):
+        if self.plot['type'] != 'hist2d':
+            return
         # set name
         name_increment = 1
         while f'R{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -870,11 +882,12 @@ class CytometryPlotWidget(QFrame):
             return
         gate.dimensions = [dim_x, dim_y]
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.label.gate_name)
+        self._announce_gate_edit(roi.label.gate_name)
         # print([gate, gate.dimensions, gate.dimensions[0].min, gate.dimensions[0].max, gate.dimensions[1].min, gate.dimensions[1].max])
 
     def new_ellipse_gate(self):
+        if self.plot['type'] != 'hist2d':
+            return
         # set name
         name_increment = 1
         while f'E{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -921,11 +934,12 @@ class CytometryPlotWidget(QFrame):
         gate.covariance_matrix = covariance_matrix
         gate.distance_square = distance_square
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.label.gate_name)
+        self._announce_gate_edit(roi.label.gate_name)
         # print([gate, gate.coordinates, gate.covariance_matrix, gate.distance_square])
 
     def new_range_gate(self):
+        if self.plot['type'] != 'hist1d':
+            return
         # set name
         name_increment = 1
         while f'Range{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -973,11 +987,12 @@ class CytometryPlotWidget(QFrame):
             dim_x.max = None
         gate.dimensions = [dim_x]
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.label.gate_name)
+        self._announce_gate_edit(roi.label.gate_name)
         # print([gate, gate.dimensions, gate.dimensions[0].min, gate.dimensions[0].max])
 
     def new_quadrant_gate(self):
+        if self.plot['type'] != 'hist2d':
+            return
         # set name
         name_increment = 1
         while f'Q{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -1013,8 +1028,7 @@ class CytometryPlotWidget(QFrame):
         gate.quadrants = {q.id: q for q in quadrants}
         gate.dimensions = quad_divs
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.gate_name)
+        self._announce_gate_edit(roi.gate_name)
         # print([q[1]._divider_ranges for q in gate.quadrants.items()])
 
     def remove_gate_and_roi(self):

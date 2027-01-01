@@ -389,3 +389,15 @@ def test_same_named_gates_share_the_new_settings():
     assert ag_review.sync_fingerprint(a) != ag_review.sync_fingerprint(_gate('b', '2dsep', 'A', 'B'))
     shifted = _gate('c', '2dsep', 'A', 'B', within_x='-', threshold_shift_x=.1)
     assert ag_review.sync_fingerprint(a) == ag_review.sync_fingerprint(shifted)
+
+
+def test_mixture_fit_matches_scikit_learn():
+    from sklearn.mixture import GaussianMixture
+    rng = np.random.default_rng(3)
+    x = np.concatenate([rng.normal(0.2, 0.04, 4000), rng.normal(0.6, 0.08, 1500), [9.0]])
+    for events, k in ((x, 2), (x, 3), (x[:30], 2)):
+        means, weights, stds = ag._fit_mixture_1d(events, k, 0)
+        model = GaussianMixture(k, random_state=0, max_iter=200).fit(events.reshape(-1, 1))
+        assert np.allclose(means, model.means_.ravel(), atol=1e-9)
+        assert np.allclose(weights, model.weights_, atol=1e-9)
+        assert np.allclose(stds, np.sqrt(model.covariances_.ravel()), atol=1e-9)

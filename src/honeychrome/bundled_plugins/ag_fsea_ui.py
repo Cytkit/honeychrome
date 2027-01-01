@@ -32,6 +32,8 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
+from html import escape
+from itertools import combinations
 from pathlib import Path
 
 import pandas as pd
@@ -47,6 +49,7 @@ from PySide6.QtWidgets import (
 import ag_coherence
 import ag_core
 import ag_fsea
+import ag_fsea_chimera
 import ag_fsea_library as fl
 import ag_help_texts
 from ag_widgets import add_concertina_page, block_wheel, make_concertina
@@ -76,6 +79,7 @@ _STATUS_COLOURS = {'matched': '#d4edda', 'no feature': '#fff3cd', 'no population
 # Seconds per permutation and feature (two-core cloud machine; group-only designs).
 _SECONDS_PER_PERM_FEATURE = 7e-7
 _SECONDS_PER_PERM_ELEMENT = 3e-8
+_SECONDS_PER_DONOR_PERM = 0.015     # 742 features, 48 samples of 12 mice
 
 
 def _item(text, colour: str | None = None, data=None) -> QTableWidgetItem:
@@ -130,10 +134,12 @@ class _FseaWorker(QThread):
 
 
 def input_fingerprint(state, samples: list[str], design: dict, library_sha: str,
-                      trend: dict | None = None) -> str:
+                      trend: dict | None = None, donors: tuple | None = None) -> str:
     """Hash of everything an enrichment run depends on (with *trend*, the
-    trend inputs of ``EnrichmentTab``'s trend_fn)."""
+    trend inputs of ``EnrichmentTab``'s trend_fn; with *donors*, the two
+    donors compared inside each sample)."""
     payload = {
+        **({'donors': list(donors)} if donors else {}),
         'trend': ({k: v for k, v in trend.items() if k not in ('design', 'patterns')}
                   if trend else None),
         'gating': state.run_fingerprint, 'samples': samples, 'groups': design['groups'],
@@ -175,9 +181,10 @@ class EnrichmentTab(QWidget):
     enrichment_finished = Signal()
 
     def __init__(self, state, bus, controller, samples_fn, design_fn, antigens_fn,
-                 experiment_dir_fn, trend_fn=None, parent=None):
+                 experiment_dir_fn, trend_fn=None, chimera_fn=None, parent=None):
         super().__init__(parent)
         self._trend_fn = trend_fn
+        self._chimera_fn = chimera_fn
         self.state = state
         self.bus = bus
         self.controller = controller
@@ -633,6 +640,22 @@ class EnrichmentTab(QWidget):
         """The trend inputs when the chosen test is the trend, else None."""
         return self._trend_inputs() if self._selected()[0] == 'trend' else None
 
+    def _chimera(self, samples: list[str]) -> dict | None:
+        """``ag_chimera.detect`` when the group comparisons are between the
+        donors inside each sample, else None."""
+        if self._chimera_fn is None or not samples:
+            return None
+        found = self._chimera_fn(samples)
+        return found if found['active'] else None
+
+    def _donor_comparisons(self, samples: list[str], design: dict, donors: tuple) -> tuple:
+        """``ag_fsea_chimera.comparisons`` for the current settings."""
+        st = self.state
+        return ag_fsea_chimera.comparisons(
+            samples, design['groups'], donors, group_order=list(st.group_names),
+            contrast_mode=st.contrast_mode, reference=st.reference_group,
+            pairing=design['pairing'], min_relabelings=int(st.fsea_min_relabelings))
+
     def _fill_tests(self, select: tuple[str, str] | None = None):
         """The Test chooser: the comparisons of the current design and of the
         last group run, then the trend set on the Results page and that of
@@ -642,11 +665,16 @@ class EnrichmentTab(QWidget):
         labels: list[str] = []
         samples, design = self._design()
         try:
-            plans, _blocked, _used = ag_fsea.comparison_plans(
-                samples, design['groups'], group_order=list(st.group_names),
-                contrast_mode=st.contrast_mode, reference=st.reference_group,
-                enforce_min_samples=False)
-            labels = [f"{o} vs {b}" for p in plans for b, o in p['comparisons']]
+            chimera = self._chimera(samples)
+            if chimera:
+                plans, blocked, _used = self._donor_comparisons(samples, design, chimera['donors'])
+                labels = [p['comparison'] for p in plans + blocked]
+            else:
+                plans, _blocked, _used = ag_fsea.comparison_plans(
+                    samples, design['groups'], group_order=list(st.group_names),
+                    contrast_mode=st.contrast_mode, reference=st.reference_group,
+                    enforce_min_samples=False)
+                labels = [f"{o} vs {b}" for p in plans for b, o in p['comparisons']]
         except Exception:
             labels = []
         if (st.fsea or {}).get('settings', {}).get('kind') != 'trend':
@@ -699,6 +727,10 @@ class EnrichmentTab(QWidget):
             return
         self.btn_run.setText("Run enrichment: group comparisons")
         samples, design = self._design()
+        chimera = self._chimera(samples)
+        if chimera:
+            self._update_donor_gate(samples, design, chimera)
+            return
         counts: dict[str, int] = {}
         for s in samples:
             g = design['groups'].get(s)
@@ -727,18 +759,74 @@ class EnrichmentTab(QWidget):
                          f"not run. Run tests: {tested}.</span>") + extra
             self.lbl_gate.setText(f"Samples per group — {text}. {need}.{extra}")
         else:
+            # The sample numbers can suffice while something else rules the
+            # comparison out, such as too few individuals behind the samples.
+            enough = any(a + b >= ag_fsea.MIN_TOTAL_SAMPLES and min(a, b) >= ag_fsea.MIN_GROUP_SAMPLES
+                         for a, b in combinations(counts.values(), 2))
+            why = (" ".join(escape(b['reason']) for b in blocked) if enough and blocked else
+                   f"{need}; with fewer, the permutation null is too coarse and set results are "
+                   "not reliable.")
             self.lbl_gate.setText(
-                f"<span style='color:#b00020'>Samples per group — {text}. {need}; with fewer, "
-                "the permutation null is too coarse and set results are not reliable.</span>")
+                f"<span style='color:#b00020'>Samples per group — {text}. {why}</span>")
         self.btn_run.setEnabled(bool(plans) and self._worker is None and bool(st.summaries))
         self._update_estimate()
         self._update_coherence_model()
 
+    def _update_donor_gate(self, samples: list[str], design: dict, chimera: dict):
+        """What will be compared, and by which test, when the donors are
+        compared inside each sample."""
+        reference, compared = chimera['donors']
+        try:
+            plans, blocked, used = self._donor_comparisons(samples, design, chimera['donors'])
+        except Exception as exc:
+            plans, blocked, used = [], [{'reason': str(exc)}], []
+        lines = [f"Mixed chimeras: {escape(compared)} cells are compared with "
+                 f"{escape(reference)} cells inside each of {len(used)} samples, as on the "
+                 "Results page."]
+        shuffled = [p for p in plans if p['relabel']]
+        camera = [p for p in plans if not p['relabel']]
+        if shuffled:
+            lines.append("Shuffling mice, and CAMERA: "
+                         + "; ".join(escape(p['comparison']) for p in shuffled) + ".")
+        if camera:
+            mice = {g: n for p in camera for g, n in p['mice'].items()}
+            lines.append(("CAMERA only: " + "; ".join(escape(p['comparison']) for p in camera)
+                          if shuffled else "Test: CAMERA only")
+                         + ", because the mice ("
+                         + ", ".join(f"{escape(g)}: {n}" for g, n in mice.items())
+                         + f") can be shuffled in fewer than {int(self.state.fsea_min_relabelings)} "
+                           "ways, too few for a p-value from shuffling.")
+        if plans and design['pairing'] is None:
+            lines.append("<span style='color:#856404'>Every sample counts as a separate mouse. If "
+                         "a mouse gave several samples, choose the mouse under Pair samples by on "
+                         "the Results page.</span>")
+        lines += [f"<span style='color:#b00020'>Not tested: {escape(b['reason'])}</span>"
+                  for b in blocked]
+        if not plans and not blocked:
+            lines.append("<span style='color:#b00020'>Assign samples to groups on the Results "
+                         "page.</span>")
+        self.lbl_gate.setText("<br>".join(lines))
+        self.btn_run.setEnabled(bool(plans) and self._worker is None and bool(self.state.summaries))
+        self._update_estimate()
+
     def _update_estimate(self):
         if self._preview is None:
             self.lbl_estimate.setText("Check matching to see an estimate of the run time.")
+            self._update_coherence_model()
             return
         samples, design = self._design()
+        if self._selected()[0] != 'trend':
+            chimera = self._chimera(samples)
+            if chimera:
+                plans, _blocked, _used = self._donor_comparisons(samples, design, chimera['donors'])
+                n_shuffles = sum(min(p['arrangements'] - 1, int(self.sb_perm.value()))
+                                 for p in plans if p['relabel'])
+                secs = 2 + n_shuffles * _SECONDS_PER_DONOR_PERM
+                self.lbl_estimate.setText(f"About {secs:.0f} s"
+                                          + (f" ({n_shuffles} shuffles)." if n_shuffles else
+                                             " (CAMERA only, no shuffling)."))
+                self._update_coherence_model()
+                return
         n_feat = self._preview['values'].shape[1]
         n_perm = int(self.sb_perm.value())
         trend = self._trend()
@@ -860,7 +948,13 @@ class EnrichmentTab(QWidget):
         gate_defs = deepcopy(self._gate_defs())
         library, kwargs = self._library.copy(), self._prepare_kwargs()
 
+        chimera = self._chimera(samples) if self._selected()[0] != 'trend' else None
+
         def _job(_progress, _stop):
+            if chimera:
+                return ag_fsea_chimera.donor_features(summaries, samples, gate_defs, library,
+                                                      chimera['layout'], chimera['donors'],
+                                                      **kwargs)
             return ag_fsea.prepare(summaries, samples, gate_defs, library, **kwargs)
 
         self.btn_match.setEnabled(False)
@@ -987,7 +1081,9 @@ class EnrichmentTab(QWidget):
             rank_metric=st.fsea_rank_metric, n_perm=int(st.fsea_n_perm), seed=int(st.fsea_seed),
             pairing_mode=st.pairing_mode, min_relabelings=int(st.fsea_min_relabelings))
         trend = self._trend()
-        fingerprint = input_fingerprint(st, samples, design, self._library_sha, trend)
+        chimera = None if trend else self._chimera(samples)
+        fingerprint = input_fingerprint(st, samples, design, self._library_sha, trend,
+                                        chimera['donors'] if chimera else None)
         groups = design['groups']
         if trend:
             samples, design = trend['samples'], trend['design']
@@ -1002,8 +1098,12 @@ class EnrichmentTab(QWidget):
                           interaction=trend['interaction'], baseline=trend['baseline'],
                           patterns=trend['patterns'])
 
+        if chimera:
+            for key in ('pairing_mode', 'use_stats_parent'):
+                kwargs.pop(key)
+            kwargs.update(layout=chimera['layout'], donors=chimera['donors'])
         coherence = None
-        if not trend and st.coherence_on:
+        if not trend and not chimera and st.coherence_on:
             trend_in = self._trend_inputs()
             coherence = dict(
                 group_order=list(st.group_names), contrast_mode=st.contrast_mode,
@@ -1017,7 +1117,8 @@ class EnrichmentTab(QWidget):
                 n_perm=int(st.fsea_n_perm), seed=int(st.fsea_seed))
 
         def _job(progress, stop):
-            run = ag_fsea.run_trend_enrichment if trend else ag_fsea.run_enrichment
+            run = (ag_fsea.run_trend_enrichment if trend else
+                   ag_fsea_chimera.run_donor_enrichment if chimera else ag_fsea.run_enrichment)
             share = 0.5 if coherence is not None else 1.0
             res = run(summaries, samples, groups, gate_defs, library,
                       progress=lambda f, m: progress(share * f, m), stop_check=stop, **kwargs)
@@ -1102,12 +1203,18 @@ class EnrichmentTab(QWidget):
             self.fig_tabs.clear()
             self._show_coherence_table('')
             return
-        lines = [f"Last run: {len(res['samples'])} samples, {res['settings']['n_perm']} "
-                 f"permutations, library {res['library'].get('version') or ''} "
+        how = f"{res['settings']['n_perm']} permutations"
+        if res['settings'].get('kind') == ag_fsea_chimera.KIND:
+            n_done = (res['settings'].get('relabelled') or {}).get(label, 0)
+            how = ("donors compared inside each sample, "
+                   + (f"{n_done} shuffles of the mice" if n_done else "CAMERA only"))
+        lines = [f"Last run: {len(res['samples'])} samples, {how}, library {res['library'].get('version') or ''} "
                  f"({str(res['library'].get('sha256', ''))[:12]}…)."]
         samples, design = self._design()
-        if res.get('input_fingerprint') != input_fingerprint(self.state, samples, design,
-                                                             self._library_sha, self._trend()):
+        chimera = None if kind == 'trend' else self._chimera(samples)
+        if res.get('input_fingerprint') != input_fingerprint(
+                self.state, samples, design, self._library_sha, self._trend(),
+                chimera['donors'] if chimera else None):
             lines.append("<span style='color:#856404'>Samples, groups, gating, library or "
                          "settings have changed since this run.</span>")
         for b in res.get('blocked') or []:
@@ -1121,6 +1228,10 @@ class EnrichmentTab(QWidget):
         been run, its results."""
         self._update_gate()
         self._show_result()
+
+    # The columns of tbl_results from the third on, hidden when a run has no
+    # value in them.
+    _RESULT_NUMBERS = ('NES', 'p', 'FDR', 'FWER', 'mean_t', 'FDR_self', 'FDR_camera', 'FDR_any')
 
     def _on_comparison_changed(self, _i):
         """The table and figures of the chosen test's result."""
@@ -1138,9 +1249,14 @@ class EnrichmentTab(QWidget):
         def _n_below(col):
             return int((st[col] < thr).sum()) if col in st.columns else 0
 
-        text = (f"{comp}: of {int(st['NES'].notna().sum())} states tested, FDR < {thr:g} for "
-                f"{_n_below('FDR')} by enrichment score")
-        if 'FDR_self' in st.columns:
+        read = ag_fsea.reading_columns(st)
+        text = f"{comp}: of {int(st[read['score']].notna().sum())} states tested, FDR < {thr:g} for "
+        if read['fdr'] != 'FDR':
+            text += (f"{_n_below(read['fdr'])} by the competitive test (CAMERA); too few mice to "
+                     "shuffle, so the other tests were not made")
+        else:
+            text += f"{_n_below('FDR')} by enrichment score"
+        if 'FDR_self' in st.columns and read['fdr'] == 'FDR':
             text += (f", {_n_below('FDR_self')} self-contained and {_n_below('FDR_camera')} "
                      "competitive")
         if 'FDR_any' in st.columns:
@@ -1151,7 +1267,7 @@ class EnrichmentTab(QWidget):
             for _i2, row in st.iterrows():
                 r = self.tbl_results.rowCount()
                 self.tbl_results.insertRow(r)
-                sig = row['FDR'] == row['FDR'] and row['FDR'] < self.state.pval_threshold
+                sig = bool(row[read['fdr']] < self.state.pval_threshold)
                 colour = ('#f8d7da' if row['direction'] == 'gained' else '#cfe2ff') if sig else None
                 vals = (row['immune_state'], row['direction'], _fmt(row['NES']), _fmt(row['p']),
                         _fmt(row['FDR']), _fmt(row['FWER']), _fmt(row.get('mean_t', float('nan'))),
@@ -1164,6 +1280,9 @@ class EnrichmentTab(QWidget):
                     self.tbl_results.setItem(r, j, _item(v, colour if j < 2 else None,
                                                          data=row['immune_state'] if j == 0 else None))
             self.tbl_results.resizeColumnToContents(0)
+            for j, name in enumerate(self._RESULT_NUMBERS, 2):
+                self.tbl_results.setColumnHidden(
+                    j, name not in st.columns or bool(st[name].isna().all()))
         finally:
             self._filling = False
         self._show_dot_plot()
@@ -1267,7 +1386,7 @@ class EnrichmentTab(QWidget):
             self.fig_tabs.removeTab(keep)
         st = res['states']
         row = st[(st['comparison'] == comp) & (st['immune_state'] == state)]
-        if row.empty or row['NES'].isna().all():
+        if row.empty or row[ag_fsea.reading_columns(row)['score']].isna().all():
             return
         curve = ag_fsea.state_curve(res, comp, state)
         mb = res['members']
@@ -1299,7 +1418,11 @@ class EnrichmentTab(QWidget):
         if not self.state.coherence_on:
             self.lbl_coherence_model.setText("")
             return
-        _samples, design = self._design()
+        samples, design = self._design()
+        if self._selected()[0] != 'trend' and self._chimera(samples):
+            self.lbl_coherence_model.setText("Coherence is not calculated when the donors are "
+                                             "compared inside each sample.")
+            return
         terms = ['group']
         cov = design.get('covariates')
         if cov is not None and len(cov.columns):

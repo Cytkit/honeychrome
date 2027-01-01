@@ -14,6 +14,21 @@ def apply_plot_theme():
     ]
 
 
+def write_export(widget, path, write) -> bool:
+    """Run *write*, which saves a file at *path*; when the file cannot be
+    written, say why in a dialog over *widget* and return False."""
+    try:
+        write()
+    except OSError as e:
+        QMessageBox.warning(
+            widget, "Not exported",
+            f"Could not write {path}: {e.strerror or e}.\n\n"
+            f"If the file is open in another program such as Excel, close it and export again. "
+            f"Otherwise check that you have permission to change files in this folder.")
+        return False
+    return True
+
+
 class ExportablePlotWidget(QWidget):
     def __init__(self, figure, title='figure', experiment_dir='', parent=None):
         super().__init__(parent)
@@ -63,6 +78,8 @@ class ExportablePlotWidget(QWidget):
             self.deleteLater()
 
     def export_graphic(self):
-        self.figure.savefig(f"{self.experiment_dir /self.export_filename}.{settings.graphics_export_format_retrieved}", bbox_inches="tight")
+        path = f"{self.experiment_dir /self.export_filename}.{settings.graphics_export_format_retrieved}"
+        if not write_export(self, path, lambda: self.figure.savefig(path, bbox_inches="tight")):
+            return
         QMessageBox.information(self, "Exported", f"Exported {settings.graphics_export_format_retrieved} graphic file: \n{self.export_filename}.{settings.graphics_export_format_retrieved}\nto {self.experiment_dir}")
 

@@ -98,6 +98,7 @@ import numpy as np
 import pandas as pd
 
 from honeychrome.controller_components import moderated_stats as ms
+from honeychrome.controller_components.user_errors import AnalysisInputError
 
 log = logging.getLogger(__name__)
 
@@ -321,7 +322,7 @@ def build_contrasts(group_names: list[str], mode: str,
     """
     if mode == 'reference':
         if reference not in group_names:
-            raise RuntimeError(
+            raise AnalysisInputError(
                 f"Reference group {reference!r} is not one of the groups "
                 f"qualifying for this run ({group_names!r})."
             )
@@ -432,7 +433,7 @@ def covariate_frame(covariates: pd.DataFrame | None, sample_ids: list[str],
             + (" …" if len(rels) > 5 else "")
             for name, rels in missing.items()
         )
-        raise RuntimeError(f"Adjustment covariates have missing values — {detail}")
+        raise AnalysisInputError(f"Adjustment covariates have missing values — {detail}")
     def _cell(sid, name):
         if covariates is None or name not in covariates.columns or sid not in covariates.index:
             return None
@@ -449,7 +450,7 @@ def covariate_frame(covariates: pd.DataFrame | None, sample_ids: list[str],
         bad = [sid for sid, v in zip(sample_ids, columns[name])
                if v is not None and not _is_numeric_column([v])]
         if bad:
-            raise RuntimeError(
+            raise AnalysisInputError(
                 f"Covariate '{name}' is set to numeric but has values that are not "
                 "numbers for: " + ", ".join(Path(r).stem for r in bad[:5])
                 + (" …" if len(bad) > 5 else "")
@@ -622,8 +623,8 @@ def _fit_by_comparison(parts, fit, group_vec, pairing_vec, finish):
     for note in notes:
         log.info("comparison fitted on its own: %s", note)
     if not frames:
-        raise RuntimeError("No comparison could be tested after leaving out missing covariate "
-                           "values. " + " ".join(notes))
+        raise AnalysisInputError("No comparison could be tested after leaving out missing covariate "
+                                 "values. " + " ".join(notes))
     combined = finish(pd.concat(frames, ignore_index=True))
     combined.attrs['notes'] = notes
     if block_notes:
@@ -775,7 +776,7 @@ def build_design(group_vec: list[str], baseline: str,
         cols.append(np.array([1.0 if x == g else 0.0 for x in group_vec]))
         names.append(f"group[{g}]")
     if baseline not in group_vec:
-        raise RuntimeError(f"Baseline group {baseline!r} has no samples in this comparison.")
+        raise AnalysisInputError(f"Baseline group {baseline!r} has no samples in this comparison.")
 
     def _rank_ok() -> bool:
         return np.linalg.matrix_rank(np.column_stack(cols)) == len(cols)
@@ -786,7 +787,7 @@ def build_design(group_vec: list[str], baseline: str,
             cols.append(np.array([1.0 if x == lvl else 0.0 for x in pairing_vec]))
             names.append(f"pair[{lvl}]")
         if not _rank_ok():
-            raise RuntimeError(_pairing_confounded_message(group_vec, pairing_vec))
+            raise AnalysisInputError(_pairing_confounded_message(group_vec, pairing_vec))
 
     if covariates is not None:
         absorbed = set(pairing_absorbed(covariates, pairing_vec))
@@ -811,7 +812,7 @@ def build_design(group_vec: list[str], baseline: str,
                 cols.append(col)
                 names.append(label)
             if not _rank_ok():
-                raise RuntimeError(
+                raise AnalysisInputError(
                     f"Covariate '{name}' is confounded with group or pairing in this "
                     "comparison (e.g. every sample of one group shares one level). "
                     "Remove it from the adjustment list."
@@ -819,7 +820,7 @@ def build_design(group_vec: list[str], baseline: str,
 
     X = np.column_stack(cols)
     if not _rank_ok():
-        raise RuntimeError("The design matrix is rank-deficient.")
+        raise AnalysisInputError("The design matrix is rank-deficient.")
     return X, names, group_cols
 
 
@@ -1067,7 +1068,7 @@ def _moderated_fit_contrasts(data_df: pd.DataFrame, group_vec: list[str],
     n_features = expr.shape[0]
     if n_features < 3:
         msg = _TOO_FEW_FEATURES.format(n=n_features, other=contrasts[0][1], base=base)
-        raise RuntimeError(f"{msg} {too_few_hint}".strip())
+        raise AnalysisInputError(f"{msg} {too_few_hint}".strip())
     notes = []
     try:
         if block_vec is None:
@@ -1078,7 +1079,7 @@ def _moderated_fit_contrasts(data_df: pd.DataFrame, group_vec: list[str],
             label = f"{contrasts[0][1]} vs {base}" if len(contrasts) == 1 else ''
             notes.append(block_note(bc.consensus, bc.n_estimated, label, block_name))
     except ValueError as exc:
-        raise RuntimeError(
+        raise AnalysisInputError(
             f"{exc} ({contrasts[0][1]!r} vs {base!r}). Too few features "
             "have enough observed samples to fit."
         ) from exc
@@ -1156,7 +1157,7 @@ def _capped_fit_contrasts(counts_df: pd.DataFrame, library, group_vec: list[str]
         measured = np.isfinite(c).any(axis=1)
         if int(measured.sum()) < 3:
             msg = _TOO_FEW_FEATURES.format(n=int(measured.sum()), other=other, base=base)
-            raise RuntimeError(f"{msg} {too_few_hint}".strip())
+            raise AnalysisInputError(f"{msg} {too_few_hint}".strip())
         y, v = _scaled_logits(c, lib), _counting_variance(c, lib)
         variances.append(_variance_beyond_counting(y, v, X))
         g = np.asarray(groups, dtype=object)
@@ -1164,7 +1165,7 @@ def _capped_fit_contrasts(counts_df: pd.DataFrame, library, group_vec: list[str]
         deep.append(depth >= CAP_MIN_EVENTS_PER_FEATURE * int(measured.sum()))
         prepared.append((base, other, y, v, X, group_cols))
     if not prepared:
-        raise RuntimeError("No comparison could be tested. " + " ".join(notes))
+        raise AnalysisInputError("No comparison could be tested. " + " ".join(notes))
     pool = [x for x, d in zip(variances, deep) if d] or variances
     shared = float(np.median(pool))
     source = (f"{len(pool)} comparison(s) with at least {CAP_MIN_EVENTS_PER_FEATURE} events per feature "
@@ -1184,8 +1185,8 @@ def _capped_fit_contrasts(counts_df: pd.DataFrame, library, group_vec: list[str]
         try:
             fit = ms.e_bayes(ms.weighted_lm_fit(y, X, w))
         except ValueError as exc:
-            raise RuntimeError(f"{exc} ({other!r} vs {base!r}). Too few features have enough "
-                               "observed samples to fit.") from exc
+            raise AnalysisInputError(f"{exc} ({other!r} vs {base!r}). Too few features have enough "
+                                     "observed samples to fit.") from exc
         tt = ms.top_table(fit, group_cols[other])
         tt.insert(0, 'feature', list(counts_df.columns))
         tt['comparison'] = f"{other} vs {base}"
@@ -1203,7 +1204,7 @@ def _pair_subsets(data_df, group_vec, contrasts, pairing_vec, covariates):
         sub_groups = _subset_rows(group_vec, mask)
         n_a, n_b = sub_groups.count(base), sub_groups.count(other)
         if n_a < 3 or n_b < 3:
-            raise RuntimeError(
+            raise AnalysisInputError(
                 f"Not enough samples for {other} vs {base}: {base}={n_a}, {other}={n_b}."
             )
         sub_cov = covariates.loc[sub_df.index] if covariates is not None else None
@@ -1335,6 +1336,99 @@ def run_moderated(data_df: pd.DataFrame | None, group_vec: list[str],
              len(combined), combined['comparison'].nunique(),
              int(combined['significant'].sum()), fdr_scope,
              ", TREAT" if use_treat else "", ", cluster-first" if hierarchical else "")
+    return combined
+
+
+def difference_design(group_vec: list[str], base: str,
+                      covariates: pd.DataFrame | None = None) -> tuple[np.ndarray, dict]:
+    """(design, {group: column}) of the model for differences measured inside
+    each sample: the first column's coefficient is the mean of *base* at the
+    average of the covariates, the other groups' are their differences from
+    it."""
+    X, _names, group_cols = build_design(group_vec, base, None, covariates)
+    first_covariate = 1 + len(group_cols)
+    X[:, first_covariate:] -= X[:, first_covariate:].mean(axis=0)
+    return X, group_cols
+
+
+def run_sample_differences(diff_df: pd.DataFrame, group_vec: list[str], group_names: list[str],
+                           contrasts: list[tuple[str, str]], *, between_label, within_label,
+                           pval_threshold: float, fc_threshold: float,
+                           block_vec: list[str] | None = None, block_name: str = 'individual',
+                           covariates: pd.DataFrame | None = None, fdr_scope: str = 'global',
+                           use_treat: bool = True, feature_meta: pd.DataFrame | None = None,
+                           hierarchical: bool = False) -> pd.DataFrame:
+    """
+    Moderated test of a difference measured inside each sample, such as one
+    donor's cells minus the other's in a mixed chimera.
+
+    diff_df     : rows = samples, columns = features; NaN = not measured.
+    group_names : the groups whose mean difference is tested against zero.
+    contrasts   : (baseline, other) groups whose mean differences are
+                  compared with each other; may be empty.
+    between_label, within_label : functions giving the comparison's name for
+                  (baseline, other) and for one group.
+    block_vec   : the individual of each sample, a random effect, when an
+                  individual gave several samples.
+    covariates  : adjustment covariates (covariate_frame()), centred, so each
+                  group's mean is that at the average of the covariates.
+                  Samples without a value are left out, with a note.
+
+    One linear model with a mean per group is fitted to all samples. Every
+    test is read from it, so they share the residual variance, the variance
+    prior and the correlation within individuals. The groups' means are read
+    by writing the same model with each group in turn as the baseline.
+
+    Returns the table of run_moderated(), 'between' comparisons first.
+    """
+    groups = np.asarray(group_vec, dtype=object)
+    keep = np.ones(len(groups), dtype=bool)
+    notes = []
+    if covariates is not None and len(covariates.columns):
+        missing = covariates.isna().to_numpy().any(axis=1)
+        if missing.any():
+            keep &= ~missing
+            notes.append(f"{int(missing.sum())} sample(s) without a value for every adjustment "
+                         "covariate were left out.")
+        covariates = covariates.loc[keep]
+    vec = list(groups[keep])
+    small = [g for g in group_names if vec.count(g) < MIN_COMPARISON_SAMPLES]
+    if small:
+        raise AnalysisInputError(f"Fewer than {MIN_COMPARISON_SAMPLES} samples are left in "
+                                 f"{', '.join(map(str, small))}.")
+    expr = diff_df.to_numpy(dtype=float)[keep].T
+    if expr.shape[0] < 3:
+        raise AnalysisInputError(f"Only {expr.shape[0]} feature(s) could be measured in both "
+                                 "parts of enough samples; at least three are needed.")
+    block = _subset_rows(block_vec, keep)
+    correlation, block_notes, fits = 0.0, [], {}
+    for base in group_names:
+        X, group_cols = difference_design(vec, base, covariates)
+        if block is not None and not fits:
+            found = ms.block_correlation(expr, X, block)
+            correlation = found.consensus if np.isfinite(found.consensus) else 0.0
+            block_notes.append(block_note(found.consensus, found.n_estimated, name=block_name))
+        try:
+            fit = ms.e_bayes(ms.lm_fit(expr, X) if block is None
+                             else ms.gls_lm_fit(expr, X, block, correlation))
+        except ValueError as exc:
+            raise AnalysisInputError(
+                f"{exc} Too few features have enough samples to fit.") from exc
+        fits[base] = fit, group_cols
+
+    def table(base, column, label):
+        out = ms.top_table(fits[base][0], column)
+        out.insert(0, 'feature', list(diff_df.columns))
+        out['comparison'] = label
+        return out
+    frames = [table(b, fits[b][1][o], between_label(b, o)) for b, o in contrasts]
+    frames += [table(g, 0, within_label(g)) for g in group_names]
+    combined = pd.concat(frames, ignore_index=True)
+    if feature_meta is not None:
+        combined = combined.merge(feature_meta, on='feature', how='left', sort=False)
+    combined = apply_significance(combined, pval_threshold, fc_threshold, fdr_scope=fdr_scope,
+                                  use_treat=use_treat, hierarchical=hierarchical)
+    combined.attrs['notes'], combined.attrs['block_notes'] = notes, block_notes
     return combined
 
 

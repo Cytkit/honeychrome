@@ -423,4 +423,5 @@ def test_random_individual_effect_moves_labels_mouse_by_mouse():
         assert (new == 1).sum() == (codes == 1).sum()
     blocked = []
     assert not fs.enough_relabellings([dict(plan)], blocked, 100) and '56 distinct' in blocked[0]['reason']
+    assert 'only 8 individuals' in blocked[0]['reason']
     assert fs.enough_relabellings([dict(plan)], [], 50)

@@ -85,7 +85,8 @@ larger positive population, such as CD4 T cells outnumbering CD8 and DN
 cells, is not taken for them); their lower half is mirrored about that peak
 (negatives are symmetric on a logicle axis). <b>Tail fraction</b> is the
 share of that mirrored population left above the threshold: smaller is
-stricter.</li>
+stricter. The <b>Tail strictness</b> of the Train page sets it for every
+gate without a tail fraction of its own.</li>
 <li><b>robust_tail</b>: as tail, but the width of the negative population
 is measured from the whole of its lower half instead of its few lowest
 events, so outliers below the negatives hardly move the threshold. The
@@ -231,7 +232,7 @@ channel with no such sample keeps its W.</li>
 <li><b>Reset to the experiment's transforms</b> returns to the main
 window's scales.</li>
 <li><b>Apply the model's transforms</b> uses the scales a saved model was
-trained in. It is available after <b>Load saved model…</b> on the
+trained in. It is available after <b>Load saved model</b> on the
 Import/Setup page, when the model stores them.</li>
 <li>Imported shapes and trained boundaries move with a scale, so they stay
 on the same events.</li>
@@ -250,16 +251,17 @@ populations in a fixed panel. To discover populations you do not know in
 advance, use clustering instead [1, 3].</p>
 <h4>What to do here</h4>
 <ol>
-<li>Bring in a gating strategy in one of three ways:
+<li>Under <b>Make or load gates</b>, choose one of three ways to get a gating
+strategy:
 <ul>
-<li><b>Import from Unmixed Data</b>: the gates drawn on the Unmixed Data
-plots.</li>
-<li><b>Import FlowJo…</b>: a FlowJo workspace (.wsp) or template
-(.wspt).</li>
-<li><b>Load saved model…</b>: a model trained before, in this experiment or
+<li><b>From marker names</b>: no drawn gates at all. Tick the cell types you
+want, or press <b>Select all</b>, then <b>Make the gates</b>.</li>
+<li><b>Import gates</b>: gates drawn in a FlowJo workspace (.wsp) or template
+(.wspt), or on the Unmixed Data plots.</li>
+<li><b>Load saved model</b>: a model trained before, in this experiment or
 another.</li>
 </ul></li>
-<li>Check the gate list. Each row is one gate, coloured by its status:
+<li>Check the gates under <b>Gate hierarchy</b>. Each row is one gate, coloured by its status:
 <span style="color:#c0392b">red</span> imported (applies its shape as
 drawn), <span style="color:#946100">amber</span> converted but not trained,
 <span style="color:#0a7a23">green</span> trained.</li>
@@ -272,6 +274,60 @@ that can be calculated, and convert it.</li>
 <li>Every gate is listed under the parent you expect.</li>
 <li>The X and Y columns show the markers you expect.</li>
 <li>No gate is marked ⚠ Overlap (a population defined twice).</li>
+</ul>
+
+<h4>Details: gates from marker names</h4>
+<ul>
+<li>The antigens in the Spectral Model say which markers are stained. The
+cell type database says which markers define a cell type: T cells are CD3+
+CD19−, CD8 T cells are the CD8+ CD4− of them.</li>
+<li><b>Stacked markers</b> are two or more markers on one fluorophore, told
+apart by the cells they are on, such as CD4 on T cells and IgM on B cells.
+Write them as one antigen in the Spectral Model with the same sign between
+them throughout, e.g. <i>CD4_IgM</i>, and choose that sign under <b>Stacked
+markers written with</b>. The number of channels found stands beside it, and
+pointing at it lists them. The choice is kept for all experiments.</li>
+<li>The populations are shown as a tree. Ticking one ticks those it is gated
+from; unticking one unticks those below it. After a search, <b>Select all</b>
+ticks only what was found.</li>
+<li><b>Gates that will be made</b> follows your choice. Double-click the
+markers of a population there to change its definition, or add a population of
+your own below any of them: + is above the threshold, − below it, hi the
+brighter part of the positive cells and dim the part below that.</li>
+<li><b>Take names from FlowJo</b> uses only the population names of a
+workspace. Its drawn gates are left out, which helps when they were drawn
+for other samples or another instrument.</li>
+<li>The first training also runs <b>Auto-transform</b> on the training
+events, for every axis still at the default width. Without it the negative
+cells of a dim marker can be squeezed together or split in two, and thresholds
+end up in the wrong place. Axes you have set yourself stay as they are.</li>
+<li>How each threshold is found depends on what is expected of the marker. A
+marker that splits a population into two clear groups gets a threshold
+between them. A marker on few cells gets one at the edge of the negative
+cells.</li>
+<li>CXCR5 and PD-1 on human CD4 T cells are cut by <i>blend</i>, where the
+shoulder of positive cells begins, because follicular helper cells do not form
+a group of their own in blood. Follicular regulatory cells are few and get the
+same two thresholds.</li>
+<li>In training, each threshold is checked against how the cells really lie:
+two groups, one group, or a group with a shoulder. It is adapted where this
+differs from what was expected.</li>
+<li>Some thresholds are borrowed from a population that shows the marker more
+clearly, such as CD27 on NK cells for B cells. When a borrowed threshold lies
+above the middle of the positive cells, it is not used, and the threshold is
+calculated on the cells themselves.</li>
+<li>Basophils are gated after NK cells are taken out when their CD123 shares
+a fluorophore with an NK cell marker such as T-bet. Their CD123 threshold comes from
+dendritic cells, where plasmacytoid cells are the bright group. cDC1 are the
+few cells brightest for CD141.</li>
+<li>Plasmablasts and mouse microglia get an elliptical outline when the
+cells form a group of their own, because straight thresholds cut them
+badly.</li>
+<li>A population of one tissue, such as microglia, is gated only in samples
+whose names mention that tissue, or no tissue at all.</li>
+<li>Look through the gates after training as you would look through a
+colleague's. Expected expression comes from typical human and mouse
+samples, and yours may differ.</li>
 </ul>
 
 <h4>Details: importing from the main plots</h4>
@@ -293,7 +349,7 @@ coordinates. Entirely above the channel's zero is the positive side. Reaching
 zero or below is the negative side.</li>
 <li>How each gate is converted to a trainable gate is described in the
 Hierarchy page's help.</li>
-<li><b>Refresh from Unmixed Data</b> adds gates drawn since the last import and
+<li><b>Add new gates from Unmixed Data</b> adds gates drawn since the last import and
 keeps the settings you have changed. Gates no longer on the main plots are
 marked stale rather than deleted.</li>
 <li><b>Import selected from Unmixed Data…</b> adds only the gates you tick,
@@ -425,8 +481,8 @@ drawn (left) and in its trainable form (right), level with each other.</li>
 to trainable</b>. Where it does not, choose another algorithm, change the
 <b>Tail fraction</b> or <b>Factor</b>, or choose <b>replicate</b> with a
 reference population.</li>
-<li>Or click <b>Convert all to trainable</b> to accept every proposal at
-once, then look through the populations that still need attention.</li>
+<li>Or click <b>Convert all to trainable</b> to accept every good
+proposal at once (poor matches stay as drawn, marked ⚠), then look through the populations that still need attention.</li>
 <li>Click <b>Flag conversions</b> and <b>Flag overlaps</b> to mark the gates
 to look at (⚠).</li>
 <li>When every population in the tree is amber or green, go to the
@@ -466,8 +522,10 @@ populations on one side only is drawn on that side only.</li>
 <span style="color:#c82878">bimodal</span>,
 <span style="color:#8c5f28">kde_min</span> and
 <span style="color:#1ea032">imported</span>.</li>
-<li><b>Tail fraction</b> starts at 0.0001. The arrows step by factors of
-ten, and any other value can be typed. <b>Factor</b> multiplies the
+<li><b>Tail fraction</b> starts at the <b>Tail strictness</b> of the Train
+page (0.0001 unless you changed it) and follows it until you set another
+value here. The arrows step by factors of ten, and any other value can be
+typed. <b>Factor</b> multiplies the
 calculated threshold in raw units (for example 2 for a stricter
 plasmablast gate).</li>
 <li>The tail algorithm uses the whole axis. The others ignore the lowest 1%
@@ -497,7 +555,10 @@ as drawn</b> reverses it. <b>Split…</b> replaces a 2dsep gate with
 sequential 1dsep gates. The red <b>−</b> deletes a gate and the gates below
 it, after asking.</li>
 <li><b>Convert all to trainable</b> first checks every gate on the review
-samples. Click it again to stop.</li>
+sample. Click it again to stop. A gate stays as drawn, and is marked ⚠, when
+any of its populations would share less than half its cells with the shape as
+drawn; choose <b>Flagged conversions</b> under <b>Show</b> to list these. You
+can still convert one yourself with <b>Convert to trainable</b>.</li>
 </ul>
 
 <h4>Details: replicated thresholds</h4>
@@ -525,17 +586,54 @@ kept. The algorithm's tooltip gives the reason.</p>
 <i>mixture</i>; a histogram gate uses the counts recorded at import
 (<i>mixture</i> when more than 25% of the parent is positive, else
 <i>tail</i>).</li>
-<li>Every threshold axis is tried with <i>tail</i> and with a
-two-component <i>mixture</i>, and each is scored by how well its threshold
-reproduces the shapes as drawn (the share of events the calculated and the
-drawn populations have in common). <i>Tail</i> is the default: an axis takes
-a <i>mixture</i> only when the mixture agrees at least 0.05 better. The
-algorithm's tooltip gives both scores.</li>
-<li>When sibling gates draw two distinct edges on the same channel (a
-positive gate and a brighter gate above it), the gate with the lower edge
-is also tried with a three-component <i>mixture</i> cut between the lower
-two components, the gate with the upper edge cut between the upper
-two.</li>
+<li><b>Candidates.</b> Every threshold axis is tried with <i>tail</i>,
+<i>blend</i> and a two-component <i>mixture</i>. Each is scored by how well its
+threshold reproduces the shapes as drawn: for each population, the cells in
+both the drawn and the calculated gate, divided by the larger of the two, and
+the mean of these over the populations (1 is a perfect match). <i>Tail</i> is
+the default. An axis takes another algorithm only when that agrees at least
+0.05 better, so that small chance differences do not decide. Scores are
+calculated on at most 10,000 cells of the parent; training uses them all.</li>
+<li><b>Outliers below the negatives.</b> A few cells far below zero widen the
+negatives as <i>tail</i> sees them and push its threshold up.
+<i>Robust_tail</i> becomes the default where <i>tail</i> lies more than three
+times as far above the negatives' peak as <i>robust_tail</i> does.</li>
+<li><b>Mostly positive populations.</b> When more than 40% of the parent is
+drawn positive (CD3 on lymphocytes, for example), few negative cells are left
+to place the threshold, and <i>tail</i> can take the positive cells for the
+negatives. The gate is then also tried with <i>replicate</i>: a
+<i>mixture</i> on up to four populations above it, no further up than the
+anchor, in which at most 80% of the cells are positive. The nearest one is the
+default. Another algorithm has to agree 0.05 better, or 0.10 better where at
+most half of that population is positive. Gates drawn at the same place use
+the same population. Where the marker is known to be on most cells of the
+type, <i>tail</i> is not tried.</li>
+<li><b>Three brightness levels.</b> A three-component <i>mixture</i> (cut
+between the lower two or the upper two) is tried where the marker is known to
+have a dim and a bright population (CD56 on NK cells), or where sibling gates
+draw two distinct edges on the same channel. It is tried only if the cut stays
+within 0.1 of the axis when it is calculated on a different number of
+cells.</li>
+<li><b>Rare populations.</b> A marker of a two-marker gate drawn on less than
+10% of the parent is not tried with a two-component <i>mixture</i>, which
+needs a positive population of its own.</li>
+<li><b>Memory cells.</b> For CD4 T cells, the threshold of CCR7 or CD62L
+against CD45RA or CD45RO is calculated on the memory cells: nearly all naive
+cells are positive and hide the negative ones.</li>
+<li><b>Slopes.</b> A gate drawn on two markers is proposed with sloped
+thresholds that follow the negatives along the other marker, because spillover
+spread raises the negatives where the other marker is bright. An axis stays
+straight when a straight threshold agrees at least 0.10 better, and for pairs
+where the marker itself changes along the other (IgD and CD27, CD38 and CD24,
+CD21 and CD27).</li>
+<li><b>Fixed rules.</b> FOXP3 against CD127, CD56 against CD16 on NK cells,
+CD3 against CD27 on B cells and CD123 against CD45 get a threshold calculated
+separately on the cells negative and positive for the second marker, joined by
+a slope. Below the CD16 negative cells the CD56 threshold stays level, since
+the few cells there are too few to show where they end. CD123 against CD45 converts to a <i>1dsep</i> gate on CD123.</li>
+<li>The cell types come from the names of the populations and the markers from
+the antigens in the spectral model. Without them the rules above that depend
+on known expression are skipped.</li>
 <li><b>1dsep</b> with less than 5% of the parent below zero and more than
 40% drawn positive: the parent's own events cannot place the threshold, so
 it is <i>replicate</i>d from the anchor population. A red line then asks
@@ -562,7 +660,9 @@ the events in each shape's band on the other parameter converts to
 <i>1dsep</i> on the other parameter (for example a CD3 rectangle spanning
 the whole CD20 range). Edges that leave out more, such as a side scatter
 edge that keeps lymphocytes out of a granulocyte gate, keep the gate
-<i>2dsep</i>.</li>
+<i>2dsep</i>. For a single shape only the edge towards the other cells counts,
+unless both edges leave out more than 5% of the parent. A single shape over
+three quadrants stays <i>2dsep</i>.</li>
 <li>A 2dsep gate with one population on a whole side of one parameter and
 one population in each quadrant of the other side is <b>split</b> into
 sequential 1dsep gates when converted: that parameter first (its other side
@@ -636,10 +736,12 @@ population and shows the gates drawn on it.</li>
 by name, marker, channel or algorithm. <b>Show</b> narrows it as on the
 Import/Setup page.</li>
 <li><b>Flag conversions</b> compares each gate's imported shape with its
-trainable form on the review sample. It flags the gate when a threshold
-moves more than the set distance (in transformed units) or a population's
-share of its parent changes by more than the set number of percentage
-points.</li>
+trained boundary (its trainable form, before training) on the review sample.
+It flags the gate when a threshold moves more than the set distance (in
+transformed units), when a population's share of its parent changes by more
+than the set number of percentage points, or when a population shares less
+than half of its cells with the shape as drawn. The last catches rare
+populations, such as plasmablasts.</li>
 <li><b>Flag overlaps</b> looks for populations defined twice: two
 populations, neither below the other, that share at least the set share of
 their events. A branch defined twice is reported once. The Import/Setup
@@ -696,6 +798,12 @@ your experiment. Controls are hidden unless <b>Show controls</b> is
 ticked.</li>
 <li>Set <b>Events per sample</b>. Each sample gives the same number of
 events, so a large file cannot dominate. <i>All</i> uses every event.</li>
+<li>Choose the checks (optional). <b>Backgate thresholds</b> moves thresholds
+that cut into the populations below them. <b>Check stability</b> marks gates
+that change with the samples used.</li>
+<li>Set the <b>Tail strictness</b> (optional): how many negative cells every
+tail threshold may leave above it. The default, 0.01%, is the strictest.
+Try 0.1% or 1% when the thresholds cut off dim positive cells.</li>
 <li>Click <b>Calculate Gates</b>.</li>
 <li>Open <b>Gate boundaries</b> and look through the tiles, with the
 hierarchy on their left. To move a boundary, click a tile's
@@ -726,6 +834,42 @@ Transforms page's scales.</li>
 first three levels to begin with. Expand a population to show the gates
 drawn on it, or select it to jump to them. Threshold lines take the colour
 of their algorithm.</li>
+<li><b>Backgating</b> finds each population again without the marker of the
+gate being checked, and looks at where its cells lie on that marker. When
+the threshold loses more than 3% of them, it moves to the far edge of the
+population, but not into other cells, and the gates are calculated again. A
+move is at most 0.3 of the plot's width (0.15 for viability and CD45). It is
+kept as the gate's threshold shift, so new samples get it too. It is ticked
+by itself for gates made from marker names.</li>
+<li><b>Tail strictness</b> is the tail fraction of every gate without one of
+its own. A tail threshold measures the centre and the width of the negative
+population and goes as many widths above the centre as leave this fraction of
+a normal distribution above it: 3.7 widths for 0.01%, 3.1 for 0.1%, 2.3 for 1%
+and 1.6 for 5%. It applies to <i>tail</i>, <i>robust_tail</i>,
+<i>positive_tail</i>, <i>blend</i> and sloped thresholds, also where
+backgating, the stability check or a recalculated gate on the Run page work
+them out again. Straight <i>mixture</i>, <i>kde_min</i> and <i>otsu</i>
+thresholds and thresholds set by hand do not depend on it. Gates with a value
+of their own keep it and are counted beside the setting; gates made from
+marker names give 1% to regulatory T cells, CD8 T cells and NK cells, which
+are often only a little brighter than the negative cells. Hover over a tile's
+name to see the tail fraction it was calculated with. After a change the gates
+that depend on it have to be calculated again before gating samples; setting
+it back brings the trained gates back into use. The value is saved with the
+model.</li>
+<li>A cell type told only by a marker it lacks (CD8 T cells gated as CD4
+negative T cells) moves a gate higher up only when a marker between the two is
+positive on it. Without the CD3 gate, every CD4 negative cell would look like a
+CD8 T cell.</li>
+<li><b>Check stability</b> splits the training samples into two halves, up
+to ten times, and calculates every gate on each half. The two versions are
+applied to the same cells. A gate is marked when the cells they agree on
+fall below half (F-measure under 0.5) in any split. More training samples,
+or samples more alike, usually help.</li>
+<li>A <b>⚠</b> on a tile asks for a second look and changes nothing. Besides
+unstable gates it marks thresholds with fewer than 1 in 1,000 cells on one
+side: the marker may be absent, or the threshold may have missed its
+population. Hover over the tile's name to read why.</li>
 <li>A gate whose parent population has too few events is reported in the
 status line, and the gates below it are skipped.</li>
 <li>The tree's search box and <b>Show</b> work as on the Import/Setup
@@ -734,7 +878,7 @@ page.</li>
 trained so far. <b>Calculate Gates</b> then offers to <b>Resume</b> (train
 the rest on the same pooled events) or <b>Overwrite</b> (train every gate
 again). A paused run can be resumed only while the training samples, events
-per sample, gates and scales are unchanged.</li>
+per sample, tail strictness, gates and scales are unchanged.</li>
 <li>When some gates are trained already (after you add or edit gates),
 <b>Calculate Gates</b> offers to train only the gates that need it: those
 not trained, those changed since they were trained, and the gates below or
@@ -762,7 +906,7 @@ to keep a record of the model your results came from.</p>
 <ol>
 <li>Check the gate summary: every gate should be trained.</li>
 <li>Click <b>Save Model…</b> and choose a file name.</li>
-<li>In another experiment, open it with <b>Load saved model…</b> on the
+<li>In another experiment, open it with <b>Load saved model</b> on the
 Import/Setup page.</li>
 </ol>
 
@@ -992,9 +1136,60 @@ refitting.</li>
 <li><b>Restore defaults</b>, at the top of the settings, puts the tests and
 their options, the thresholds, TREAT, the FDR correction and <i>Leave out
 flagged samples</i> back to their defaults. Comparisons, reference group,
-pairing and covariates are kept.</li>
+mixed chimera settings, pairing and covariates are kept.</li>
 <li>The same framework has been used in systems-immunology studies of flow
 cytometry cohorts [6, 7].</li>
+</ul>
+
+<h4>Details: mixed chimeras (CD45.1 and CD45.2)</h4>
+<p>In a mixed chimera every mouse holds cells of two donors, for example
+CD45.1 wild-type cells and CD45.2 knockout cells. Both grew in the same
+mouse, so the wild-type cells are the control for everything that differs
+from mouse to mouse: infection, engraftment, staining.</p>
+<ul>
+<li><b>Mixed chimera</b> is set to <i>Automatic</i>: it switches on when the
+model has a CD45.1/CD45.2 gate below the cell types and at least three
+samples hold both donors (2% of either or more). The reference donor is the
+CD45.1+ one until you choose another. Cells positive for both are left
+out unless you choose them.</li>
+<li>Each donor's cells are counted on their own. For CD4 Treg cells the
+question is: what share of the knockout donor's CD4 T cells are Treg cells,
+against the share of the wild-type donor's CD4 T cells in the same tube? A mouse
+in which one donor engrafted better does not count as a difference.</li>
+<li><b>Knockout chimeras against control chimeras</b>, listed first and
+written like <i>KO (CD45.1- over CD45.1+) vs WT (CD45.1- over CD45.1+)</i>:
+is the difference between the two donors larger or smaller than in control
+chimeras made from two wild-type donors? This is the comparison to report
+where there are control chimeras. The two donors differ in more than the
+knocked-out gene, because the CD45.1 strain carries other linked genes and
+the marrow was prepared separately; the control chimeras have the same
+differences, so they cancel.</li>
+<li><b>One donor against the other in one group</b>, written like <i>KO CD45.1- vs
+KO CD45.1+</i>: do the donors differ within these mice? In the control
+chimeras it shows which cell types differ between the strains without any
+knockout.</li>
+<li>In the figures each group keeps its colour: the compared donor in the
+full colour and the reference donor in a light tint of it. The sample PCA
+also draws the compared donor as triangles and the reference donor as
+circles.</li>
+<li>If a mouse gave several samples, such as several tissues, add a
+covariate that names the mouse and choose it under <b>Pair samples by</b>.
+Otherwise each tissue counts as a separate mouse and the p-values are too
+small.</li>
+<li><b>The statistics</b>: each sample gives one value per population, the
+log2 odds in the compared donor minus the log2 odds in the reference donor
+(for markers, the difference in medians). One moderated linear model [1, 2]
+with a mean per group is fitted to these values, with the covariates and
+with the mouse as a random effect. The tests are of each mean against zero
+and of the differences between the means. The parent of a population is the
+nearest one above it that has a donor gate, and it needs <b>Min. parent
+events</b> cells of both donors. Counts always use the moderated log
+odds.</li>
+<li>The Enrichment page then compares the donors in the same way.</li>
+<li>Whether one donor's cells are a larger part of a cell type in knockout
+than in control chimeras is a different question, answered with
+<b>Mixed chimera</b> <i>Off</i>. That result includes how well each donor
+engrafted.</li>
 </ul>
 
 <h4>Details: trends with a numeric variable</h4>
@@ -1244,7 +1439,8 @@ the Results page.</p>
 <h4>What to do here</h4>
 <ol>
 <li>Make sure the Results page has your groups. A comparison needs at least
-<b>30 samples</b> in its two groups and <b>10 in each</b>.</li>
+<b>30 samples</b> in its two groups and <b>10 in each</b>. Mixed chimeras
+need three mice in each group (see <i>Details: mixed chimeras</i>).</li>
 <li>Keep the bundled library, or click <b>Choose library…</b> for your
 own.</li>
 <li>Click <b>Check matching</b> to see how each population maps to a
@@ -1351,6 +1547,45 @@ score and the self-contained statistic each gave 4–7% of states below 0.05
 size the share of members in the leading edge, ringed when FDR is below the
 threshold. The leading edge is the set of members that drive the
 score.</li>
+</ul>
+
+<h4>Details: mixed chimeras (CD45.1 and CD45.2)</h4>
+<p>When the Results page compares the two donors inside each sample, so does
+this page, with the same comparisons. Every feature becomes a donor
+difference: its value in the compared donor's cells minus its value in the
+reference donor's cells from the same tube.</p>
+<ul>
+<li><b>Lost</b> in <i>KO (CD45.1- over CD45.1+) vs WT (CD45.1- over
+CD45.1+)</i> means that the knockout cells have less of the state than the
+wild-type cells beside them, beyond any difference between the donors in the
+control chimeras.</li>
+<li>Abundance is the share of that donor's cells in the anchor population, so
+engraftment does not count. CD45.1 and CD45.2 themselves are left out.</li>
+<li><b>With enough mice</b>, the p-values come from shuffling, as for other
+experiments, but mouse by mouse. Between groups, whole mice change group.
+Within one group the two donors change places in a random choice of mice: if
+the donors do not differ, it does not matter which one is called the
+knockout. This gives 2 to the power of the number of mice arrangements, so
+seven mice reach the 100 that <i>Least distinct labellings</i> asks for.</li>
+<li><b>With fewer mice</b>, only the competitive test (CAMERA [5]) is made,
+and the NES, p, FDR and self-contained columns are hidden. It asks whether
+the state's features changed more than the other features. It needs no
+shuffling, because it takes the correlation between the features from the
+variation left within the groups. It trusts the statistical model more than
+shuffling does, so look at the members of a state before you believe
+it.</li>
+<li>Several tissues of a mouse are not separate evidence: the mouse is a
+random effect in the model of each feature, and the degrees of freedom of
+CAMERA are the number of mice less the number of groups. In experiments
+simulated from 8 mice with six tissues each, without any donor effect, 3% of
+states were below 0.05 (5% expected; 10% when samples were counted instead
+of mice). When the donors were exchanged at random in the mice themselves it
+was 8%, and none of those passed the FDR.</li>
+<li>When nearly everything differs between the donors, few states change
+more than the rest, so CAMERA can miss a state that has clearly changed. The
+<i>Mean t</i> column shows how strongly its members changed.</li>
+<li>Coherence is not calculated for donor differences, and a trend with a
+numeric variable uses whole samples.</li>
 </ul>
 
 <h4>Details: enrichment with a numeric variable (age, time)</h4>

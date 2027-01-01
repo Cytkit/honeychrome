@@ -784,6 +784,7 @@ class SpectralAutoGenerator(QObject):
         self.insufficient_events_warnings = []         # tubenames; shown once at end of run()
         self.mismatched_controls = []                  # tubenames lacking the experiment's channels; shown once at end of run()
         self.missing_controls = []                     # control files no longer on disk; shown once at end of run()
+        self.unscaled_controls = []                    # (tubename, channel) whose peak channel has no fluorescence scale
         self.low_events = LowEventLog(controller, bus, collect=True)   # shown once at end of run()
 
         self.progress_target = len(self.samples['single_stain_controls'])
@@ -804,6 +805,12 @@ class SpectralAutoGenerator(QObject):
             self.generationFinished.emit()
 
     def _generate(self):
+        if not self.fluorescence_channel_ids:
+            self._report_warning(
+                'No fluorescence channels are in use, so spectral controls could not be made.\n\n'
+                'By default only area channels (names ending in -A) are used. If your files hold height channels '
+                'only, choose "Using all fluorescence channels" above the spectral model and try again.')
+            return
         self.get_unstained_negative(particle_type='Cells')
         self.get_unstained_negative(particle_type='Beads')
         if self.unstained_negative is None:
@@ -877,6 +884,14 @@ class SpectralAutoGenerator(QObject):
                 f'The following control file(s) are no longer in the experiment folder, so no '
                 f'spectral control was made for them: {paths}.\n\n'
                 f'Refresh the sample list, or put the files back.'
+            )
+
+        if self.bus and self.unscaled_controls:
+            names = ', '.join(f'"{name}" ({channel})' for name, channel in self.unscaled_controls)
+            self._report_warning(
+                f'The brightest channel of the following control(s) has no fluorescence scale, so no spectral '
+                f'control was made for them: {names}.\n\n'
+                f'On the Raw Data tab, right-click a plot of that channel and choose "Reset Axes", then try again.'
             )
 
         low_event_text = self.low_events.text()
@@ -1128,6 +1143,15 @@ class SpectralAutoGenerator(QObject):
                             f'(af_ref={af_ref_source}, fluor_peak_idx={fluor_peak_idx})'
                         )
 
+                        channel_scale = self.raw_gating.transformations.get(channel_x)
+                        if channel_scale is None:
+                            axis = (self.controller.raw_transformations or {}).get(channel_x)
+                            logger.error(f'generate_spectral_control: no fluorescence scale for peak channel '
+                                         f'{channel_x} (axis type {getattr(axis, "id", None)}, '
+                                         f'known to gating: {channel_x in self.raw_gating.transformations})')
+                            self.unscaled_controls.append((tubename, channel_x))
+                            return False
+
                         # Derive gate ranges from the peak channel distribution.
                         # fl_top / fl_bottom mirror the percentile approach in get_best_channel.
                         peak_vals = pos_events_all[:, fluor_peak_idx]
@@ -1146,14 +1170,14 @@ class SpectralAutoGenerator(QObject):
                         fl_top[1] = min(fl_top[1], sat_threshold)
                         fl_top[0] = min(fl_top[0], fl_top[1] * 0.95)  # keep lower edge below upper
 
-                        pos_range_min = self.raw_gating.transformations[channel_x].apply(np.array([fl_top[0]]))[0]
-                        pos_range_max = self.raw_gating.transformations[channel_x].apply(np.array([fl_top[1]]))[0]
+                        pos_range_min = channel_scale.apply(np.array([fl_top[0]]))[0]
+                        pos_range_max = channel_scale.apply(np.array([fl_top[1]]))[0]
                         pos_dim_x = Dimension(channel_x, range_min=pos_range_min, range_max=pos_range_max, transformation_ref=channel_x)
                         positive_gate_label = 'Pos ' + label
                         positive_gate = gates.RectangleGate(positive_gate_label, dimensions=[pos_dim_x])
 
-                        neg_range_min = self.raw_gating.transformations[channel_x].apply(np.array([fl_bottom[0]]))[0]
-                        neg_range_max = self.raw_gating.transformations[channel_x].apply(np.array([fl_bottom[1]]))[0]
+                        neg_range_min = channel_scale.apply(np.array([fl_bottom[0]]))[0]
+                        neg_range_max = channel_scale.apply(np.array([fl_bottom[1]]))[0]
                         neg_dim_x = Dimension(channel_x, range_min=neg_range_min, range_max=neg_range_max, transformation_ref=channel_x)
                         negative_gate_label = 'Neg ' + label
                         negative_gate = gates.RectangleGate(negative_gate_label, dimensions=[neg_dim_x])

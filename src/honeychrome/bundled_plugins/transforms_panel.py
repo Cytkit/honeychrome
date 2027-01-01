@@ -194,6 +194,28 @@ def parks_moore_w(arrays, top: float, decades: float) -> float | None:
     return max(0.0, min(decades / 2.0, w))
 
 
+def auto_width_changes(events, counts, channels, transforms: dict) -> tuple[dict, list]:
+    """Logicle widths for the channels nobody has set a width for.
+
+    *events* (pooled, untransformed, one column per channel of *channels*)
+    and *counts* ({sample: n events}, in pooling order) give the width of
+    parks_moore_w for every logicle channel of *transforms* ({channel:
+    Transform}) that still has the default width; a width of the user's own
+    is left alone. Returns ({channel: transform parameters}, channels
+    without a negative population to set the width from)."""
+    found, skipped = {}, []
+    for i, ch in enumerate(channels):
+        tr = transforms.get(ch)
+        if tr is None or tr.id != 1 or tr.logicle_w != hc_settings.logicle_w:
+            continue
+        w = parks_moore_w(split_by_counts(events[:, i], counts), tr.scale_t, tr.logicle_m)
+        if w is None:
+            skipped.append(ch)
+        elif round(w, 3) != tr.logicle_w:
+            found[ch] = {**transform_params(tr), 'logicle_w': round(w, 3)}
+    return found, skipped
+
+
 def split_by_counts(events, counts) -> list:
     """Pooled *events* (one column, or rows) split back into one array per
     sample; *counts* is {key: n events} in pooling order."""

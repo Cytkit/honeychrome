@@ -89,6 +89,7 @@ import pandas as pd
 
 from honeychrome.controller_components import differential_stats as ds
 from honeychrome.controller_components import moderated_stats as ms
+from honeychrome.controller_components.user_errors import AnalysisInputError
 
 log = logging.getLogger(__name__)
 
@@ -214,7 +215,7 @@ class _Shape:
         if shape == 'points':
             self.levels = np.unique(x)
             if self.levels.size < 2:
-                raise RuntimeError("The variable has a single value over these samples.")
+                raise AnalysisInputError("The variable has a single value over these samples.")
             self.k = self.levels.size - 1
         else:
             self.spline = SplineBasis(x, 1 if shape == 'line' else k,
@@ -445,8 +446,8 @@ def trend_design(samples, time, *, variable: str = 'time', scale: str = 'linear'
     rows = np.flatnonzero(keep)
     n = rows.size
     if n < MIN_TREND_SAMPLES:
-        raise RuntimeError(f"Only {n} sample(s) have a value for '{variable}'; a trend needs "
-                           f"at least {MIN_TREND_SAMPLES}.")
+        raise AnalysisInputError(f"Only {n} sample(s) have a value for '{variable}'; a trend needs "
+                                 f"at least {MIN_TREND_SAMPLES}.")
     t = t_all[rows]
     x = _transform(t, scale)
     groups = [groups_all[i] for i in rows]
@@ -454,8 +455,8 @@ def trend_design(samples, time, *, variable: str = 'time', scale: str = 'linear'
     base = baseline if baseline in order else order[0]
     order = [base] + [g for g in order if g != base]
     if interaction and len(order) != 2:
-        raise RuntimeError("A group × trend test needs exactly two groups; "
-                           f"these samples have {len(order)}.")
+        raise AnalysisInputError("A group × trend test needs exactly two groups; "
+                                 f"these samples have {len(order)}.")
     pairing = [pairing_vec[i] for i in rows] if pairing_vec is not None else None
     if pairing is not None:
         multi = pd.Series(pairing).value_counts().max() > 1
@@ -539,12 +540,12 @@ def run_trend(data_df: pd.DataFrame, time, *, variable: str = 'time', unit: str 
     X_s, cols_s, X_l, cols_l = d.X_s, d.cols_s, d.X_l, d.cols_l
     Y = data_df.iloc[rows].to_numpy(dtype=float).T
     if Y.shape[0] < 3:
-        raise RuntimeError("A trend test needs at least three features.")
+        raise AnalysisInputError("A trend test needs at least three features.")
     try:
         f_shape = ms.f_test(Y, X_s, cols_s)
         f_line = ms.f_test(Y, X_l, cols_l)
     except ValueError as exc:
-        raise RuntimeError(f"{exc} Too few features have enough observed samples to fit.") from exc
+        raise AnalysisInputError(f"{exc} Too few features have enough observed samples to fit.") from exc
     slope_fit = f_line.fit
     j = cols_l[0]
     slope = slope_fit.coefficients[:, j]
@@ -826,7 +827,7 @@ def fit_composition(counts: pd.DataFrame, time, *, variable: str = 'time', unit:
     counts = counts.astype(float)
     parts = [str(c) for c in counts.columns]
     if len(parts) < 2:
-        raise RuntimeError("A composition needs at least two populations.")
+        raise AnalysisInputError("A composition needs at least two populations.")
     notes: list[str] = []
     total = counts.sum(axis=1, min_count=len(parts))
     usable = (total > 0).to_numpy() & counts.notna().all(axis=1).to_numpy()

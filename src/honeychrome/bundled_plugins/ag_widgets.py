@@ -17,6 +17,8 @@ Gating plugins
                           algorithms' thresholds are drawn on the plots.
   • FilterBar           — text search with a "show" filter, for long tables
                           and trees.
+  • WrapRow             — row of widgets that continues on the next line when
+                          the window is too narrow for all of them.
   • DecadeSpinBox       — spin box for small fractions that steps by factors
                           of ten and accepts any typed value.
 
@@ -26,7 +28,7 @@ treat it as a tab.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractScrollArea, QApplication, QComboBox, QDoubleSpinBox,
@@ -35,11 +37,12 @@ from PySide6.QtWidgets import (
 )
 
 import honeychrome.settings as settings
+from honeychrome.view_components.profiles_viewer import FlowLayout
 
 __all__ = ['make_concertina', 'add_concertina_page', 'SquareHolder',
            'zoom_axis_transform', 'PopulationTree', 'block_wheel',
            'algorithm_combo', 'colour_algorithm_items', 'set_combo_colour', 'FilterBar',
-           'text_matches', 'DecadeSpinBox']
+           'text_matches', 'DecadeSpinBox', 'WrapRow']
 
 
 # ---------------------------------------------------------------------------
@@ -58,16 +61,77 @@ def make_concertina() -> QToolBox:
 
 def add_concertina_page(toolbox: QToolBox, page: QWidget, title: str,
                         tooltip: str = '') -> int:
-    """Add *page* to *toolbox* inside its own scroll area; returns its index."""
+    """Add *page* to *toolbox* inside its own scroll area, which scrolls
+    sideways only when the page cannot be made narrow enough; returns its
+    index."""
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
-    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     scroll.setWidget(page)
     index = toolbox.addItem(scroll, title)
     if tooltip:
         toolbox.setItemToolTip(index, tooltip)
     return index
+
+
+# ---------------------------------------------------------------------------
+# Wrapping rows
+# ---------------------------------------------------------------------------
+
+class _WrapLayout(FlowLayout):
+    """FlowLayout that centres the widgets of a line on it, takes no room for
+    hidden ones and asks for no more height than its lines need."""
+
+    def _shown(self):
+        return [i for i in self.itemList if not i.isEmpty()]
+
+    def sizeHint(self):
+        sizes = [i.sizeHint() for i in self._shown()]
+        if not sizes:
+            return QSize(0, 0)
+        return QSize(sum(s.width() for s in sizes) + self.spacing() * (len(sizes) - 1),
+                     max(s.height() for s in sizes))
+
+    def minimumSize(self):
+        sizes = [i.minimumSize() for i in self._shown()]
+        return QSize(max((s.width() for s in sizes), default=0),
+                     max((s.height() for s in sizes), default=0))
+
+    def doLayout(self, rect, testOnly=False):
+        lines, x = [[]], 0
+        for item in self._shown():
+            width = min(item.sizeHint().width(), rect.width())
+            if lines[-1] and x + width > rect.width():
+                lines.append([])
+                x = 0
+            lines[-1].append((item, x, width))
+            x += width + self.spacing()
+        y = rect.y()
+        for line in lines:
+            height = max((item.sizeHint().height() for item, _x, _w in line), default=0)
+            if not testOnly:
+                for item, x, width in line:
+                    own = item.sizeHint().height()
+                    item.setGeometry(QRect(QPoint(rect.x() + x, y + (height - own) // 2),
+                                           QSize(width, own)))
+            y += height + self.spacing()
+        return max(y - self.spacing() - rect.y(), 0)
+
+
+class WrapRow(QWidget):
+    """A row of *widgets* that continues on the next line when they do not fit."""
+
+    def __init__(self, *widgets, parent=None):
+        super().__init__(parent)
+        self._flow = _WrapLayout(self, margin=0, spacing=6)
+        policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        for w in widgets:
+            self.addWidget(w)
+
+    def addWidget(self, widget):
+        self._flow.addWidget(widget)
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +359,8 @@ class FilterBar(QWidget):
             row.addWidget(QLabel("Show:"))
             self.combo = block_wheel(QComboBox())
             self.combo.setToolTip('Show only some kinds of entry.')
+            # As wide as its entries where there is room, narrower where there is not
+            self.combo.setMinimumWidth(80)
             for key, label in modes:
                 self.combo.addItem(label, key)
             row.addWidget(self.combo, stretch=1)

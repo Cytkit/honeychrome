@@ -954,6 +954,29 @@ def test_majority_line_reads_its_width_from_the_cells_and_refuses_a_marker():
     assert fmc.majority_line(x, marker, sd, 2.0)[1] > 0.05
 
 
+def test_a_settled_tandem_is_corrected_again_only_where_its_parent_lies_below_zero():
+    # a reference row with 0.03 too much of the parent puts the cells below zero, one with too little above it
+    for injected, below, left in ((0.03, 0.0, -0.03), (0.03, 0.01, 0.0), (0.03, 0.04, -0.03), (-0.03, 0.01, 0.03)):
+        truth, wrong, names, unstained, stained, _ab = experiment(injections=(('Dye 4', 'Dye 3', injected),))
+        res = run(wrong, names, unstained, stained,
+                  fmc.FixSettings(tandem_majority=0.75, line_min_slope=0.05, tandem_majority_below=below),
+                  tandems=[(4, 3)], majority_taken={'Dye 4'})
+        pair = next(r for r in res.coefficient_log if r['source'] == 'Dye 4' and r['channel'] == 'Dye 3')
+        assert pair['majority'] and pair['majority_slope'] == pytest.approx(left, abs=0.005)
+
+
+def test_a_tandem_whose_line_was_taken_can_be_left_out_of_the_shrinking():
+    truth, names, unstained, stained = coexpressed_experiment(n=40_000)
+    wrong = truth.copy()
+    wrong[4] = fmc._normalise_rows((truth[4] + 0.08 * truth[5])[None, :])[0]
+    moved = {}
+    for whole in (False, True):
+        res = _rounds(wrong, names, unstained, stained, truth, row_shrink_trust=1e9, tandem_majority_whole=whole,
+                      majority_taken={'Dye 4'})
+        moved[whole] = fmc.row_angle(wrong, res.spectra)[4]
+    assert moved[True] > 5.0 * moved[False]
+
+
 def test_a_free_coefficient_is_outside_the_plausibility_projection():
     spectra, _names = panel()
     allow = fmc.plausible_change(spectra, 1.0, 0.01)
@@ -975,7 +998,8 @@ def test_restricted_residual_gate_passes_a_real_correction_and_logs_its_change()
 @pytest.mark.parametrize('bad', [dict(line_start='always'), dict(line_band=0.0), dict(line_min_share=0.0),
                                  dict(restricted_folds=1), dict(restricted_min_z=-1.0), dict(line_backoff=(0.5, 1.5)),
                                  dict(af_exclude=-1), dict(tandem_majority=1.5), dict(tandem_majority_width=0.0),
-                                 dict(coexpression_min_amount=0.0), dict(tandem_majority_clear=-1.0)])
+                                 dict(coexpression_min_amount=0.0), dict(tandem_majority_clear=-1.0),
+                                 dict(tandem_majority_below=-0.1)])
 def test_line_and_restricted_settings_are_validated(bad):
     truth, wrong, names, unstained, stained, _ab = experiment(n=3000)
     with pytest.raises(ValueError):
@@ -1169,12 +1193,13 @@ def test_clip_to_plausible_ramp_grades_the_edge_of_the_box():
         assert share == fmc.clip_to_plausible(row, reference, allow, reset=reset)[1]
 
 
-def _rounds(start, names, unstained, stained, truth, **settings):
+def _rounds(start, names, unstained, stained, truth, majority_taken=None, **settings):
     def project(spectra, keep):
         return projections(spectra, names, unstained, stained[keep])
 
     return fmc.smooth_fix(start, names, project, len(stained), rounds=4,
-                          settings=fmc.FixSettings(relax_from=3, **settings), true_spectra=truth)
+                          settings=fmc.FixSettings(relax_from=3, **settings), true_spectra=truth,
+                          **({} if majority_taken is None else {'majority_taken': majority_taken}))
 
 
 def test_plausibility_ramp_keeps_a_coexpressed_marker_out_of_the_rounds_with_the_gates_lifted():

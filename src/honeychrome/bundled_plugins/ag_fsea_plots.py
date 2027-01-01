@@ -34,6 +34,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+import ag_fsea
+
 __all__ = ['make_dot_plot', 'make_curve_figure', 'make_members_figure', 'make_coherence_figure',
            'make_state_network_figure', 'make_state_pair_figure']
 
@@ -46,10 +48,13 @@ def make_dot_plot(states: pd.DataFrame, comparisons: list[str], fdr_threshold: f
     from matplotlib.figure import Figure
     from honeychrome.view_components import differential_plots as dp
 
-    tested = states[np.isfinite(states['NES'].astype(float))]
+    read = ag_fsea.reading_columns(states)
+    score, p_col, fdr_col = read['score'], read['p'], read['fdr']
+    tested = (states[np.isfinite(states[score].astype(float))] if score in states.columns
+              else states.iloc[:0])
     if tested.empty:
         return dp.message_figure("No state could be tested", "Enrichment", is_dark, run_label)
-    best = tested.groupby('immune_state')['NES'].apply(lambda v: float(np.nanmax(np.abs(v))))
+    best = tested.groupby('immune_state')[score].apply(lambda v: float(np.nanmax(np.abs(v))))
     order = list(best.sort_values().index)
     comps = [c for c in comparisons if c in set(tested['comparison'])]
     state_w = max(dp.text_width_inches(s, 9) for s in order)
@@ -60,20 +65,21 @@ def make_dot_plot(states: pd.DataFrame, comparisons: list[str], fdr_threshold: f
     fig_w = max(4.5, state_w + 1.5 * len(comps) + 2.0)
     fig = Figure(figsize=(fig_w, fig_h), layout='constrained')
     ax = fig.add_subplot(111)
-    lim = max(2.0, float(np.nanmax(np.abs(tested['NES']))))
+    lim = max(2.0, float(np.nanmax(np.abs(tested[score]))))
     xs, ys, cs, ss, edge, labels = [], [], [], [], [], []
     for _i, r in tested.iterrows():
         if r['comparison'] not in comps:
             continue
         xs.append(comps.index(r['comparison']))
         ys.append(order.index(r['immune_state']))
-        cs.append(float(r['NES']))
+        cs.append(float(r[score]))
         share = float(r['n_leading']) / max(float(r['n_tested']), 1.0)
         ss.append(30 + 270 * share)
-        sig = float(r['FDR']) < fdr_threshold
+        sig = float(r[fdr_col]) < fdr_threshold
         edge.append('white' if (sig and is_dark) else ('black' if sig else 'none'))
-        labels.append(f"{r['immune_state']} — {r['comparison']}\nNES {r['NES']:.2f}, "
-                      f"p {r['p']:.3g}, FDR {r['FDR']:.3g}\nleading edge {int(r['n_leading'])}"
+        labels.append(f"{r['immune_state']} — {r['comparison']}\n{read['name']} "
+                      f"{r[score]:.2f}, p {r[p_col]:.3g}, FDR {r[fdr_col]:.3g}\n"
+                      f"leading edge {int(r['n_leading'])}"
                       f" of {int(r['n_tested'])}")
     sc = ax.scatter(xs, ys, c=cs, s=ss, cmap='RdBu_r', vmin=-lim, vmax=lim,
                     edgecolors=edge, linewidths=1.4)
@@ -85,7 +91,7 @@ def make_dot_plot(states: pd.DataFrame, comparisons: list[str], fdr_threshold: f
     ax.set_ylim(-0.6, len(order) - 0.4)
     ax.grid(True, alpha=0.25)
     cb = fig.colorbar(sc, ax=ax, shrink=0.6)
-    cb.set_label(dp.wrap_to_width('NES (red gained, blue lost)', 8, 0.6 * (base_h - 1.3)),
+    cb.set_label(dp.wrap_to_width(f"{read['name']} (red gained, blue lost)", 8, 0.6 * (base_h - 1.3)),
                  fontsize=8)
     cb.ax.tick_params(labelsize=8)
     # A figure-level title: the plot sits right of the state names, so a
@@ -184,7 +190,9 @@ def make_curve_figure(curve: dict, state: str, comparison: str, row: dict | None
     ax1.set_ylabel('Running ES', fontsize=9)
     txt = f"ES {curve['es']:.2f}"
     if row:
-        txt += f", NES {row['NES']:.2f}, p {row['p']:.3g}, FDR {row['FDR']:.3g}"
+        read = ag_fsea.reading_columns(pd.DataFrame([row]))
+        txt += (f", {read['name']} {row[read['score']]:.2f}, p {row[read['p']]:.3g}, "
+                f"FDR {row[read['fdr']]:.3g}")
     ax1.set_title(dp.wrap_to_width(f"{state} — {comparison}\n{txt}", 10, 6.6), fontsize=10)
     pos = np.asarray(curve['positions'])
     signs = np.asarray(curve.get('signs', np.ones(pos.size)))

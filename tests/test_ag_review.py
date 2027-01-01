@@ -617,6 +617,42 @@ def test_conversion_check_flags_large_moves_only():
     assert flag['fraction'] == pytest.approx(0.25)
 
 
+def test_conversion_check_flags_a_rare_population_replaced_by_other_cells():
+    g = _hist_gate('Plasmablasts', 1, None, 'root')
+    boundary = {'Plasmablasts': {'threshold_x': 0.40, 'threshold_y': None}}
+    drawn, calculated = np.zeros(1000, bool), np.zeros(1000, bool)
+    drawn[:10] = True
+    calculated[5:65] = True
+    shares = ag_review.population_agreements({'Plasmablasts': drawn}, {'Plasmablasts': calculated})
+    assert shares == {'Plasmablasts': pytest.approx(5 / 60)}
+    fractions = {'Plasmablasts': 0.010}, {'Plasmablasts': 0.060}
+    assert ag_review.conversion_check(g, boundary, boundary, *fractions) is None
+    flag = ag_review.conversion_check(g, boundary, boundary, *fractions, agreements=shares)
+    assert flag['agreement'] == pytest.approx(5 / 60) and 'Plasmablasts' in flag['message']
+
+
+def test_flag_conversions_covers_trained_gates():
+    from ag_builder import _FlagWorker
+    rng = np.random.default_rng(0)
+    data = np.column_stack([rng.normal(0.3, 0.05, 4000), rng.normal(0.3, 0.05, 4000)])
+    box = [[0.45, 0.0], [1.0, 0.0], [1.0, 1.0], [0.45, 1.0], [0.45, 0.0]]
+    g = {'gate_name': 'g', 'gate_number': 1, 'gate_type': '1dsep', 'gate_marker_x': 'a',
+         'gate_marker_y': 'b', 'sep_axis': 'x', 'parent_gate': None, 'parent_popul': 'root',
+         'algorithm': 'tail', 'gate_param': {},
+         'populations': {'bright': {'label': 'bright', 'region': 'above'}},
+         'template': {'bright': {'shape_channels': ['a', 'b'], 'boundary': box,
+                                 'region': 'above', 'label': 'bright'}}}
+    limits = {'a': (0.0, 1.0), 'b': (0.0, 1.0)}
+
+    def flags(threshold):
+        trained = {'g': {'bright': {'threshold_x': threshold, 'threshold_y': None,
+                                    'region': 'above'}}}
+        return _FlagWorker([g], trained, data, ['a', 'b'], limits, {}, 0.1, 0.1)._execute()
+
+    assert 'g' in flags(0.30)
+    assert flags(0.45) == {}
+
+
 # ---------------------------------------------------------------------------
 # Changing a gate between 1dsep and 2dsep, renaming its populations
 # ---------------------------------------------------------------------------
@@ -832,12 +868,13 @@ def _marker_tree(values):
     return [cells, sub, marker], data, index
 
 
-def test_1dsep_centred_on_zero_proposes_tail():
+def test_1dsep_centred_on_zero_proposes_no_mixture():
     rng = np.random.default_rng(2)
     defs, data, index = _marker_tree(rng.normal(0.2, 0.05, 5000))
     ev, _res = _evidence(defs, data, index, 'M+', zeros={'M': 0.2})
     assert ev['below_zero']['x'] > ag_review.CENTRED_BELOW_ZERO
-    assert ag_review.evidence_axes(ev)['x'][0] == 'tail'
+    assert ag_review.evidence_axes(ev)['x'][0] in ('tail', 'blend')
+    assert ag_review.evidence_axes(dict(ev, fit={}))['x'][0] == 'tail'
 
 
 def test_1dsep_takes_tail_unless_a_mixture_fits_clearly_better():
@@ -860,7 +897,7 @@ def test_tail_is_kept_unless_a_mixture_agrees_clearly_better():
            ('mixture', 'mixture'): 0.93}
     assert ag_review._pick_fit(fit) == ('tail', 'mixture')
     agree = ag_review.axis_agreements(fit, ('tail', 'mixture'))
-    assert agree == [(0.90, 0.93, 'mixture'), (0.70, 0.90, 'mixture')]
+    assert agree == [(0.90, 0.93, 'mixture', 'tail'), (0.70, 0.90, 'mixture', 'tail')]
     assert ag_review._pick_fit({(None, 'tail'): 0.6, (None, 'mixture'): 0.7}) == (None, 'mixture')
 
 
@@ -904,6 +941,7 @@ def test_1dsep_mostly_positive_above_zero_replicates_from_the_population_above()
     assert "Anchor population: Cells (Cells)" in labels
     # A hand-chosen source is kept.
     chosen = dict(defs[2], gate_param={'replicate_x': {'population': 'Sub/Sub', 'algorithm': 'tail'}})
+    ev, _res = _evidence([*defs[:2], chosen], data, index, 'M+', zeros={'M': 0.1})
     assert ag_review.proposed_definition(chosen, evidence=ev)['gate_param']['replicate_x'] == \
         {'population': 'Sub/Sub', 'algorithm': 'tail'}
 
@@ -1240,7 +1278,8 @@ def test_one_diagonal_edge_of_a_quadrant_becomes_a_sloped_1dsep():
     g = _imported_quadrant(under)
     assert ag_review.diagonal_axis_dropped(g) == 'y'
     assert ag_review.diagonal_axis_dropped(_imported_quadrant(box)) is None
-    evidence = {'drop_axis': 'y', 'positive': {'x': 0.003}}
+    evidence = {'drop_axis': 'y', 'definition': ag_review.without_axis(g, 'y'),
+                'positive': {'x': 0.003}}
     proposed = ag_review.proposed_definition(g, 'tail', None, evidence)
     assert proposed['gate_type'] == '1dsep'
     assert (proposed['gate_marker_x'], proposed['gate_marker_y']) == ('Spike', 'CD57')
@@ -1259,3 +1298,181 @@ def test_sloped_shape_moves_with_the_kept_axis_of_a_dropped_2dsep():
     one = ag_review.without_axis(g, 'x')
     assert one['gate_marker_x'] == 'CD4' and one['gate_marker_y'] == 'CD8'
     assert ag_core.boundary_shape(one) == ag_core.BOUNDARY_SLOPED
+
+
+# ---------------------------------------------------------------------------
+# Thresholds from the populations above, slopes and fixed rules
+# ---------------------------------------------------------------------------
+
+def _t_cell_tree(seed=7):
+    """Cells (all events, half CD3+) → Lymphocytes (nearly all CD3+) → T and
+    T2, two gates on CD3 × CD20 drawn at the same place."""
+    rng = np.random.default_rng(seed)
+    n = 12_000
+    lymph = np.arange(n) < n // 2
+    pos = np.where(lymph, rng.random(n) < 0.98, rng.random(n) < 0.15)
+    cd3 = np.where(pos, rng.normal(0.7, 0.04, n), rng.normal(0.25, 0.04, n))
+    data = np.column_stack([np.where(lymph, 0.3, 0.7), np.full(n, 0.5), cd3,
+                            rng.normal(0.25, 0.04, n)])
+    index = {'FSC': 0, 'SSC': 1, 'CD3': 2, 'CD20': 3}
+    cells = _drawn('Cells', 'free', 'FSC', 'SSC', {'Cells': _rect(0, 1, 0, 1)}, rule=None)
+    lymph_gate = _drawn('Lymphocytes', 'free', 'FSC', 'SSC',
+                        {'Lymphocytes': _rect(0, 0.5, 0, 1)}, 'Cells', 'Cells', rule=None)
+    gates = [_drawn(name, '1dsep', 'CD3', None, {name: ('range', 0.47, 1.0)}, 'Lymphocytes',
+                    'Lymphocytes') for name in ('T', 'T2')]
+    return [cells, lymph_gate, *gates], data, index
+
+
+def _gathered(defs, data, index, names=None, **kwargs):
+    subset = [g for g in defs if names is None or g['gate_name'] in names]
+    res = ag_core.run_gating(subset, data, index,
+                             reference={g['gate_name']: g['template'] for g in subset},
+                             default_mode=ag_core.MODE_FIXED, keep_partial=True)
+    return ag_review.ConversionEvidence(defs, data, index, res, None, {}, **kwargs), res
+
+
+def test_threshold_of_a_mostly_positive_population_comes_from_above():
+    defs, data, index = _t_cell_tree()
+    gathered, res = _gathered(defs, data, index)
+    evidence = gathered.of(defs[2])
+    found = evidence['upstream']['x']['upstream1']
+    assert found['population'] == 'Cells/Cells'
+    assert found['share'] > 0.95 and found['share_above'] < 0.6
+    algorithm, reason, params = ag_review.evidence_axes(evidence)['x']
+    assert algorithm == ag_core.ALGORITHM_REPLICATE and 'Cells/Cells' in reason
+    assert params['replicate'] == {'population': 'Cells/Cells', 'algorithm': 'mixture'}
+    proposed = ag_review.proposed_definition(defs[2], evidence=evidence)
+    labels = [label for label, _src in ag_review.replicate_choices(
+        defs, 'T', 'x', anchor=None, proposed=proposed)]
+    assert "Population: Cells (Cells)" in labels
+    fixed, _why = ag_core.fix_replicated_axes(proposed, data, index, res,
+                                              ag_core.gates_by_name(defs))
+    assert 0.35 < fixed['gate_param']['fixed_threshold_x'] < 0.6
+
+
+def test_gates_drawn_at_the_same_place_share_the_population_above():
+    defs, data, index = _t_cell_tree()
+    assert [g['gate_name'] for g in ag_review.gates_drawn_alike(defs[3], defs)] == ['T']
+    assert ag_review.gates_drawn_alike(defs[2], defs) == []
+    first, _res = _gathered(defs, data, index)
+    last_first, _res = _gathered(defs, data, index)
+    sources = {}
+    for gathered, order in ((first, (2, 3)), (last_first, (3, 2))):
+        for k in order:
+            gathered.of(defs[k])
+        sources[order] = [ag_review.evidence_axes(gathered.of(defs[k]))['x'] for k in (2, 3)]
+    assert sources[(2, 3)] == sources[(3, 2)]
+
+
+def test_evidence_of_a_gate_without_events_is_not_kept():
+    defs, data, index = _t_cell_tree()
+    found = {}
+    gathered, _res = _gathered(defs, data, index, {'Cells', 'Lymphocytes', 'T'}, found=found)
+    assert gathered.of(defs[3]) == {} and not found
+    assert gathered.of(defs[2]) and list(found) == [ag_review.evidence_key(defs[2])]
+
+
+def _two_marker_gate(marker, against, rng):
+    n = 8000
+    pos = rng.random(n) < 0.3
+    data = np.column_stack([np.where(pos, 0.7, 0.25) + rng.normal(0, 0.04, n),
+                            np.where(rng.random(n) < 0.5, 0.7, 0.25) + rng.normal(0, 0.04, n)])
+    gate = _drawn('Q', '2dsep', marker, against, {
+        '++': _rect(0.47, 1, 0.47, 1), '-+': _rect(0, 0.47, 0.47, 1),
+        '--': _rect(0, 0.47, 0, 0.47), '+-': _rect(0.47, 1, 0, 0.47)},
+        regions={'++': 'x+y+', '-+': 'x-y+', '--': 'x-y-', '+-': 'x+y-'})
+    gate['gate_param'] = {}
+    return gate, data, {marker: 0, against: 1}
+
+
+def test_two_marker_gates_are_proposed_with_slopes_except_fixed_pairs():
+    gate, data, index = _two_marker_gate('CD4', 'CD8', np.random.default_rng(5))
+    gp = _gathered([gate], data, index)[0].of(gate)['definition']['gate_param']
+    assert gp['boundary_shape_x'] == gp['boundary_shape_y'] == ag_core.BOUNDARY_SLOPED
+    gate, data, index = _two_marker_gate('CD38', 'CD24', np.random.default_rng(5))
+    gp = _gathered([gate], data, index)[0].of(gate)['definition']['gate_param']
+    assert 'boundary_shape_x' not in gp and 'boundary_shape_y' not in gp
+
+
+def test_cd123_against_cd45_becomes_one_threshold_with_a_split_boundary():
+    rng = np.random.default_rng(6)
+    _quadrants, data, index = _two_marker_gate('Ch1', 'Ch2', rng)
+    gate = _drawn('pDC', '2dsep', 'Ch1', 'Ch2', {'pDC': _rect(0.47, 1, 0.1, 0.47)},
+                  regions={'pDC': 'x+y-'})
+    gathered, _res = _gathered([gate], data, index, channel_map={'Ch1': 'CD123', 'Ch2': 'CD45'})
+    evidence = gathered.of(gate)
+    assert evidence['split_rule']['alone'] and evidence['drop_axis'] == 'y'
+    proposed = ag_review.proposed_definition(gate, evidence=evidence)
+    assert proposed['gate_type'] == '1dsep' and proposed['gate_marker_x'] == 'Ch1'
+    assert proposed['algorithm'] == 'blend'
+    assert proposed['gate_param']['slope_negatives'] == ag_core.SLOPE_NEGATIVES_SPLIT
+
+
+def test_repeated_calculations_are_remembered_by_content():
+    calls = []
+
+    @ag_core._remembered(2)
+    def total(x, params=None):
+        calls.append(1)
+        return np.asarray([x.sum()])
+
+    a = np.arange(5.0)
+    assert total(a, {'k': 1}) is total(a.copy(), {'k': 1}) and len(calls) == 1
+    assert not total(a).flags.writeable
+    total(a + 1)
+    assert len(calls) == 3
+    total(a, {'k': 1})      # displaced by the two later calls
+    assert len(calls) == 4
+
+
+# ---------------------------------------------------------------------------
+# Agreement of a conversion with the shapes as drawn
+# ---------------------------------------------------------------------------
+
+def _drawn_box(pop, region, x0, x1, y0, y1):
+    return {'shape_channels': ['a', 'b'], 'region': region, 'label': pop,
+            'boundary': [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]}
+
+
+def _drawn_2dsep(shapes):
+    return {'gate_name': 'g', 'gate_number': 1, 'gate_type': '2dsep', 'gate_marker_x': 'a',
+            'gate_marker_y': 'b', 'sep_axis': 'x', 'parent_gate': None, 'parent_popul': 'root',
+            'algorithm': 'imported', 'proposed_algorithm': 'mixture',
+            'proposal_rule': ag_review.RULE_FRACTION, 'gate_param': {},
+            'populations': {p: {'label': p, 'region': s['region']} for p, s in shapes.items()},
+            'template': shapes}
+
+
+def _agreements(gate, data):
+    index, limits = {'a': 0, 'b': 1}, {'a': (0.0, 1.0), 'b': (0.0, 1.0)}
+    result = ag_core.run_gating([gate], data, index, axis_limits=limits,
+                                reference=ag_review.reference_boundaries([gate], {}))
+    evidence = ag_review.ConversionEvidence([gate], data, index, result, limits,
+                                            {'a': 0.1, 'b': 0.1}, channel_map={'a': 'A', 'b': 'B'})
+    assert evidence.of(gate)['split']
+    return evidence.agreements(gate)
+
+
+def test_agreements_compare_a_split_gate_through_both_of_its_gates():
+    rng = np.random.default_rng(3)
+    low = rng.normal([0.2, 0.5], [0.04, 0.10], (4000, 2))
+    right_low = rng.normal([0.7, 0.2], [0.04, 0.04], (1000, 2))
+    right_high = rng.normal([0.7, 0.7], [0.04, 0.04], (1000, 2))
+    data = np.vstack([low, right_low, right_high])
+    clear = _agreements(_drawn_2dsep({
+        'neg': _drawn_box('neg', 'x-y-|x-y+', -0.1, 0.45, -0.1, 1.1),
+        'rare': _drawn_box('rare', 'x+y-', 0.45, 1.1, -0.1, 0.45),
+        'other': _drawn_box('other', 'x+y+', 0.45, 1.1, 0.45, 1.1)}), data)
+    assert set(clear) == {'neg', 'rare', 'other'} and min(clear.values()) > 0.9
+    assert ag_review.worst_agreement(clear) == (None, None)
+
+
+def test_agreements_show_a_rare_population_no_threshold_can_find():
+    rng = np.random.default_rng(3)
+    data = rng.normal([0.4, 0.5], [0.12, 0.12], (6000, 2))
+    poor = _agreements(_drawn_2dsep({
+        'main': _drawn_box('main', 'x-y-|x-y+', -0.1, 0.45, -0.1, 1.1),
+        'rare': _drawn_box('rare', 'x+y-', 0.55, 1.1, -0.1, 0.35),
+        'other': _drawn_box('other', 'x+y+', 0.55, 1.1, 0.35, 1.1)}), data)
+    pop, share = ag_review.worst_agreement(poor)
+    assert pop is not None and share < ag_review.AGREEMENT_LIMIT
