@@ -43,6 +43,14 @@ Normally, this is only applicable in conventional cytometry with a low number of
 </li>
 </ul>
 
+<h4>How to fill in the markers from a spreadsheet</h4>
+<p>
+<i>Import Markers</i>, below the table, fills in the marker of each control from a CSV or Excel (.xlsx) file that lists the fluorophores and their markers, such as a panel design. 
+Set up the controls first, then import. Fluorophores are recognised by their usual names and abbreviations (BV421, Brilliant Violet 421). 
+<i>Standardize marker names</i> (ticked by default) replaces each marker by its name in the marker database, so CD279 becomes PD-1; clear it to keep the names as written. 
+The matches are shown for review, and can be edited, before anything is filled in. Two markers on one fluorophore are joined with an underscore.
+</p>
+
 <h4>How to use <i>Auto Generate Spectral Controls</i></h4>
 <p>
 This function parses the names of the FCS files in the single stain controls and builds the spectral model automatically. 

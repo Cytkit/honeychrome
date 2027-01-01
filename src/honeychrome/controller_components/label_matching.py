@@ -137,6 +137,22 @@ def match_marker(name: str, marker_db: list[dict],
         logger.debug(f'No marker match for: "{name}"')
     return result
 
+def match_span(name: str, database: list[dict], canonical_col: str) -> tuple[str, int, int] | None:
+    """(canonical name, start, end) of the text in *name* that match_fluorophore
+    (*canonical_col* 'fluorophore') or match_marker ('marker') recognises, with
+    the hyphen-separated rule tried when the stricter one finds nothing. None
+    when neither does."""
+    columns = database[0].keys() if database else ()
+    synonym_cols = sorted((c for c in columns if re.fullmatch(r'synonym\d+', c)), key=lambda c: int(c[7:]))
+    loose = _FLUOR_HYPHEN_DELIM if canonical_col == 'fluorophore' else _MARKER_HYPHEN_DELIM
+    for delim in (_DELIM, loose):
+        for pattern, _val, canonical in _cache_entry(database, canonical_col, synonym_cols, delim)[1]:
+            found = pattern.search(name)
+            if found:
+                return canonical, found.start(), found.end()
+    return None
+
+
 _FCS_SUFFIX = re.compile(r'\s*-[AHW]\s*$')
 
 

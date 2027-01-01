@@ -6,7 +6,7 @@ from typing import List, Any, Dict
 from PySide6 import QtCore
 from PySide6.QtCore import Qt, QModelIndex, QTimer, QThread, Slot, QObject, QEvent, QSize, Signal, QSettings
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import (QApplication, QFrame, QVBoxLayout, QHBoxLayout, QTableView, QPushButton, QStyledItemDelegate, QComboBox, QLineEdit, QMessageBox, QHeaderView, QLabel, QWidget, QCheckBox, QMenu, QInputDialog)
+from PySide6.QtWidgets import (QApplication, QFrame, QVBoxLayout, QHBoxLayout, QTableView, QPushButton, QStyledItemDelegate, QComboBox, QLineEdit, QMessageBox, QHeaderView, QLabel, QWidget, QCheckBox, QMenu, QInputDialog, QFileDialog)
 
 from honeychrome.controller_components.functions import raw_gates_list, resolve_base_gate, build_display_label_map
 from honeychrome.controller_components.job_gate import acquire_job
@@ -23,6 +23,7 @@ from honeychrome.controller_components.spectral_functions import sanitise_contro
 from honeychrome.controller_components.unstained_selection import default_cell_unstained, is_unstained_name
 from honeychrome.controller_components.particle_type import is_bead_sample, set_bead_sample, match_bead_unstained, control_tube_path
 from honeychrome.view_components.icon_loader import icon
+from honeychrome.view_components.marker_import_dialog import import_markers
 from honeychrome.settings import spectral_model_column_labels, heading_style, INTERNAL_NEGATIVE_SENTINEL
 import honeychrome.settings as settings
 from honeychrome.view_components.busy_cursor import with_busy_cursor
@@ -496,6 +497,10 @@ class SpectralControlsEditor(QFrame):
 
         self.add_row_btn = QPushButton(icon('plus'), "Add Control")
         self.add_row_btn.setToolTip('Add an empty row, to define a control by hand.')
+        self.import_markers_btn = QPushButton(icon('file-import'), "Import Markers")
+        self.import_markers_btn.setToolTip(
+            'Fill in the markers from a CSV or Excel (.xlsx) file that lists the fluorophores and their markers.\n'
+            'The matches are shown for review first. Spectra, gates and unmixing are not changed.')
         self.select_all_btn = QPushButton("Select All")
         self.select_all_btn.setToolTip('Select every row, so that the matrices and NxN plots below show every label.')
         self.select_none_btn = QPushButton("Select None")
@@ -516,12 +521,14 @@ class SpectralControlsEditor(QFrame):
         )
         self.force_recalc_btn.clicked.connect(self._on_force_recalc)
         self.add_row_btn.clicked.connect(self.add_row)
+        self.import_markers_btn.clicked.connect(self.import_markers)
         self.select_all_btn.clicked.connect(self.view.selectAll)
         self.select_none_btn.clicked.connect(self.view.clearSelection)
         self.delete_btn.clicked.connect(self.delete_selected_rows)
 
         btn_layout = QHBoxLayout()
         btn_layout.addWidget(self.add_row_btn)
+        btn_layout.addWidget(self.import_markers_btn)
         btn_layout.addWidget(self.select_all_btn)
         btn_layout.addWidget(self.select_none_btn)
         btn_layout.addWidget(self.delete_btn)
@@ -1153,6 +1160,47 @@ class SpectralControlsEditor(QFrame):
 
         # self._on_spectral_control_added()
 
+    def import_markers(self):
+        """Fill the antigen column from a spreadsheet of fluorophores and markers,
+        after the user has reviewed the matches."""
+        if self._update_timer.isActive():   # finish an edit still waiting, such as a renamed label
+            self._update_timer.stop()
+            self._do_update_control()
+        current = {control['label']: control.get('antigen') or '' for control in self.model._data
+                   if control.get('label')}
+        if not current:
+            QMessageBox.information(self, 'Import Markers',
+                                    'There are no controls to give a marker to yet. Use "Auto generate spectral '
+                                    'controls" or "Add Control" first, then import the markers.')
+            return
+        path, _ = QFileDialog.getOpenFileName(self, 'Import Markers', str(self.controller.experiment_dir or ''),
+                                              'Spreadsheets (*.csv *.tsv *.txt *.xlsx *.xlsm)')
+        if not path:
+            return
+        markers = import_markers(self, path, current)
+        if not markers:
+            return
+        column = COLUMNS.index('antigen')
+        for control in self.model._data:
+            if control.get('label') in markers:
+                control['antigen'] = markers[control['label']]
+        self.model.dataChanged.emit(self.model.index(0, column), self.model.index(self.model.rowCount() - 1, column),
+                                    [Qt.DisplayRole, Qt.EditRole])
+        self._refresh_marker_labels()
+        self._show_selected_profiles()
+        self.bus.statusMessage.emit(f'Filled in the markers of {len(markers)} controls from {Path(path).name}.')
+
+    def _refresh_marker_labels(self):
+        """Show changed antigens on the plots and save them. Channel names, gates,
+        transforms and unmixed data do not depend on the antigen, so the shared
+        label map is updated in place."""
+        pnn_labels = self.controller.data_for_cytometry_plots_unmixed.get('pnn_labels')
+        if pnn_labels:
+            pnn_labels.update(build_display_label_map(
+                list(pnn_labels), self.controller.experiment.process.get('spectral_model')))
+            self.bus.channelLabelsChanged.emit()
+        self.bus.autoSaveRequested.emit()
+
     def delete_selected_rows(self):
         sel = self.view.selectionModel().selectedRows()
         if not sel:
@@ -1379,14 +1427,8 @@ class SpectralControlsEditor(QFrame):
         current_labels = {c['label'] for c in self.model._data}
         rename_pending = any(k not in current_labels for k in self.profile_updater.profiles)
         if changed_col == 'antigen' and not rename_pending:
-            # The antigen only changes display labels; channel names, gates, transforms
-            # and unmixed data are unchanged, so the shared label map is updated in place.
             # A label rename still waiting in the edit timer takes the full path below.
-            pnn_labels = self.controller.data_for_cytometry_plots_unmixed.get('pnn_labels')
-            if pnn_labels:
-                pnn_labels.update(build_display_label_map(
-                    list(pnn_labels), self.controller.experiment.process.get('spectral_model')))
-                self.bus.channelLabelsChanged.emit()
+            self._refresh_marker_labels()
             self.bus.showSelectedProfiles.emit([self.model._data[index]['label']])
             return
         if changed_col in ('label', 'antigen'):
