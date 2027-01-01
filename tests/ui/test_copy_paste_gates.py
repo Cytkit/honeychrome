@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtWidgets import QMenu, QSplitter
 
 from honeychrome.controller import Controller
+from honeychrome.controller_components import boolean_gates
 from honeychrome.controller_components.functions import (
     define_ellipse_gate, define_polygon_gate, define_quad_gates, define_range_gate, define_rectangle_gate,
 )
@@ -350,14 +351,78 @@ def test_opening_an_experiment_empties_the_clipboard(app):
     assert CLIPBOARD_KEY not in app.controller.data_for_cytometry_plots_raw
 
 
-def test_a_gate_without_channels_is_left_out(app):
-    app.gating.add_gate(gates.BooleanGate('Not low', 'not', [
-        {'ref': 'Low', 'path': ('root',), 'complement': False}]), ('root',))
-    app.copy('Not low')
+def boolean(app, name, *chosen):
+    """Add a NOT or AND gate as the menus do."""
+    boolean_gates.add_boolean_gate(app.gating, name, list(chosen))
+    app.bus.changedGatingHierarchy.emit(MODE, name)
+
+
+def members(app, name):
+    return boolean_gates.members(app.gating.get_gate(name))
+
+
+@pytest.mark.parametrize('kind', ['rectangle', 'quadrant'])
+def test_a_boolean_gate_refers_to_the_copies_of_its_gates(app, kind):
+    app.add(app.make(kind, 'G'))
+    app.add(app.make('ellipse', 'E'))
+    part = next(iter(app.gating.get_gate('G').quadrants)) if kind == 'quadrant' else 'G'
+    boolean(app, 'Not G', (part, False))
+    boolean(app, 'E not G', ('E', True), ('Not G', True))
+    app.copy('E not G', 'Not G', 'G', 'E')
+    app.paste('High')
+    masks = app.data['gate_membership']
+    assert not app.warnings
+    assert members(app, 'Not G (High)') == [(f'{part} (High)', False)]
+    assert members(app, 'E not G (High)') == [('E (High)', True), ('Not G (High)', True)]
+    assert app.parent('Not G (High)') == 'High'
+    np.testing.assert_array_equal(masks['Not G (High)'], masks['High'] & ~masks[f'{part} (High)'])
+    np.testing.assert_array_equal(masks['E not G (High)'], masks['E (High)'] & masks['Not G (High)'])
+    assert 0 < app.count('E not G (High)') < app.count('E (High)')
+    assert members(app, 'Not G') == [(part, False)]
+    assert sorted(from_gml(to_gml(app.gating)).get_gate_ids()) == sorted(app.gating.get_gate_ids())
+
+
+def test_a_boolean_gate_copied_alone_keeps_its_gates(app):
+    app.add(app.make('rectangle', 'G'))
+    boolean(app, 'Not G', ('G', False))
+    app.copy('Not G')
+    app.paste('root')
+    masks = app.data['gate_membership']
+    assert members(app, 'Not G (root)') == [('G', False)]
+    np.testing.assert_array_equal(masks['Not G (root)'], ~masks['G'])
+
+
+def test_a_boolean_gate_whose_gate_is_gone_is_left_out(app):
+    app.add(app.make('rectangle', 'G'))
+    boolean(app, 'Not G', ('G', False))
+    app.copy('Not G')
+    boolean_gates.remove_with_dependents(app.gating, 'G')
     before = app.names()
     app.paste('High')
     assert app.names() == before
     assert len(app.warnings) == 1
+
+
+def test_a_gate_used_by_a_boolean_gate_cannot_be_deleted(app):
+    app.add(app.make('rectangle', 'G'))
+    app.add(app.make('ellipse', 'E'))
+    boolean(app, 'Not G', ('G', False))
+    app.widget('Low').remove_gate_and_roi()
+    assert 'G' in app.names() and 'E' not in app.names()
+    assert app.widget('Low').plot['child_gates'] == ['G']
+    assert len(app.warnings) == 1 and '"G" is used by "Not G"' in app.warnings[0]
+
+
+def test_a_boolean_gate_follows_an_edit_of_its_gate(app):
+    app.add(app.make('rectangle', 'G'))
+    boolean(app, 'Not G', ('G', False))
+    app.widget('High').plot['source_gate'] = 'Not G'
+    before = app.count('Not G')
+    app.gating.get_gate('G').dimensions = list(
+        define_rectangle_gate((0.1, 0.3), (0.2, 0.2), app.x, app.y, app.data['transformations']))
+    app.bus.changedGatingHierarchy.emit(MODE, 'G')
+    masks = app.data['gate_membership']
+    assert app.count('Not G') == (masks['Low'] & ~masks['G']).sum() > before
 
 
 def test_plots_of_a_plugin_do_not_offer_it(app, monkeypatch):

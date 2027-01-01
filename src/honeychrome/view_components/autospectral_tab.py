@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 import pyqtgraph as pg
 import warnings
 
+from honeychrome.controller_components.boolean_gates import with_requirements
 from honeychrome.controller_components.functions import (
     sample_from_fcs,
     apply_transfer_matrix,
@@ -716,7 +717,7 @@ class AfComparisonPlotWidget(QWidget):
             return None
         if not paths:
             return None
-        for gate_name in [g for g in paths[0] if g != 'root'] + [self._source_gate]:
+        for gate_name in with_requirements(gating, [self._source_gate]):
             try:
                 gate = gating.get_gate(gate_name)
                 if gate.gate_type == 'QuadrantGate':
@@ -761,7 +762,7 @@ class AfComparisonPlotWidget(QWidget):
             return None
         if not paths:
             return None
-        gate_sequence = [g for g in paths[0] if g != 'root'] + [self._source_gate]
+        gate_sequence = with_requirements(gating, [self._source_gate])
 
         data = {'event_data': event_data, 'pnn': list(pnn), 'transformations': transforms,
                 'lookup_tables': lookup_tables, 'gating': gating,

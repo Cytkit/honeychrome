@@ -9,6 +9,7 @@ import warnings
 import logging
 
 from honeychrome.settings import label_offset_default, roi_handle_size
+from honeychrome.controller_components.boolean_gates import refresh_references
 from honeychrome.controller_components.functions import rename_label_offset
 from honeychrome.controller_components.gate_clipboard import (
     CLIPBOARD_KEY, COPY_PASTE_MODES, can_paste, has_gates_below, is_quadrant,
@@ -219,6 +220,7 @@ def rename_gate_in_experiment(gating, data_for_cytometry_plots, bus, mode, old_n
     if gating.find_matching_gate_paths(new_name):
         raise Exception(f"gate name {new_name} already exists")
     gating.rename_gate(old_name, new_name)
+    refresh_references(gating)
     for plot in data_for_cytometry_plots['plots']:
         if old_name in plot['child_gates']:
             idx = plot['child_gates'].index(old_name)
@@ -310,9 +312,22 @@ def _build_custom_gate_actions(menu, label):
     return added
 
 
+def _build_boolean_gate_actions(menu, label):
+    """Append the actions that make a NOT or AND gate from this gate to
+    ``menu``, and return what was added. A quadrant gate has none: its
+    quadrants are the populations, and the gating hierarchy lists them."""
+    bus = getattr(label, 'bus', None)
+    gate_name = getattr(label, 'gate_name', None)
+    if bus is None or not gate_name or gate_name == 'root' or isinstance(label.parent_roi, QuadROI):
+        return []
+    return [menu.addSeparator()] + [
+        menu.addAction(text, lambda kind=kind: bus.booleanGateRequested.emit(label.mode, label.gate_name, kind))
+        for kind, text in (('not', f"New NOT Gate from '{gate_name}'"), ('and', f"New AND Gate from '{gate_name}'"))]
+
+
 def exec_gate_menu(menu, label, screen_pos):
-    """Show an ROI's context menu with fresh copy, paste and per-sample custom
-    gate actions.
+    """Show an ROI's context menu with fresh copy, paste, NOT, AND and
+    per-sample custom gate actions.
 
     Those actions are rebuilt on every right-click because what has been copied
     and whether the gate is customised for the current sample change as the
@@ -321,7 +336,8 @@ def exec_gate_menu(menu, label, screen_pos):
     """
     for action in getattr(menu, '_rebuilt_actions', ()):
         menu.removeAction(action)
-    menu._rebuilt_actions = _build_copy_paste_actions(menu, label) + _build_custom_gate_actions(menu, label)
+    menu._rebuilt_actions = (_build_copy_paste_actions(menu, label) + _build_boolean_gate_actions(menu, label)
+                             + _build_custom_gate_actions(menu, label))
     menu.exec(screen_pos)
 
 

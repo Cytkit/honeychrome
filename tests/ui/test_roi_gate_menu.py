@@ -90,12 +90,13 @@ def _labels(menu):
 
 
 COPY_PASTE = ["Copy 'Lymphocytes'", "Paste gates into 'Lymphocytes'"]
+BOOLEAN = ["New NOT Gate from 'Lymphocytes'", "New AND Gate from 'Lymphocytes'"]
 
 
 def test_template_gate_offers_customise(qtbot):
     label = _FakeLabel()
     menu = _menu_with(label)
-    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, "Customise 'Lymphocytes' for this sample"]
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
 
 
 def test_customised_gate_offers_revert_and_adopt(qtbot):
@@ -103,7 +104,7 @@ def test_customised_gate_offers_revert_and_adopt(qtbot):
     menu = _menu_with(label)
     assert _labels(menu) == [
         'Delete Gate',
-        *COPY_PASTE,
+        *COPY_PASTE, *BOOLEAN,
         "Revert 'Lymphocytes' to template",
         "Adopt 'Lymphocytes' custom gate as template",
         "Apply 'Lymphocytes' custom gate to this sample's group",
@@ -138,13 +139,13 @@ def test_menu_is_rebuilt_on_every_right_click(qtbot):
     """Customising a gate must flip the menu without leaving stale entries."""
     label = _FakeLabel()
     menu = _menu_with(label)
-    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, "Customise 'Lymphocytes' for this sample"]
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
 
     label.gating = _FakeGating(custom=['Lymphocytes'])
     exec_gate_menu(menu, label, None)
     assert _labels(menu) == [
         'Delete Gate',
-        *COPY_PASTE,
+        *COPY_PASTE, *BOOLEAN,
         "Revert 'Lymphocytes' to template",
         "Adopt 'Lymphocytes' custom gate as template",
         "Apply 'Lymphocytes' custom gate to this sample's group",
@@ -152,15 +153,17 @@ def test_menu_is_rebuilt_on_every_right_click(qtbot):
 
     label.gating = _FakeGating()
     exec_gate_menu(menu, label, None)
-    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, "Customise 'Lymphocytes' for this sample"]
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
 
 
 def test_customise_is_greyed_out_with_no_sample_loaded(qtbot):
     """Visible but disabled: hiding it makes the feature look missing (which is
     exactly what happened when the selected tube was empty)."""
     menu = _menu_with(_FakeLabel(sample_id=None))
-    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, "Customise 'Lymphocytes' for this sample"]
-    assert not menu.actions()[-1].isEnabled()
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
+    enabled = {a.text(): a.isEnabled() for a in menu.actions()}
+    assert not enabled["Customise 'Lymphocytes' for this sample"]
+    assert all(enabled[text] for text in BOOLEAN)
 
 
 def test_customise_is_enabled_once_a_sample_is_loaded(qtbot):
@@ -172,7 +175,7 @@ def test_customise_is_offered_when_the_gate_state_cannot_be_read(qtbot):
     """A gate missing from the strategy still offers the action rather than
     silently dropping it."""
     menu = _menu_with(_FakeLabel(raises=True))
-    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, "Customise 'Lymphocytes' for this sample"]
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
 
 
 @pytest.mark.parametrize('label', [

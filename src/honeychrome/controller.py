@@ -43,6 +43,7 @@ from copy import deepcopy
 from multiprocessing import shared_memory
 import time
 
+from honeychrome.controller_components.boolean_gates import evaluation_order, is_boolean, members, with_dependents
 from honeychrome.controller_components.per_sample_gating_functions import install_custom_gate, copy_gate_geometry, serialize_custom_sample_gates
 from honeychrome.experiment_model import ExperimentModel, check_fcs_matches_experiment
 from honeychrome.controller_components.functions import apply_gates_in_place, gate_lookup_tables, apply_transfer_matrix, build_transfer_matrix, generate_transformations, update_transforms, initialise_hists, calc_hists, calc_stats, initialise_stats, assign_default_transforms, define_quad_gates, define_range_gate, define_polygon_gate, define_rectangle_gate, define_ellipse_gate, add_recent_file, empty_queue_nowait, define_process_plots, get_set_or_initialise_label_offset, sample_from_fcs, build_display_label_map, ensure_af_channels, sync_af_index_transform, resolve_base_gate, gate_channels, prune_gating_to_channels, prune_plots_to_channels
@@ -601,10 +602,7 @@ class Controller(QObject):
             # but recalculate everything if using dotplots coloured by gate
             gate_ids = self.data_for_cytometry_plots['gating'].get_gate_ids()
             if settings.hist2dtype_retrieved == '2D Histogram':
-                gates_to_recalculate = [top_gate]
-                for gate_id in gate_ids:
-                    if any([top_gate in ancestor for ancestor in gate_id[1]]):
-                        gates_to_recalculate.append(gate_id[0])
+                gates_to_recalculate = with_dependents(self.data_for_cytometry_plots['gating'], [top_gate])
 
             else:
                 gates_to_recalculate = [g[0] for g in gate_ids]
@@ -737,6 +735,8 @@ class Controller(QObject):
         except Exception as e:
             logger.warning(f'customise_gate: {gate_name!r} not found ({e})')
             return
+        if is_boolean(template_gate):
+            return  # it follows the gates it refers to, which can be customised
         custom = deepcopy(template_gate)
         self.custom_sample_gates.setdefault(scope, {}).setdefault(sample_id, {})[gate_name] = custom
         install_custom_gate(gating, gate_name, custom, sample_id)
@@ -2302,12 +2302,7 @@ class Controller(QObject):
             else:  # 'ribbon' # only recalculate if we are actually adjusting the ribbon transform
                 if channel == 'ribbon':
                     indices_plots_to_recalculate.append(n)
-        gates_to_recalculate = list(set(child_gates))
-
-        gate_ids = self.data_for_cytometry_plots['gating'].get_gate_ids()
-        for gate_id in gate_ids:
-            if any([ancestor in child_gates for ancestor in gate_id[1]]):
-                gates_to_recalculate.append(gate_id[0])
+        gates_to_recalculate = with_dependents(self.data_for_cytometry_plots['gating'], child_gates)
 
         plots_to_recalculate = [self.data_for_cytometry_plots['plots'][n] for n in indices_plots_to_recalculate]
         hists = initialise_hists(plots_to_recalculate, self.data_for_cytometry_plots)
@@ -2660,10 +2655,16 @@ class Controller(QObject):
                 for label in self.experiment.settings['unmixed']['event_channels_pnn']:
                     unmixed_gating.transformations[label] = unmixed_transformations[label].xform
 
-                gate_ids = self.raw_gating.get_gate_ids()
+                gate_ids = evaluation_order(self.raw_gating)
                 for gate_id in gate_ids:
                     if self.raw_gating._get_gate_node(gate_id[0], gate_id[1]).gate_type != 'Quadrant':  # bit of a hack. Can't find a better way of excluding Quadrant
                         gate = self.raw_gating.get_gate(gate_id[0])
+                        if is_boolean(gate):
+                            # a NOT or AND gate comes along when every gate it depends on did
+                            if all(unmixed_gating.find_matching_gate_paths(name) for name in
+                                   [*(member for member, _ in members(gate)), *gate_id[1][1:]]):
+                                unmixed_gating.add_gate(gate, gate_path=gate_id[1])
+                            continue
                         dimension_ids = gate.get_dimension_ids()
                         if all([dim in self.data_for_cytometry_plots_raw['pnn'] for dim in dimension_ids]):
                             if not any([self.data_for_cytometry_plots_raw['pnn'].index(dim) in self.data_for_cytometry_plots_raw['fluoro_indices'] for dim in dimension_ids]) and gate.gate_name not in ['Pos Unstained', 'Neg Unstained']:

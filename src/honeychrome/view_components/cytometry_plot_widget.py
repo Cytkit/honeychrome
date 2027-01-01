@@ -11,6 +11,7 @@ from flowkit import gates as Gates
 from flowkit.exceptions import GateReferenceError
 from networkx import NetworkXError
 
+from honeychrome.controller_components.boolean_gates import gates_referring_to, in_use_message, refresh_references, with_dependents
 from honeychrome.controller_components.functions import define_quad_gates, define_range_gate, define_ellipse_gate, define_rectangle_gate, define_polygon_gate, get_set_or_initialise_label_offset, rename_label_offset, gate_channels
 from honeychrome.controller_components.transform import transforms_menu_items
 from honeychrome.controller_components.gate_clipboard import COPY_PASTE_MODES, quadrant_signs
@@ -466,8 +467,9 @@ class CytometryPlotWidget(QFrame):
             # place (a renamed gate) only if it is drawn on this plot's channels
             new_gate_paths = self.gating.find_matching_gate_paths(new_gate_name) if new_gate_name not in ('', 'root') else []
             plot_channels = {self.plot.get('channel_x'), self.plot.get('channel_y')} - {None}
-            new_gate_fits = bool(new_gate_paths) and set(
-                gate_channels(self.gating._get_gate_node(new_gate_name, new_gate_paths[0]).gate)) <= plot_channels
+            new_gate_channels = set(gate_channels(
+                self.gating._get_gate_node(new_gate_name, new_gate_paths[0]).gate)) if new_gate_paths else set()
+            new_gate_fits = bool(new_gate_channels) and new_gate_channels <= plot_channels
             for old_child_gate in deepcopy(self.plot['child_gates']):
                 if len(self.gating.find_matching_gate_paths(old_child_gate)) == 0:
                     self.plot['child_gates'].remove(old_child_gate)
@@ -480,9 +482,9 @@ class CytometryPlotWidget(QFrame):
     def configure_title(self):
         # set title and items for source gate menu
         # this should include all gates (but not QuadrantGates)
-        # but exclude the child gates and their descendants
+        # but exclude the child gates and the gates that depend on them
         gate_ids = [g for g in self.gating.get_gate_ids() if self.gating._get_gate_node(g[0], g[1]).gate_type != 'QuadrantGate']
-        descendant_set = [g[0] for g in gate_ids if len(set(self.plot['child_gates']) & set(list(g[1]) + [g[0]]))]
+        descendant_set = set(with_dependents(self.gating, self.plot['child_gates']))
         gate_names = ['root'] + [g[0] for g in gate_ids if g[0] not in descendant_set]
         self.plot_title.leftClickMenuItems = gate_names
         self.plot_title.leftClickMenuFunction = self.set_source_gate
@@ -542,9 +544,9 @@ class CytometryPlotWidget(QFrame):
         child_nodes = [self.gating._get_gate_node(gate_name) for gate_name in self.plot['child_gates']]
 
         # a gate drawn on this plot cannot become its own ancestor
-        if any(node is new_parent_node or node in new_parent_node.ancestors for node in child_nodes):
+        if new_source_gate in with_dependents(self.gating, self.plot['child_gates']):
             if self.bus is not None:
-                self.bus.statusMessage.emit(f'Cannot use "{new_source_gate}" as the source gate: it is inside a gate drawn on this plot.')
+                self.bus.statusMessage.emit(f'Cannot use "{new_source_gate}" as the source gate: it depends on a gate drawn on this plot.')
             return
 
         self.plot['source_gate'] = new_source_gate
@@ -554,8 +556,7 @@ class CytometryPlotWidget(QFrame):
         for node in child_nodes:
             node.parent = new_parent_node
         # FlowKit tracks gate paths in a separate graph; re-parenting via anytree bypasses it
-        self.gating._rebuild_dag()
-        self.gating.clear_cache()
+        refresh_references(self.gating)
 
         self.bus.changedGatingHierarchy.emit(self.mode, 'root')
 
@@ -1085,7 +1086,13 @@ class CytometryPlotWidget(QFrame):
             else:
                 rois = [self.sender()]
 
+        # a gate that a NOT or AND gate refers to stays
+        in_use = [roi for roi in rois if gates_referring_to(self.gating, roi.label.gate_name)]
+        message = in_use_message(self.gating, [roi.label.gate_name for roi in in_use])
+
         for roi in rois:
+            if roi in in_use:
+                continue
             gate_name = roi.label.gate_name
             try:
                 parent_name = self.gating.get_parent_gate_id(gate_name)
@@ -1096,6 +1103,7 @@ class CytometryPlotWidget(QFrame):
 
                 try:
                     self.gating.remove_gate(gate_name, keep_children=True)
+                    refresh_references(self.gating)
                     roi.request_remove(delete_gate=False) # just to delete the roi elements, don't clobber deletion of the gate
                     self.rois.remove(roi)
                     self.plot['child_gates'].remove(gate_name)
@@ -1114,6 +1122,9 @@ class CytometryPlotWidget(QFrame):
                 print(f'Already deleted: {e}')
             except ValueError as e:
                 print(f'Already deleted: {e}')
+
+        if message and self.bus is not None:
+            self.bus.warningMessage.emit(message)
 
     def apply_zoom(self, axis_name):
         if axis_name == 'x':

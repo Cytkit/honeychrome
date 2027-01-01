@@ -80,6 +80,8 @@ class EventBus(QObject):
     pasteGatesRequested = Signal(str, str, int)    # (mode, population to paste into, plot pasted on or -1)
     refreshCustomRois = Signal(str)
 
+    booleanGateRequested = Signal(str, str, str)   # (mode, gate_name, 'not' or 'and') - ask for a NOT or AND gate that starts from gate_name
+
     ### per-sample custom gates (one shared template, per-sample gate overrides)
     # UI -> controller: customise / revert / adopt / apply to the sample's group a gate for the current sample (scope, gate_name)
     customiseGateRequested = Signal(str, str)

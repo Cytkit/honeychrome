@@ -2,12 +2,15 @@ import json
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QClipboard
+from PySide6.QtGui import QAction, QFont, QGuiApplication, QKeySequence, QClipboard
 from PySide6.QtWidgets import (QApplication, QMainWindow, QTreeView, QWidget, QVBoxLayout, QHeaderView, QMenu,
                                QMessageBox, QDialog)
 from PySide6.QtCore import Qt, QAbstractItemModel, QModelIndex, Slot, QMimeData
 
+from honeychrome.controller_components import boolean_gates
 from honeychrome.controller_components.gate_clipboard import COPY_PASTE_MODES
+from honeychrome.view_components.boolean_gate_dialog import (AND, NOT, delete_boolean_gate, edit_boolean_gate,
+                                                             make_boolean_gate)
 from honeychrome.view_components.regions_of_interest import LabelEditDialog, add_copy_paste_actions, rename_gate_in_experiment
 from honeychrome.view_components.help_notes import set_column_help
 
@@ -51,6 +54,7 @@ class DictTreeModel(QAbstractItemModel):
         super().__init__(parent)
         self.gating_hierarchy = None
         self.statistics = None
+        self.descriptions = {}   # {name: what it holds} of the NOT and AND gates
         self.root_item = TreeItem("Root", "", "", "", "")
         if gates:
             self.setup_model_data(gates, self.root_item)
@@ -196,6 +200,12 @@ class DictTreeModel(QAbstractItemModel):
         elif role == Qt.TextAlignmentRole:
             if col != 0:
                 return Qt.AlignRight | Qt.AlignVCenter
+        elif role == Qt.ToolTipRole:
+            return self.descriptions.get(item.name)
+        elif role == Qt.FontRole and col == 0 and item.name in self.descriptions:
+            font = QFont()
+            font.setItalic(True)
+            return font
 
         return None
 
@@ -337,6 +347,7 @@ class GatingHierarchyWidget(QWidget):
             self.bus.changedGatingHierarchy.connect(self.update_hierarchy)
             self.bus.histsStatsRecalculated.connect(self.update_data)
             self.bus.customGatesChanged.connect(self.on_custom_gates_changed)
+            self.bus.booleanGateRequested.connect(self.on_boolean_gate_requested)
 
         # Install event filter on tree view
         self.tree_view.installEventFilter(self)
@@ -382,6 +393,29 @@ class GatingHierarchyWidget(QWidget):
         else:
             self.bus.pasteGatesRequested.emit(self.mode, item.name, -1)
 
+    @Slot(str, str, str)
+    def on_boolean_gate_requested(self, mode, gate_name, kind):
+        if mode == self.mode and self.data_for_cytometry_plots:
+            make_boolean_gate(self.data_for_cytometry_plots['gating'], self.bus, mode, gate_name, kind, parent=self)
+
+    def _add_boolean_gate_actions(self, menu, item):
+        """Actions to make a NOT or AND gate from a population, and to edit or
+        delete one. A quadrant gate has none: its quadrants are the populations."""
+        name, gate_type = item.name, item.gate_type
+        if gate_type == 'QuadrantGate':
+            return
+        menu.addSeparator()
+        for kind, text in ((NOT, f"New NOT Gate from '{name}'"), (AND, f"New AND Gate from '{name}'")):
+            menu.addAction(text).triggered.connect(
+                lambda _checked=False, kind=kind: self.bus.booleanGateRequested.emit(self.mode, name, kind))
+        if gate_type == 'BooleanGate':
+            gating = self.data_for_cytometry_plots['gating']
+            if gating.get_gate(name).type != 'or':
+                menu.addAction(f"Edit '{name}'").triggered.connect(
+                    lambda: edit_boolean_gate(gating, self.bus, self.mode, name, parent=self))
+            menu.addAction(f"Delete '{name}'").triggered.connect(
+                lambda: delete_boolean_gate(gating, self.bus, self.mode, name, parent=self))
+
     def set_toolbar(self, toolbar):
         self.toolbar = toolbar
 
@@ -425,7 +459,9 @@ class GatingHierarchyWidget(QWidget):
                 menu.addSeparator()
                 rename_action = menu.addAction(f"Rename '{item_name}'")
                 rename_action.triggered.connect(lambda: self.rename_item(item_name))
-                if item_name in self._custom_gates:
+                if item.gate_type == 'BooleanGate':
+                    pass  # it follows the gates it refers to, which can be customised
+                elif item_name in self._custom_gates:
                     revert_action = menu.addAction(f"Revert '{item_name}' to template")
                     revert_action.triggered.connect(
                         lambda: self.bus.revertGateRequested.emit(self.mode, item_name))
@@ -439,6 +475,8 @@ class GatingHierarchyWidget(QWidget):
                     customise_action = menu.addAction(f"Customise '{item_name}' for this sample")
                     customise_action.triggered.connect(
                         lambda: self.bus.customiseGateRequested.emit(self.mode, item_name))
+            if self.bus is not None and item_name and item_name != 'root':
+                self._add_boolean_gate_actions(menu, item)
 
         # todo add delete, should be integrated with delete menus on plots
         #
@@ -502,6 +540,7 @@ class GatingHierarchyWidget(QWidget):
             if self.data_for_cytometry_plots is None or self.data_for_cytometry_plots['gating'] is None:
                 return
             self.gating_hierarchy = self.data_for_cytometry_plots['gating'].get_gate_hierarchy(output='dict')
+            self.model.descriptions = boolean_gates.descriptions(self.data_for_cytometry_plots['gating'])
             self.model.set_dict(self.gating_hierarchy, self.data_for_cytometry_plots['statistics'])
             self.tree_view.expandAll()
             logger.info(f'GatingTree {self.mode}: hierarchy refreshed')

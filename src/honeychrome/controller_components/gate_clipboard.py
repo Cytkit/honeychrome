@@ -10,6 +10,9 @@ Gate names, and the names of the four quadrants of a quadrant gate, are unique
 in a hierarchy: statistics, lookup tables and plots refer to gates by name. A
 copy whose name is in use is named after the population it is pasted into.
 
+A NOT or AND gate is defined by other gates. Its copy refers to the copies of
+those that were copied with it, and to the originals of the others.
+
 Each tab has its own clipboard, kept with the data for its plots, so opening
 another experiment empties it.
 """
@@ -20,6 +23,7 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, Slot
 
+from honeychrome.controller_components import boolean_gates
 from honeychrome.controller_components.functions import gate_channels
 from honeychrome.controller_components.per_sample_gating_functions import install_custom_gate
 
@@ -44,7 +48,7 @@ class CopiedGate:
 
 @dataclass
 class GateClipboard:
-    gates: list             # CopiedGate, parents before children
+    gates: list             # CopiedGate, each after its parent and the gates it refers to
 
     @property
     def label(self):
@@ -83,7 +87,7 @@ def copy_gates(gating, names, below=False, sample_gates=None):
     """A GateClipboard with the named gates and, with *below*, every gate
     under them. *sample_gates* is {sample: {gate name: gate}}. None when none
     of the names is a gate that can be copied."""
-    ids = sorted(gating.get_gate_ids(), key=lambda g: len(g[1]))
+    ids = boolean_gates.evaluation_order(gating)
     wanted = {name for name, path in ids
               if gating._get_gate_node(name, path).gate_type != 'Quadrant'
               and (name in names or (below and set(path) & set(names)))}
@@ -178,15 +182,33 @@ class PasteResult:
     sample_gates: dict = field(default_factory=dict)   # {sample: {new gate name: gate}}
 
 
+def _references_of_copy(gating, gate, new_names, skipped):
+    """The gate references for the copy of a NOT or AND gate: the copies of the
+    gates that were copied with it, and the originals of the others. None when
+    one of them was not pasted or no longer exists."""
+    references = []
+    for ref in gate.gate_refs:
+        name = ref['ref']
+        paths = gating.find_matching_gate_paths(name)
+        if name in new_names:
+            full_path = new_names[name]
+        elif name in skipped or not paths:
+            return None
+        else:
+            full_path = tuple(paths[0]) + (name,)
+        references.append({**ref, 'ref': full_path[-1], 'path': full_path[:-1]})
+    return references
+
+
 def paste_gates(gating, clipboard, target, plots, channels, preferred_plot=None):
     """Add the gates of *clipboard* to *gating* below population *target*.
 
     Gates keep their arrangement: those copied with their parent go below the
     copy of that parent. Each is added to the child gates of a plot of its new
     parent on the same channels; where there is none, a plot is defined in the
-    result for the caller to add. Gates on channels that are not in *channels*,
-    and gates with no channels of their own, are left out with the gates below
-    them.
+    result for the caller to add. A NOT or AND gate is not drawn on a plot.
+    Gates on channels that are not in *channels*, and NOT and AND gates that
+    refer to a gate that is missing, are left out with the gates below them.
     """
     result = PasteResult()
     taken = {'root'} | {name for name, _path in gating.get_gate_ids()}
@@ -197,7 +219,10 @@ def paste_gates(gating, clipboard, target, plots, channels, preferred_plot=None)
     for copied in clipboard.gates:
         parent = copied.ancestors[-1]
         on_channels = gate_channels(copied.gate)
-        if not on_channels or not set(on_channels) <= set(channels) or (copied.nested and parent not in new_names):
+        is_boolean = boolean_gates.is_boolean(copied.gate)
+        references = _references_of_copy(gating, copied.gate, new_names, result.skipped) if is_boolean else None
+        if not (references or on_channels) or not set(on_channels) <= set(channels) or \
+                (copied.nested and parent not in new_names):
             result.skipped.append(copied.name)
             continue
         path = new_names[parent] if copied.nested else target_path
@@ -214,6 +239,14 @@ def paste_gates(gating, clipboard, target, plots, channels, preferred_plot=None)
                 new_names[quadrant] = path + (name, quadrant_names[quadrant])
         else:
             new_names[copied.name] = path + (name,)
+
+        result.names.append(name)
+        if not copied.nested:
+            result.tops.append(name)
+        if is_boolean:
+            gate.gate_name, gate.gate_refs = name, references
+            gating.add_gate(gate, gate_path=path)
+            continue
 
         plot = _plot_for_gate(list(plots) + result.new_plots, path[-1], on_channels, preferred_plot)
         if plot is None:
@@ -236,10 +269,6 @@ def paste_gates(gating, clipboard, target, plots, channels, preferred_plot=None)
         plot['child_gates'].append(name)
         for sample, version in zip(copied.sample_gates, versions[1:]):
             result.sample_gates.setdefault(sample, {})[name] = version
-
-        result.names.append(name)
-        if not copied.nested:
-            result.tops.append(name)
     return result
 
 
@@ -308,7 +337,8 @@ class GateCopyPaste(QObject):
             n = len(result.skipped)
             self.bus.warningMessage.emit(
                 f'{n} copied gate{" was" if n == 1 else "s were"} not pasted. Only gates drawn on channels that are '
-                f'in the data can be pasted, with the gates below them.')
+                f'in the data can be pasted, with the gates below them. A NOT or AND gate also needs the gates '
+                f'it refers to.')
 
     def _install_sample_gates(self, mode, gating, sample_gates):
         stored = self.controller.custom_sample_gates.setdefault(mode, {})

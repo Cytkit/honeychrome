@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, QModelIndex, QTimer, QThread, Slot, QObject, QEve
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (QApplication, QFrame, QVBoxLayout, QHBoxLayout, QTableView, QPushButton, QStyledItemDelegate, QComboBox, QLineEdit, QMessageBox, QHeaderView, QLabel, QWidget, QCheckBox, QMenu, QInputDialog, QFileDialog)
 
+from honeychrome.controller_components.boolean_gates import is_boolean, replace_gate
 from honeychrome.controller_components.functions import raw_gates_list, resolve_base_gate, build_display_label_map
 from honeychrome.controller_components.job_gate import acquire_job
 from honeychrome.controller_components.spectral_controller import (
@@ -1514,7 +1515,8 @@ class SpectralControlsEditor(QFrame):
             existing_gate_paths = self.controller.raw_gating.find_matching_gate_paths(pos_gate_label)
             if existing_gate_paths:
                 existing_gate = self.controller.raw_gating.get_gate(pos_gate_label)
-                current_gate_channel = existing_gate.dimensions[0].id
+                # a NOT or AND gate chosen as the positive population has no channel to move
+                current_gate_channel = control['gate_channel'] if is_boolean(existing_gate) else existing_gate.dimensions[0].id
             else:
                 current_gate_channel = None
             if control['gate_channel'] != current_gate_channel:
@@ -1783,19 +1785,14 @@ class SpectralControlsEditor(QFrame):
             pos_min, pos_max = float(fl_top[0]),    float(fl_top[1])
             neg_min, neg_max = float(fl_bottom[0]), float(fl_bottom[1])
 
-        # Remove old gates and recreate on the new channel
-        for gate_lbl in (pos_gate_label, neg_gate_label):
-            if raw_gating.find_matching_gate_paths(gate_lbl):
-                raw_gating.remove_gate(gate_lbl)
-
         pos_gate = gates.RectangleGate(pos_gate_label,
                         dimensions=[Dimension(channel_x, range_min=pos_min, range_max=pos_max,
                                             transformation_ref=channel_x)])
         neg_gate = gates.RectangleGate(neg_gate_label,
                         dimensions=[Dimension(channel_x, range_min=neg_min, range_max=neg_max,
                                             transformation_ref=channel_x)])
-        raw_gating.add_gate(pos_gate, gate_path=base_path)
-        raw_gating.add_gate(neg_gate, gate_path=base_path)
+        replace_gate(raw_gating, pos_gate, base_path)
+        replace_gate(raw_gating, neg_gate, base_path)
 
         # Update raw plots: remove gate refs from any old-channel plot, add to new-channel plot
         raw_plots = self.controller.experiment.cytometry.get('raw_plots', [])

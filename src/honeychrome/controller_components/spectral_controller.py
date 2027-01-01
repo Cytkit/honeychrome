@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, Signal, Slot, QTimer
 # from PySide6.QtWidgets import QApplication
 from flowkit import Dimension, gates
 
+from honeychrome.controller_components.boolean_gates import replace_gate
 from honeychrome.controller_components.functions import timer, sample_from_fcs, resolve_base_gate, gate_channels
 from honeychrome.controller_components.spectral_functions import get_profile, get_raw_events
 from honeychrome.controller_components.spread_model import raw_layout
@@ -1182,13 +1183,9 @@ class SpectralAutoGenerator(QObject):
                         negative_gate_label = 'Neg ' + label
                         negative_gate = gates.RectangleGate(negative_gate_label, dimensions=[neg_dim_x])
 
-                        if self.raw_gating.find_matching_gate_paths(positive_gate_label):
-                            self.raw_gating.remove_gate(positive_gate_label)
-                        if self.raw_gating.find_matching_gate_paths(negative_gate_label):
-                            self.raw_gating.remove_gate(negative_gate_label)
                         _, base_path = resolve_base_gate(self.raw_gating, [self.base_gate_label])
-                        self.raw_gating.add_gate(positive_gate, gate_path=base_path)
-                        self.raw_gating.add_gate(negative_gate, gate_path=base_path)
+                        replace_gate(self.raw_gating, positive_gate, base_path)
+                        replace_gate(self.raw_gating, negative_gate, base_path)
                         target_plot = None
                         for n, plot in enumerate(self.raw_plots):
                             if plot['type'] == 'hist1d' and plot['channel_x'] == channel_x:
