@@ -1052,6 +1052,8 @@ def assign_default_transforms(settings, channels=None, n_af_spectra=None):
                             'logicle_a': logicle_a, 'log_m': log_m, 'id': 1, 'limits': [0, 1]}
 
     for label in channels:
+        if label == 'ribbon':       # the scale of the All Fluorescence plots, not a channel
+            continue
         if label in af_channels:
             transforms[label] = af_channel_transform(label, settings['magnitude_ceiling'], n_af_spectra)
             continue

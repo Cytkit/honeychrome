@@ -124,7 +124,8 @@ class CytometryPlotWidget(QFrame):
             'A plot of the selected sample. Click an axis title to change the channel, and the plot title to change '
             'the population shown (the source gate). Right-click an axis for a linear, log or logicle scale; drag an '
             'axis to change its range. Double-click the plot to open it in its own window. Click the plot to select '
-            'it, then use the toolbar to draw a gate.')
+            'it, then use the toolbar to draw a gate.'
+            + (' Double-click a logicle axis to set the width around zero automatically.' if mode == 'unmixed' else ''))
 
         # Create main layout
         main_layout = QVBoxLayout(self)
@@ -167,6 +168,8 @@ class CytometryPlotWidget(QFrame):
         # connect applyZoom method
         self.axis_bottom.zoom_timer.timeout.connect(lambda: self.apply_zoom('x'))
         self.axis_left.zoom_timer.timeout.connect(lambda: self.apply_zoom('y'))
+        self.axis_bottom.doubleClicked.connect(lambda: self.auto_scale_axis('x'))
+        self.axis_left.doubleClicked.connect(lambda: self.auto_scale_axis('y'))
 
         # connect right click menu
         self.vb.raiseContextMenu = self.right_click_menu
@@ -436,6 +439,8 @@ class CytometryPlotWidget(QFrame):
         else:
             warnings.warn(f'Plot not defined: {self.plot}')
 
+        self._configure_auto_scaling()
+
         if len(self.plot['child_gates']):
             self.label_x.leftClickMenuItems = []
             self.label_y.leftClickMenuItems = []
@@ -488,6 +493,27 @@ class CytometryPlotWidget(QFrame):
         self.plot_title.setText(displayed_gate_name(self.plot['source_gate'], self.gating, self.data_for_cytometry_plots))
         self.plot_title.leftItemSelected = gate_names.index(self.plot['source_gate'])
 
+
+    def _auto_scale_channel(self, axis_name):
+        """The channel that "Auto" acts on for the 'x' or 'y' axis: a logicle
+        channel of an unmixed plot. None for any other axis."""
+        if self.mode != 'unmixed' or self.bus is None or self.plot['type'] not in ('hist1d', 'hist2d'):
+            return None
+        channel = self.plot.get('channel_x' if axis_name == 'x' else 'channel_y')
+        return channel if channel is not None and self.transformations[channel].id == 1 else None
+
+    def _configure_auto_scaling(self):
+        for axis_name, axis, label in (('x', self.axis_bottom, self.label_x), ('y', self.axis_left, self.label_y)):
+            available = self._auto_scale_channel(axis_name) is not None
+            axis.setToolTip('Drag to adjust, double-click for auto' if available else '')
+            label.rightClickExtraActions = [
+                ('Auto', lambda name=axis_name: self.auto_scale_axis(name))] if available else []
+
+    def auto_scale_axis(self, axis_name):
+        """Set the width around zero of one axis from the fully stained samples."""
+        channel = self._auto_scale_channel(axis_name)
+        if channel is not None:
+            self.bus.autoAxesRequested.emit([channel])
 
     def set_axis_transform(self, n, parent):
         if self.plot['type'] == 'ribbon':
@@ -546,6 +572,10 @@ class CytometryPlotWidget(QFrame):
         """Override the default context menu."""
         menu = QMenu()
         menu.addAction("Fit Axes to Data", self.fit_axes_to_data)
+        if self.mode == 'unmixed' and self.bus is not None:
+            menu.addAction("Auto-transform All Channels", lambda: self.bus.autoAxesRequested.emit([]))
+            undo = menu.addAction("Undo Auto-transform", self.bus.autoAxesUndoRequested.emit)
+            undo.setEnabled(any(tr.width_before_auto is not None for tr in self.transformations.values()))
         menu.addAction("Reset Axes", self.reset_axes_transforms)
         menu.addAction("Delete Child Gates", self.remove_gate_and_roi) # remove all child gates
         menu.addAction("Export Image", self.export_image)

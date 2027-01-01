@@ -66,6 +66,7 @@ from honeychrome.controller_components.autospectral_functions import (
      )
 from honeychrome.settings import af_index_channel
 from honeychrome.controller_components import af_posterior, experiment_paths, unmix_method
+from honeychrome.controller_components.auto_axes import AutoAxes
 from honeychrome.controller_components.job_gate import JobGate
 from honeychrome.controller_components.sample_loader import AFState
 
@@ -117,6 +118,8 @@ class Controller(QObject):
         self.live_sample_path = None
         # one heavy job at a time across the application
         self.job_gate = JobGate(self)
+        # automatic logicle widths for the unmixed plots, on request
+        self.auto_axes = AutoAxes(self)
         # one sample load at a time; a request made during a load waits here
         self._sample_load_lock = threading.Lock()
         self._pending_sample_path = None

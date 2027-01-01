@@ -153,6 +153,9 @@ class View(QObject):
         self.bus.changedGatingHierarchy.connect(self.controller.on_gate_change)
         self.bus.axisTransformed.connect(self.controller.recalc_after_axis_transform)
         self.bus.axesReset.connect(self.controller.reset_axes_transforms)
+        self.bus.autoAxesRequested.connect(self.controller.auto_axes.request)
+        self.bus.autoAxesUndoRequested.connect(self.controller.auto_axes.undo)
+        self.bus.modeChangeRequested.connect(self.controller.auto_axes.on_mode_change)
         self.bus.updateChildGateLabelOffset.connect(self.controller.update_child_gate_label_offset)
 
         # per-sample custom gates (customise / revert / adopt a single gate)

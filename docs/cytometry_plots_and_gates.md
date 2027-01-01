@@ -38,6 +38,8 @@ Selecting "Count" on the Y-axis makes a plot into a 1D histogram. Selecting "All
 
 Right click on an axis to change its transform (linear / log / logicle). Drag an axis scale near the top end to adjust the full range or near the bottom end to adjust the linear region (for logicle plots).
 
+In Unmixed Data, double click a logicle axis, or right click its title and choose "Auto", to set the linear region from the negative cells among the viable single cells of up to six fully stained samples (unstained samples, single-stain controls and beads are not used). Draw the viability gate first: without one, the Singlets or Cells gate is used, or all events, and dead cells and debris can make the scale too wide. The message afterwards names the population used. Right click a plot and choose "Auto-transform All Channels" to do this for every channel. Gates keep their place on the plot while the cells move, so check them afterwards. "Undo Auto-transform" puts the previous scales back and "Reset Axes" the default ones.
+
 ![2dplot_with_menu_2.png](/assets/2dplot_with_menu_2.png)
 ## Pop out plots
 To work with a plot, if it is too small to manipulate gates accurately, you can double click to pop it out into its own window. (Closing the window pops it back in.)

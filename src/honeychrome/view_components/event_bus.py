@@ -72,6 +72,8 @@ class EventBus(QObject):
     changedGatingHierarchy = Signal(str, str)
     axisTransformed = Signal(str)
     axesReset = Signal(list)
+    autoAxesRequested = Signal(list)   # set the logicle width of these unmixed channels from the events ([]: all)
+    autoAxesUndoRequested = Signal()
     histsStatsRecalculated = Signal(str, list)
     updateRois = Signal(str, int)
     refreshCustomRois = Signal(str)

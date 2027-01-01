@@ -1,4 +1,4 @@
-from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, QObject, QEvent, QPoint
+from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, QObject, QEvent, QPoint, Signal
 from PySide6.QtGui import QFont, QPen, QColor, QCursor, QWheelEvent, QMouseEvent, QPainter, QPicture
 from PySide6.QtWidgets import QApplication, QMenu, QScrollArea, QGraphicsGridLayout
 import pyqtgraph as pg
@@ -104,6 +104,8 @@ class RotatedLabelAxisMixin:
         self._fit_left_margin()
 
 class ZoomAxis(RotatedLabelAxisMixin, pg.AxisItem):
+    doubleClicked = Signal()
+
     def __init__(self, orientation, viewbox, angle=0, **kwargs):
         self.angle = angle
         self._label_padding = 15
@@ -229,6 +231,12 @@ class ZoomAxis(RotatedLabelAxisMixin, pg.AxisItem):
 
         QApplication.restoreOverrideCursor()
 
+    def mouseDoubleClickEvent(self, ev):
+        # accepted, so the plot behind does not take it as a request to pop out
+        ev.accept()
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.doubleClicked.emit()
+
 class TransparentGraphicsLayoutWidget(pg.GraphicsLayoutWidget):
     def wheelEvent(self, ev):
         ev.ignore()
@@ -261,6 +269,7 @@ class InteractiveLabel(pg.LabelItem):
         self.rightItemSelected = None
         self.leftClickMenuFunction = None
         self.rightClickMenuFunction = None
+        self.rightClickExtraActions = []   # (text, function) pairs below the checkable items
         self.parent_plot = parent_plot
 
     def hoverEnterEvent(self, event):
@@ -316,6 +325,10 @@ class InteractiveLabel(pg.LabelItem):
             if n == self.rightItemSelected:
                 action.setChecked(True)
             actions[action] = n
+        if self.rightClickExtraActions:
+            menu.addSeparator()
+            for text, func in self.rightClickExtraActions:
+                menu.addAction(text, func)
         chosen_action = menu.exec(pos)
 
         if chosen_action in actions:
