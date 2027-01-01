@@ -643,6 +643,61 @@ class EllipseROI(pg.EllipseROI):
         self.vb.removeItem(self.label)
         self.vb.removeItem(self)
 
+class DrawingSurface(pg.GraphicsObject):
+    """Invisible sheet over a plot that takes the left mouse button while a gate is drawn.
+
+    It lies above the gates already on the plot, so that a press on one of their
+    vertices, edges or interiors does not move or reshape them. A press during
+    which the pointer slips counts as a drag rather than a click; it is reported
+    through ``sigPressed`` with the position where the button went down (scene
+    coordinates) and whether it was the second press of a double click.
+    """
+    sigPressed = Signal(object, bool)
+
+    def __init__(self, vb):
+        super().__init__()
+        self.vb = vb
+        self.setZValue(1000)
+        vb.addItem(self, ignoreBounds=True)
+        vb.sigRangeChanged.connect(self.prepareGeometryChange)
+        # labels receive mouse presses directly from Qt, so they are switched off separately
+        self.labels = [item for item in vb.scene().items() if isinstance(item, DraggableRoiLabel)]
+        for label in self.labels:
+            label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
+    def boundingRect(self):
+        return self.vb.viewRect()
+
+    def paint(self, *args):
+        pass
+
+    def hoverEvent(self, event):
+        if not event.isExit():
+            event.acceptClicks(Qt.MouseButton.LeftButton)
+            event.acceptDrags(Qt.MouseButton.LeftButton)
+
+    def mouseClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+
+    def mouseDragEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        event.accept()
+        if event.isFinish():
+            double = any(press.double() for press in self.scene().clickEvents
+                         if press.button() == Qt.MouseButton.LeftButton)
+            self.sigPressed.emit(event.buttonDownScenePos(), double)
+
+    def remove(self):
+        """Give the mouse back to the gates and their labels."""
+        self.vb.sigRangeChanged.disconnect(self.prepareGeometryChange)
+        for label in self.labels:
+            label.setAcceptedMouseButtons(Qt.MouseButton.AllButtons)
+        self.vb.removeItem(self)
+
+
 class PolygonROIConstructor(QObject):
     def __init__(self, parent):
         super().__init__(parent)
@@ -657,36 +712,40 @@ class PolygonROIConstructor(QObject):
         self.vertices = []
         self.parent().vb.setCursor(Qt.CursorShape.CrossCursor)
         self.parent().vb.scene().sigMouseClicked.connect(self.drawing_polygon_handle_click)
+        self.surface = DrawingSurface(self.parent().vb)
+        self.surface.sigPressed.connect(self.drawing_polygon_add_vertex)
 
     def drawing_polygon_handle_click(self, event):
-        pos = self.parent().vb.mapSceneToView(event.scenePos())
-        # print(pos)
         if event.button() == Qt.MouseButton.LeftButton:
-            # Add vertex to current polygon
-            self.vertices.append(pos)
-            self.drawing_polygon_update_vertex_display()
+            self.drawing_polygon_add_vertex(event.scenePos(), event.double())
 
-            if event._double:
-                if len(self.vertices) >= 4:
-                    # Finish polygon
-                    # remove last point which is duplicated
+    def drawing_polygon_add_vertex(self, scene_pos, double):
+        # Add vertex to current polygon
+        self.vertices.append(self.parent().vb.mapSceneToView(scene_pos))
+        self.drawing_polygon_update_vertex_display()
+
+        if double:
+            if len(self.vertices) >= 4:
+                # Finish polygon
+                # remove last point which is duplicated
+                self.vertices = self.vertices[:-1]
+                # remove another point if it coincides with first point
+                length = QLineF(self.vertices[0], self.vertices[-1]).length()
+                if length < 0.1:
                     self.vertices = self.vertices[:-1]
-                    # remove another point if it coincides with first point
-                    length = QLineF(self.vertices[0], self.vertices[-1]).length()
-                    if length < 0.1:
-                        self.vertices = self.vertices[:-1]
 
-                    # Remove temporary connector
-                    self.parent()._mouse_events_enabled = True
-                    self.parent().vb.scene().sigMouseClicked.disconnect(self.drawing_polygon_handle_click)
-                    if self.connector is not None:
-                        self.parent().vb.removeItem(self.connector)
-                        self.parent().vb.removeItem(self.vertex_plot)
+                # Remove temporary connector
+                self.parent()._mouse_events_enabled = True
+                self.parent().vb.scene().sigMouseClicked.disconnect(self.drawing_polygon_handle_click)
+                self.surface.remove()
+                if self.connector is not None:
+                    self.parent().vb.removeItem(self.connector)
+                    self.parent().vb.removeItem(self.vertex_plot)
 
-                    self.parent().create_polygon_gate(self.vertices)
-                    self.parent().vb.setCursor(Qt.CursorShape.ArrowCursor)
-                else:
-                    self.parent().bus.warningMessage.emit("Need at least 3 vertices to create polygon")
+                self.parent().create_polygon_gate(self.vertices)
+                self.parent().vb.setCursor(Qt.CursorShape.ArrowCursor)
+            else:
+                self.parent().bus.warningMessage.emit("Need at least 3 vertices to create polygon")
 
     def drawing_polygon_update_vertex_display(self):
         """Show the vertices being added"""
