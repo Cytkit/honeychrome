@@ -137,6 +137,10 @@ class ReportGenerator(QObject):
         if self.controller.current_sample.event_count == 0:
             self.bus.warningMessage.emit('Sample has no events')
             return
+        if QApplication.overrideCursor() is not None:
+            # a calculation is running, so the plots may not be filled yet
+            self.bus.warningMessage.emit('Honeychrome is still calculating. Please export the report when it has finished.')
+            return
 
         starting_mode = self.controller.current_mode
         old_bg = pg.getConfigOption("background")

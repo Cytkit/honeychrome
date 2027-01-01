@@ -7,7 +7,7 @@ import docx
 import numpy as np
 import pyqtgraph as pg
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from honeychrome import settings
@@ -94,8 +94,9 @@ def controller_with_events(qtbot, tmp_path, monkeypatch):
 def test_changing_to_a_plugin_tab_during_a_report_leaves_the_report_complete(controller_with_events, calculated):
     controller = controller_with_events
     raw = controller.data_for_cytometry_plots_raw
-    gates = list(raw['statistics'])
-    assert raw['plots'] and gates
+    events = {gate: str(line['n_events_gate']) for gate, line in raw['statistics'].items()}
+    counts = [hist.sum() for hist in raw['histograms']]
+    assert raw['plots'] and events['root'] == '260' and all(counts)
     if not calculated:
         controller.clear_data_for_cytometry_plots()
     bus = EventBus()
@@ -117,7 +118,38 @@ def test_changing_to_a_plugin_tab_during_a_report_leaves_the_report_complete(con
     assert modes == ['Honeycluster'] + ['plot'] * len(raw['plots'])
     report = docx.Document(controller.experiment_dir / 'Reports' / 'sample.docx')
     assert len(report.inline_shapes) == len(raw['plots'])
-    assert [row.cells[0].text for row in report.tables[0].rows[1:]] == gates
+    assert {row.cells[0].text: row.cells[1].text for row in report.tables[0].rows[1:]} == events
+    assert [hist.sum() for hist in raw['histograms']] == counts
     assert controller.current_mode == 'raw'
     assert controller.data_for_cytometry_plots is raw
 
+
+def test_no_report_while_plots_are_being_calculated(controller_with_events):
+    bus = EventBus()
+    warnings = []
+    bus.warningMessage.connect(warnings.append)
+    QApplication.setOverrideCursor(Qt.WaitCursor)
+    try:
+        ReportGenerator(bus, controller_with_events).export()
+    finally:
+        QApplication.restoreOverrideCursor()
+    assert len(warnings) == 1 and 'still calculating' in warnings[0]
+    assert not (controller_with_events.experiment_dir / 'Reports' / 'sample.docx').exists()
+
+
+def test_a_calculation_finishes_for_the_tab_it_was_started_for(controller_with_events):
+    controller = controller_with_events
+    raw = controller.data_for_cytometry_plots_raw
+    events = {gate: line['n_events_gate'] for gate, line in raw['statistics'].items()}
+    controller.clear_data_for_cytometry_plots()
+    controller.bus = EventBus()
+    recalculated = []
+    controller.bus.histsStatsRecalculated.connect(lambda mode, _plots: recalculated.append(mode))
+    QTimer.singleShot(0, lambda: controller.set_mode('Honeycluster'))
+    controller.set_mode('Raw Data')
+    assert {gate: line['n_events_gate'] for gate, line in raw['statistics'].items()} == events
+    assert recalculated == ['raw']
+    # the tab opened last stays current
+    assert controller.current_mode == 'Honeycluster'
+    assert controller.data_for_cytometry_plots is None
+    assert not controller.mode_switch_in_progress

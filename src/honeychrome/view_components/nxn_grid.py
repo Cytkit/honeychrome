@@ -331,7 +331,8 @@ class NxNGrid(QFrame):
             self.controller.data_for_cytometry_plots_process.update({'plots': process_plots})
 
             # calculate histograms
-            self.controller.initialise_data_for_cytometry_plots(force_recalc_histograms=True) # make sure all histograms are present before constructing grid
+            self.controller.initialise_data_for_cytometry_plots(
+                force_recalc_histograms=True, data=self.controller.data_for_cytometry_plots_process, mode='process') # make sure all histograms are present before constructing grid
             self.set_headers_to_all_labels()
             self.refresh_heatmaps() #produces dummy hists
 

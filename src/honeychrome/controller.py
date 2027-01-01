@@ -2130,11 +2130,18 @@ class Controller(QObject):
 
         return data, n_new_events
 
-    @with_busy_cursor
     @Slot(str)
     def set_mode(self, tab_name):
+        """Make a tab current and calculate its plots if they are missing.
+
+        The tab is set here, in the calling thread, and the calculation is given
+        that tab's own data. The busy cursor still lets clicks through, so another
+        tab can be opened before the calculation ends: the last one opened stays
+        current, and the calculation finishes for the tab it was started for.
+        """
         # select set of plots: raw, process or unmixed
         logger.info(f"Controller: set mode to {tab_name}")
+        outer_switch = self.mode_switch_in_progress
         self.mode_switch_in_progress = True
         try:
             if tab_name == 'Raw Data':
@@ -2157,22 +2164,29 @@ class Controller(QObject):
                 self.data_for_cytometry_plots = None
                 return
 
-            self.initialise_data_for_cytometry_plots()
+            self._calculate_mode_data(self.data_for_cytometry_plots, self.current_mode)
         finally:
-            self.mode_switch_in_progress = False
+            self.mode_switch_in_progress = outer_switch
+
+    @with_busy_cursor
+    def _calculate_mode_data(self, data, mode):
+        self.initialise_data_for_cytometry_plots(data=data, mode=mode)
 
     def clear_data_for_cytometry_plots(self):
         for data in [self.data_for_cytometry_plots_raw, self.data_for_cytometry_plots_process, self.data_for_cytometry_plots_unmixed]:
             data['histograms'] = []
             data['statistics'] = {}
 
-    def initialise_data_for_cytometry_plots(self, force_recalc_histograms=False):
+    def initialise_data_for_cytometry_plots(self, force_recalc_histograms=False, data=None, mode=None):
         # called on tab change (set mode), load sample, reset axes transforms all, refresh spectral process, initalise nxn grid
         # calc all hists and stats if they do not already exist or force not set
         # force only necessary for reset axes transforms all and refresh spectral process
 
-        # one reference for the whole call (see calc_hists_and_stats)
-        data = self.data_for_cytometry_plots
+        # the current tab's data unless another is given, and one reference for the
+        # whole call (see calc_hists_and_stats)
+        if data is None:
+            data = self.data_for_cytometry_plots
+            mode = self.current_mode
         if data:
             # make sure data for cytometry plots is pointing at correct data
             bead_samples = set(self.experiment.samples.get('bead_samples', []))
@@ -2196,7 +2210,7 @@ class Controller(QObject):
                                 transformation.set_transform(limits=[0, upper_limit])
 
                 # Refresh every gate whose geometry can vary by sample.
-                self.apply_custom_sample_gates()
+                self.apply_custom_sample_gates(scope=mode)
 
                 data['statistics'] = initialise_stats(data['gating'])
                 data['histograms'] = initialise_hists(data['plots'], data)
@@ -2204,12 +2218,12 @@ class Controller(QObject):
                 # initialise plots
                 if self.bus and data['plots']:
                     self.bus.statusMessage.emit(f'Calculating {len(data['plots'])} histograms...')
-                self.calc_hists_and_stats(status_message_signal=(self.bus.statusMessage if self.bus else None))
+                self.calc_hists_and_stats(status_message_signal=(self.bus.statusMessage if self.bus else None), data=data, mode=mode)
 
                 # refresh custom-gate highlighting on current tabs for this sample
-                self.refresh_custom_gates_on_current_tab_for_current_sample()
+                self.refresh_custom_gates_on_current_tab_for_current_sample(scope=mode)
 
-                logger.info(f'Controller: prepared hists and stats, mode: {self.current_mode}')
+                logger.info(f'Controller: prepared hists and stats, mode: {mode}')
 
 
                 if self.bus:
@@ -2403,13 +2417,18 @@ class Controller(QObject):
                 self.bus.statusMessage.emit(f'Live acquisition rate {live_events_per_second} events/s')
             time.sleep(live_data_process_repeat_time)
 
-    def calc_hists_and_stats(self, gates_to_calculate=None, indices_plots_to_calculate=None, status_message_signal=None):
+    def calc_hists_and_stats(self, gates_to_calculate=None, indices_plots_to_calculate=None, status_message_signal=None,
+                             data=None, mode=None):
         # guard first against this being reached by wrong path
         # take one reference: a tab switch on the main thread (set_mode -> None for plugin tabs)
         # can rebind self.data_for_cytometry_plots while this runs on a busy-cursor worker thread
-        data = self.data_for_cytometry_plots
+        # a caller that started for one tab gives that tab's data and mode
+        if data is None:
+            data = self.data_for_cytometry_plots
+            mode = self.current_mode
         if data is None:
             return
+        histograms = data['histograms']
         # one reference to the events too: live acquisition replaces them while this runs
         events = data['event_data']
         if events is not None:
@@ -2446,15 +2465,15 @@ class Controller(QObject):
             # Zip stops at the shorter sequence, preventing an IndexError.
             # calc_hists returns None for plots whose source gate could not be evaluated
             for n, hist in zip(indices_plots_to_calculate, hists):
-                if hist is None or n >= len(data['histograms']):
+                if hist is None or n >= len(histograms):
                     continue
-                if data['histograms'][n].shape == hist.shape:
-                    data['histograms'][n] += hist
+                if histograms[n].shape == hist.shape:
+                    histograms[n] += hist
                 else:
                     logger.warning(f'Controller: calc_hists_and_stats: histogram shape mismatch for plot {n} — discarding stale result')
 
             if self.bus is not None:
-                self.bus.histsStatsRecalculated.emit(self.current_mode, indices_plots_to_calculate)
+                self.bus.histsStatsRecalculated.emit(mode, indices_plots_to_calculate)
                 logger.info(f'Controller: signal emitted histStatsRecalculated for plots={indices_plots_to_calculate}')
 
     def create_or_update_gate(self, gate_name=None, gate_type=None, gate_path=None, gate_data=None, channel_x=None, channel_y=None):
