@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QTreeView, QWidget, QV
 from PySide6.QtCore import Qt, QAbstractItemModel, QModelIndex, Slot, QMimeData
 
 from honeychrome.view_components.regions_of_interest import LabelEditDialog, rename_gate_in_experiment
+from honeychrome.view_components.help_notes import set_column_help
 
 import logging
 logger = logging.getLogger(__name__)
@@ -279,12 +280,24 @@ class GatingHierarchyWidget(QWidget):
         self.gating_hierarchy = None
 
         self.tree_view = QTreeView()
+        self.tree_view.setWhatsThis(
+            'The gates, each under its parent, with their statistics for the selected sample. Double-click a name'
+            ' to rename the gate. Right-click for more, such as copying the statistics or customising a gate for '
+            'this sample. Ctrl/Cmd + C copies the whole table.')
         self.model = DictTreeModel()
         self.tree_view.setModel(self.model)
+        set_column_help(self.tree_view, {
+            'Gate Name': 'The gate, under its parent gate. The root is every event of the sample.',
+            'Events': 'Number of events inside the gate.',
+            '%root': 'Events in the gate as a percentage of all events of the sample.',
+            '%parent': 'Events in the gate as a percentage of the events in its parent gate.',
+            'Conc [/uL]': 'Cells per microlitre of sample. Not calculated yet in this version, so it stays empty.',
+        })
 
         self.tree_view.setSelectionBehavior(QTreeView.SelectRows)
         # self.tree_view.setSelectionMode(QTreeView.ExtendedSelection)  # Multi-select
         # self.tree_view.setSelectionBehavior(QTreeView.SelectItems)
+        self.tree_view.setAccessibleName('Gating hierarchy')
         self.tree_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree_view.customContextMenuRequested.connect(self.show_context_menu)
         self.tree_view.doubleClicked.connect(self.on_double_clicked)

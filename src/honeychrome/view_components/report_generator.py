@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QEventLoop, QObject, Qt, Signal
 from PySide6.QtGui import QPalette, QColor
 from PySide6.QtWidgets import QApplication, QWidget, QHeaderView
 import pyqtgraph as pg
@@ -21,6 +21,15 @@ from honeychrome.view_components.profiles_viewer import ProfilesViewer
 
 import logging
 logger = logging.getLogger(__name__)
+
+# Tab shown for each of the controller's modes; a plugin tab's mode is its own name.
+TAB_FOR_MODE = {
+    'raw': 'Raw Data',
+    'process': 'Spectral Process',
+    'unmixed': 'Unmixed Data',
+    'statistics': 'Simple Stats',
+}
+
 
 def resize_tableview(widget):
     table = widget.view
@@ -129,6 +138,10 @@ class ReportGenerator(QObject):
             self.bus.warningMessage.emit('Sample has no events')
             return
 
+        starting_mode = self.controller.current_mode
+        old_bg = pg.getConfigOption("background")
+        old_fg = pg.getConfigOption("foreground")
+
         # Everything below creates and renders real QWidgets (plots, heatmaps,
         # NxN grid) to build the report images. This is only legal on the main
         # GUI thread, so this method must be called directly (not via QThread /
@@ -143,13 +156,8 @@ class ReportGenerator(QObject):
             full_sample_path = self.controller.experiment_dir / report_rel_path
             full_sample_path.parent.mkdir(parents=True, exist_ok=True)
             docx_path = str(full_sample_path.with_suffix('.docx'))
-            current_mode = self.controller.current_mode
             resolution = 450
             scale_factor = cytometry_plot_width_export / 25.4 * 300 / resolution # for 300 DPI, width in mm
-
-            # --- Save old PyQtGraph colors ---
-            old_bg = pg.getConfigOption("background")
-            old_fg = pg.getConfigOption("foreground")
 
             # set up document
             doc = docx.Document()
@@ -195,15 +203,19 @@ class ReportGenerator(QObject):
                 self.bus.statusMessage.emit(f'ReportGenerator: adding {tab}')
 
                 self.controller.set_mode(tab)
+                # The report reads this tab's own data, and waiting clicks stay queued:
+                # changing to a plugin tab would leave the controller without plot data.
+                plot_data = (self.controller.data_for_cytometry_plots_raw if mode == 'raw'
+                             else self.controller.data_for_cytometry_plots_unmixed)
                 time.sleep(1)
-                QApplication.processEvents()
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
                 doc.add_heading(tab, 3)
 
                 doc._current_paragraph = doc.add_paragraph()
                 doc._current_run = doc._current_paragraph.add_run()
-                for n, plot in enumerate(self.controller.data_for_cytometry_plots['plots']):
+                for n, plot in enumerate(plot_data['plots']):
                     self.bus.statusMessage.emit(f'ReportGenerator: adding plot {n}')
-                    plot_widget = CytometryPlotWidget(mode=mode, n_in_plot_sequence=n, plot=plot, data_for_cytometry_plots=self.controller.data_for_cytometry_plots, parent=container)
+                    plot_widget = CytometryPlotWidget(mode=mode, n_in_plot_sequence=n, plot=plot, data_for_cytometry_plots=plot_data, parent=container)
                     if plot['type'] == 'ribbon':
                         height = 1.5 * resolution
                         width = 1.5 * 2.5 * resolution
@@ -224,7 +236,7 @@ class ReportGenerator(QObject):
                     # export_widget_png(plot_widget, full_sample_path.with_name(f"{current_sample_path.stem}_{plot_widget.n_in_plot_sequence}").with_suffix('.docx'), scale_factor=scale_factor)
 
                 self.bus.statusMessage.emit(f'ReportGenerator: adding statistics')
-                statistics = self.controller.data_for_cytometry_plots['statistics']
+                statistics = plot_data['statistics']
                 table = doc.add_table(rows=1, cols=5)
                 row = table.rows[0]
                 row.cells[0].text = 'Gate'
@@ -246,7 +258,7 @@ class ReportGenerator(QObject):
             if self.controller.experiment.process['unmixing_matrix'] and settings.report_include_process_retrieved:
                 self.bus.statusMessage.emit(f'ReportGenerator: adding spectral process')
                 self.controller.set_mode('Spectral Process')
-                QApplication.processEvents()
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
                 doc.add_heading('Spectral Model', 3)
                 doc.add_paragraph(f"Negative Type: {self.controller.experiment.process['negative_type']}")
                 table = doc.add_table(rows=1, cols=6)
@@ -344,12 +356,11 @@ class ReportGenerator(QObject):
 
             container.deleteLater()
 
-            # restore cytometry
-            self.controller.set_mode(current_mode)
-            pg.setConfigOptions(background=old_bg, foreground=old_fg)
-
         finally:
+            # back to the tab the report was started from, whether or not it was written
             QApplication.restoreOverrideCursor()
+            pg.setConfigOptions(background=old_bg, foreground=old_fg)
+            self.controller.set_mode(TAB_FOR_MODE.get(starting_mode, starting_mode))
 
         self.finished.emit()
 

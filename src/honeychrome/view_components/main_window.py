@@ -4,6 +4,7 @@ from pathlib import Path
 
 from honeychrome.controller_components.functions import q_settings
 from honeychrome.controller_components.job_gate import guard_while_busy
+from honeychrome.controller_components.user_report import CHANGE_REQUEST, PROBLEM
 # load_tabbed_plugins is imported inside _PluginLoaderWorker.run() to keep it off the main thread
 # from honeychrome.controller_components.plugin_loaders import load_tabbed_plugins
 from honeychrome.settings import file_extension, experiments_folder
@@ -33,9 +34,12 @@ from honeychrome.view_components.acquisition_widget import AcquisitionWidget
 from honeychrome.view_components.gains_widget import GainsWidget
 from honeychrome.view_components.icon_loader import icon
 from honeychrome.view_components.sample_widget import SampleWidget
-from honeychrome.view_components.help_texts import process_help_text
+from honeychrome.view_components.help_texts import (acquisition_help_text, gains_help_text, process_help_text,
+                                                    raw_data_help_text, sample_panel_help_text,
+                                                    unmixed_data_help_text)
 from honeychrome.view_components.autospectral_tab import AutoSpectralTab, TAB_NAME as AUTOSPECTRAL_TAB_NAME
 from honeychrome.view_components import focus_mode
+from honeychrome.view_components.help_notes import set_page_help
 
 base_directory = Path.home() / experiments_folder
 
@@ -232,9 +236,15 @@ class MainWindow(QMainWindow):
 
         # help menu
         action_forum = QAction(icon('bubble-text'), "Discussions", self)
-        action_forum.triggered.connect(lambda: self.bus.popupMessage.emit('Do you want to ask a question, or discuss an issue or a feature request? Visit the <a href="https://github.com/salmansamson/honeychrome/discussions">Honeychrome discussions page on Github</a>.'))
+        action_forum.triggered.connect(lambda: self.bus.popupMessage.emit('Do you want to ask a question, or discuss an issue or a feature request? Visit the <a href="https://github.com/Cytkit/honeychrome/discussions">Honeychrome discussions page on Github</a>.'))
         action_about = QAction(icon('carambola'), "About Honeychrome", self)
         action_about.triggered.connect(self.bus.aboutHoneychrome.emit)
+        action_problem = QAction(icon('bubble-text'), "Report a Problem", self)
+        action_problem.triggered.connect(lambda: self.bus.userReportRequested.emit(PROBLEM))
+        action_change = QAction(icon('bubble-text'), "Request a Change", self)
+        action_change.triggered.connect(lambda: self.bus.userReportRequested.emit(CHANGE_REQUEST))
+        help_menu.addAction(action_problem)
+        help_menu.addAction(action_change)
         help_menu.addAction(action_forum)
         help_menu.addAction(action_about)
 
@@ -279,6 +289,10 @@ class MainWindow(QMainWindow):
         self.raw_splitter.setStretchFactor(1, 0)
         self.raw_layout.addWidget(self.raw_splitter)
         self.tabs.addTab(self.raw_tab, "Raw Data")
+        set_page_help(self.raw_tab, raw_data_help_text)
+        set_page_help(self.sample_tree, sample_panel_help_text)
+        set_page_help(self.acquisition_widget, acquisition_help_text)
+        set_page_help(self.gains_widget, gains_help_text)
 
         # --- Process ---
         self.process_tab = QWidget()
@@ -390,6 +404,7 @@ class MainWindow(QMainWindow):
         self.unmixed_splitter.setStretchFactor(1, 0)
         self.unmixed_layout.addWidget(self.unmixed_splitter)
         self.tabs.addTab(self.unmixed_tab, "Unmixed Data")
+        set_page_help(self.unmixed_tab, unmixed_data_help_text)
 
         # --- Statistics ---
         self.statistics_tab = QWidget()
@@ -504,6 +519,8 @@ class MainWindow(QMainWindow):
         self.bus.statusMessage.connect(self.status_message)
         self.bus.sampleBrowserVisibilityRequested.connect(self._set_sample_browser_visible)
         self.bus.showAutoSpectralPage.connect(self._show_autospectral_page)
+        self.time_qc_window = None
+        self.bus.showTimeQC.connect(self._show_time_qc)
 
         # widgets visibility state
         self._restore_visibility_state()
@@ -626,6 +643,16 @@ class MainWindow(QMainWindow):
         if index >= 0:
             self.tabs.setCurrentIndex(index)
 
+    @Slot()
+    def _show_time_qc(self):
+        """Open the Time QC window, or bring it to the front."""
+        if self.time_qc_window is None:
+            from honeychrome.view_components.time_qc_window import TimeQCWindow
+            self.time_qc_window = TimeQCWindow(self.bus, self.controller, parent=self)
+        self.time_qc_window.show()
+        self.time_qc_window.raise_()
+        self.time_qc_window.activateWindow()
+
     @Slot(bool)
     def set_focus_mode(self, on: bool):
         """Turn focus mode on or off for the tab on screen (focus_mode)."""
@@ -703,6 +730,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.save_state()
+        self.bus.showTimeQC.disconnect(self._show_time_qc)
+        if self.time_qc_window is not None:
+            self.time_qc_window.shutdown()
+            self.time_qc_window.hide()
 
         # Flush every plugin's own persisted state before tearing down.
         for plugin in getattr(self, 'tab_plugins', {}).values():

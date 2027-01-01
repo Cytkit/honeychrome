@@ -63,6 +63,7 @@ from honeychrome.view_components.autospectral_tab import (
 from honeychrome.view_components.copyable_table_widget import CopyableTableWidget
 from honeychrome.view_components.help_texts import autospectral_noise_help_text
 from honeychrome.view_components.help_toggle_widget import HelpToggleWidget, WheelBlocker
+from honeychrome.view_components.help_notes import set_column_help
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,23 @@ LAMBDA_REFRESH_MS = 600
 SOURCE_HEADERS = ['Source', 'Kind', 'Events', 'Median obs/pred', 'Detectors in band', 'chi2 p < 0.001',
                   'Median chi2/df']
 DETECTOR_HEADERS = ['Detector', 'sigma0', 'kappa', 'c', 'sigma0^2 kappa', 'Flags']
+_COLUMN_HELP = {
+    'Source': 'The sample or control the events come from.',
+    'Kind': 'Whether these are unstained events or a stained control.',
+    'Events': 'Number of events checked. They were not used to fit the noise model.',
+    'Median obs/pred': 'Noise seen divided by noise predicted, for the middle detector. 1 is a perfect prediction.',
+    'Detectors in band': 'Share of the detectors whose noise is predicted well: between 0.8 and 1.25 times what is seen.',
+    'chi2 p < 0.001': 'Share of the events that fit the model badly. Lower is better.',
+    'Median chi2/df': 'How far the events are from the model compared with the noise expected. 1 is ideal.',
+    'Detector': 'The detector channel.',
+    'sigma0': 'Noise of the detector without any signal.',
+    'sigma0 (cells)': 'Noise of the detector without any signal, measured on cells.',
+    'sigma0 (beads)': 'Noise of the detector without any signal, measured on beads.',
+    'kappa': 'Photons per unit of signal: how fast the noise grows with the brightness. Higher means less noise.',
+    'c': 'Extra variation in proportion to the brightness, which matters for the brightest events.',
+    'sigma0^2 kappa': 'The signal above which photon counting noise is larger than the noise without signal.',
+    'Flags': 'Anything unusual about the detector, such as values cut off at zero.',
+}
 # Widest the first (name) column of the calibration tables opens, in pixels;
 # longer names are elided in the middle and shown whole in the tooltip.
 NAME_COLUMN_MAX_WIDTH = 280
@@ -90,6 +108,21 @@ ESTIMATOR_OPTIONS = (
     ('sigma0_fallback', 'sigma0 of clamped detectors from the same laser (not the floor)', 'laser', 'floor'),
     ('clamp_mode', 'Detect data clamped at zero (unmix them with Poisson weights with a floor)', 'auto', 'off'),
 )
+_OPTION_HELP = {
+    'bead_af_rows': 'Beads glow a little by themselves. Ticked: the glow of the unstained beads is allowed for when the '
+                    'noise is measured on beads.',
+    'laser_split': 'Ticked: the light of each fluorophore may vary separately for each laser when the noise is measured, '
+                   'which allows for small differences between the lasers.',
+    'per_control_quadratic': 'Ticked: each control has its own allowance for variation that grows with the square of '
+                             'the brightness, instead of one shared by all.',
+    'sigma0_by_class': 'sigma0 is the noise that is there without any signal. Ticked: it is measured separately for '
+                       'cells and for beads.',
+    'sigma0_fallback': 'For detectors whose values are cut off at zero, the noise without signal cannot be measured. '
+                       'Ticked: it is taken from other detectors of the same laser. Not ticked: a small fixed value is '
+                       'used.',
+    'clamp_mode': 'Some instruments save no negative values. Ticked: such data are recognised and given simpler '
+                  'weights that suit them.',
+}
 _NOISE_OPTION_KEYS = ('per_control_quadratic', 'sigma0_by_class', 'sigma0_fallback')
 
 
@@ -411,6 +444,9 @@ class NoisePage(QWidget):
         layout.addLayout(form)
 
         self._options_toggle = QCheckBox('Show estimator options (validation)')
+        self._options_toggle.setToolTip(
+            'Show choices of how the noise is estimated. They are there to test the method: leave them as they '
+            'are for ordinary use.')
         layout.addWidget(self._options_toggle)
         self._options = QWidget()
         options_layout = QVBoxLayout(self._options)
@@ -418,6 +454,7 @@ class NoisePage(QWidget):
         self._option_checks = {}
         for key, label, _on, _off in ESTIMATOR_OPTIONS:
             check = QCheckBox(label)
+            check.setToolTip(_OPTION_HELP[key])
             self._option_checks[key] = check
             options_layout.addWidget(check)
         self._option_checks['clamp_mode'].setChecked(True)
@@ -428,6 +465,9 @@ class NoisePage(QWidget):
 
         row = QHBoxLayout()
         self._fit_btn = QPushButton('Model Noise')
+        self._fit_btn.setToolTip(
+            'Measure how noisy each detector is from the controls. The result can then be used to weight the '
+            'detectors in unmixing.')
         self._fit_btn.clicked.connect(self._run_fit)
         row.addWidget(self._fit_btn)
         row.addStretch()
@@ -466,15 +506,20 @@ class NoisePage(QWidget):
             self.controller.job_gate.changed.connect(self._on_job_gate_changed)
 
         self._tables_toggle = QCheckBox('Show calibration and detector tables')
+        self._tables_toggle.setToolTip(
+            'Show the numbers behind the noise model: how well it predicts events it was not fitted on, and the '
+            'values of each detector.')
         layout.addWidget(self._tables_toggle)
         self._tables = QWidget()
         tables_layout = QVBoxLayout(self._tables)
         tables_layout.setContentsMargins(0, 0, 0, 0)
         tables_layout.addWidget(QLabel('Held-out events per source (observed / predicted residual variance):'))
         self._sources_table = CopyableTableWidget([], SOURCE_HEADERS)
+        set_column_help(self._sources_table, _COLUMN_HELP)
         tables_layout.addWidget(self._sources_table)
         tables_layout.addWidget(QLabel('Detectors:'))
         self._detectors_table = CopyableTableWidget([], DETECTOR_HEADERS)
+        set_column_help(self._detectors_table, _COLUMN_HELP)
         tables_layout.addWidget(self._detectors_table)
         self._tables.setVisible(False)
         self._tables_toggle.toggled.connect(self._tables.setVisible)
@@ -488,6 +533,7 @@ class NoisePage(QWidget):
 
         row = QHBoxLayout()
         self._cmp_run_btn = QPushButton('Update Plots')
+        self._cmp_run_btn.setToolTip('Unmix the current sample with and without the noise model and draw both.')
         self._cmp_run_btn.clicked.connect(self._run_comparison)
         row.addWidget(self._cmp_run_btn)
         row.addWidget(QLabel('Events:'))
@@ -734,6 +780,7 @@ class NoisePage(QWidget):
                 item.setToolTip(item.text())
         new.resizeColumnsToContents()
         new.setColumnWidth(0, min(new.columnWidth(0), NAME_COLUMN_MAX_WIDTH))
+        set_column_help(new, _COLUMN_HELP)
         self._tables.layout().replaceWidget(old, new)
         old.setParent(None)
         old.deleteLater()

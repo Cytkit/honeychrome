@@ -26,10 +26,13 @@ class AlignmentCameraWidget(QWidget):
         self.layout.addWidget(self.image_label)
 
         self.find_connect_and_run_btn = QPushButton("Start Camera")
+        self.find_connect_and_run_btn.setToolTip('Find the camera and show its picture, or stop it.')
         self.find_connect_and_run_btn.clicked.connect(self.find_connect_and_run)
         self.control_layout.addWidget(self.find_connect_and_run_btn)
 
         self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setToolTip(
+            'Exposure: how long the camera collects light for each picture. Longer is brighter and slower.')
         self.slider.setRange(0, 1000)  # 1000 discrete log steps
         self.value_label = QLabel("0.0000 s")
         self.control_layout.addRow("Exposure:", self.slider)
@@ -40,6 +43,7 @@ class AlignmentCameraWidget(QWidget):
         self.slider.setValue(default_step)
 
         self.brightness_slider = QSlider(Qt.Orientation.Horizontal)
+        self.brightness_slider.setToolTip('Brightness of the picture on the screen only. The camera is not changed.')
         self.brightness_slider.setRange(-100, 100)
         self.brightness_value_label = QLabel("0")
         self.control_layout.addRow("Brightness:", self.brightness_slider)

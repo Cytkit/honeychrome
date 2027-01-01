@@ -22,7 +22,10 @@ import honeychrome.settings as settings
 from honeychrome.controller_components import experiment_paths
 from honeychrome.controller_components.job_gate import guard_while_busy
 from honeychrome.view_components.busy_cursor import with_busy_cursor
+from honeychrome.view_components.help_texts import (app_configuration_help_text, experiment_settings_help_text,
+                                                    instrument_configuration_help_text)
 from honeychrome.view_components.help_toggle_widget import WheelBlocker
+from honeychrome.view_components.help_notes import set_page_help
 
 
 import numpy as np
@@ -183,6 +186,7 @@ class AppConfigDialog(QDialog):
     def __init__(self, parent=None, bus=None, controller=None):
         super().__init__(parent)
         self.setWindowTitle("Application Configuration")
+        set_page_help(self, app_configuration_help_text)
         self.resize(1000, 700)
         self.settings = QSettings("honeychrome", "app_configuration")
         self.bus = bus
@@ -201,11 +205,14 @@ class AppConfigDialog(QDialog):
         # --- Settings Widgets ---
 
         self.hist2dtype_combo = QComboBox()
+        self.hist2dtype_combo.setToolTip(
+            'How 2D plots are drawn: as density, or as dots coloured by the gate each event is in.')
         self.hist2dtype_combo.installEventFilter(WheelBlocker(self.hist2dtype_combo))
         self.hist2dtype_combo.addItems(settings.hist2dtypes)
         form.addRow("2D plot type:", self.hist2dtype_combo)
 
         self.colourmap_combo = QComboBox()
+        self.colourmap_combo.setToolTip('Colours of the density plots, from few events to many.')
         self.colourmap_combo.installEventFilter(WheelBlocker(self.colourmap_combo))
         self.colourmap_combo.addItems(colourmap_choice)
         form.addRow("Colourmap (visit colorcet.com for definitions):", self.colourmap_combo)
@@ -215,6 +222,7 @@ class AppConfigDialog(QDialog):
         self.colourmap_combo.currentTextChanged.connect(self.set_swatch)
 
         self.heatmap_colourmap_combo = QComboBox()
+        self.heatmap_colourmap_combo.setToolTip('Colours of the matrices and heatmaps.')
         self.heatmap_colourmap_combo.installEventFilter(WheelBlocker(self.heatmap_colourmap_combo))
         self.heatmap_colourmap_combo.addItems(heatmap_colourmap_choice)
         form.addRow("Heatmap colour palette (colorcet.com):", self.heatmap_colourmap_combo)
@@ -223,6 +231,9 @@ class AppConfigDialog(QDialog):
         self.heatmap_colourmap_combo.currentTextChanged.connect(self.set_heatmap_swatch)
 
         self.graphics_export_format_combo = QComboBox()
+        self.graphics_export_format_combo.setToolTip(
+            'File type of exported plots. PNG is a picture made of pixels. PDF and SVG stay sharp at any size and'
+            ' can be edited in a drawing program.')
         self.graphics_export_format_combo.installEventFilter(WheelBlocker(self.graphics_export_format_combo))
         self.graphics_export_format_combo.addItems(graphics_export_formats)
         form.addRow("Graphics Export Format:", self.graphics_export_format_combo)
@@ -259,22 +270,28 @@ class AppConfigDialog(QDialog):
         form.addRow("Sample name separators (Suggest groupings):", separators_row)
 
         self.cytometry_plot_size_spin = QSpinBox()
+        self.cytometry_plot_size_spin.setToolTip(
+            'Width and height of each plot in the Raw Data and Unmixed Data tabs.')
         self.cytometry_plot_size_spin.installEventFilter(WheelBlocker(self.cytometry_plot_size_spin))
         self.cytometry_plot_size_spin.setRange(100, 600)
         self.cytometry_plot_size_spin.setSingleStep(50)
         form.addRow("Cytometry Plot Size (pixels):", self.cytometry_plot_size_spin)
 
         self.nxn_tile_size_spin = QSpinBox()
+        self.nxn_tile_size_spin.setToolTip(
+            'Width and height of each small plot in the NxN plots of the Spectral Process tab.')
         self.nxn_tile_size_spin.installEventFilter(WheelBlocker(self.nxn_tile_size_spin))
         self.nxn_tile_size_spin.setRange(20, 300)
         self.nxn_tile_size_spin.setSingleStep(10)
         form.addRow("NxN plots tile size (pixels):", self.nxn_tile_size_spin)
 
         self.subsample_number_spin = QSpinBox()
+        self.subsample_number_spin.setToolTip(
+            'Number of events kept from each sample when Subsample is ticked in Batch Export.')
         self.subsample_number_spin.installEventFilter(WheelBlocker(self.subsample_number_spin))
         self.subsample_number_spin.setRange(1000, 1_000_000)
         self.subsample_number_spin.setSingleStep(1000)
-        form.addRow("Number of events to export if 'Subsample' enabled (pixels):", self.subsample_number_spin)
+        form.addRow("Number of events to export if 'Subsample' enabled:", self.subsample_number_spin)
 
         self.max_display_events_spin = QSpinBox()
         self.max_display_events_spin.installEventFilter(WheelBlocker(self.max_display_events_spin))
@@ -313,6 +330,9 @@ class AppConfigDialog(QDialog):
         self._show_cache_size()
 
         self.histogram_resolution_spin = QSpinBox()
+        self.histogram_resolution_spin.setToolTip(
+            'Number of steps each axis is divided into. More steps show finer detail but need more events to look'
+            ' smooth.')
         self.histogram_resolution_spin.installEventFilter(WheelBlocker(self.histogram_resolution_spin))
         self.histogram_resolution_spin.setRange(50, 400)
         self.histogram_resolution_spin.setSingleStep(50)
@@ -326,16 +346,22 @@ class AppConfigDialog(QDialog):
         self.density_cutoff_spin.setToolTip('Bin value threshold for first level of colourmap (below this level is transparent). Set to 0 for 1/255 of maximum value.')
 
         self.spectral_positive_gate_percent_spin = QSpinBox()
+        self.spectral_positive_gate_percent_spin.setToolTip(
+            'When controls are set up automatically, this share of the events, the brightest, is taken as the '
+            'stained population.')
         self.spectral_positive_gate_percent_spin.installEventFilter(WheelBlocker(self.spectral_positive_gate_percent_spin))
         self.spectral_positive_gate_percent_spin.setRange(0, 50)
         self.spectral_positive_gate_percent_spin.setSingleStep(1)
         form.addRow("Spectral control positive gate (brightest % of events):", self.spectral_positive_gate_percent_spin)
 
         self.spectral_negative_gate_percent_spin = QSpinBox()
+        self.spectral_negative_gate_percent_spin.setToolTip(
+            'When controls are set up automatically, this share of the events, the dimmest, is taken as the '
+            'unstained population.')
         self.spectral_negative_gate_percent_spin.installEventFilter(WheelBlocker(self.spectral_negative_gate_percent_spin))
         self.spectral_negative_gate_percent_spin.setRange(0, 50)
         self.spectral_negative_gate_percent_spin.setSingleStep(1)
-        form.addRow("Spectral control negative gate (brightest % of events):", self.spectral_negative_gate_percent_spin)
+        form.addRow("Spectral control negative gate (dimmest % of events):", self.spectral_negative_gate_percent_spin)
 
         self.spectral_cleaning_n_candidates_spin = QSpinBox()
         self.spectral_cleaning_n_candidates_spin.installEventFilter(WheelBlocker(self.spectral_cleaning_n_candidates_spin))
@@ -374,8 +400,14 @@ class AppConfigDialog(QDialog):
             'Each experiment can override this in the Spectral Process tab.')
 
         self.report_include_raw_cb = QCheckBox("Raw Data")
+        self.report_include_raw_cb.setToolTip(
+            'Add the plots and statistics of the Raw Data tab to the sample report.')
         self.report_include_unmixed_cb = QCheckBox("Unmixed Data")
+        self.report_include_unmixed_cb.setToolTip(
+            'Add the plots and statistics of the Unmixed Data tab to the sample report.')
         self.report_include_process_cb = QCheckBox("Spectral Process")
+        self.report_include_process_cb.setToolTip(
+            'Add the spectra and matrices of the Spectral Process tab to the sample report.')
         form.addRow("Include raw data in sample report", self.report_include_raw_cb)
         form.addRow("Include unmixed data in sample report", self.report_include_unmixed_cb)
         form.addRow("Include spectral process in sample report", self.report_include_process_cb)
@@ -407,6 +439,9 @@ class AppConfigDialog(QDialog):
 
         frame_layout.addWidget(QLabel('Honeychrome does not collect personal identifiable information'))
         self.send_debug_data = QCheckBox("Send debug data to improve Honeychrome")
+        self.send_debug_data.setToolTip(
+            'Send error reports to the developers when something goes wrong. No personal information is '
+            'collected.')
         self.send_debug_data_label = QLabel('<a href="https://honeychrome.cytkit.com/docs/send_debug_data">What data is collected?</a>')
 
         self.send_debug_data_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
@@ -415,6 +450,9 @@ class AppConfigDialog(QDialog):
         frame_layout.addWidget(self.send_debug_data)
         frame_layout.addWidget(self.send_debug_data_label)
         self.detailed_log = QCheckBox("Detailed log (also record debug messages in honeychrome.log)")
+        self.detailed_log.setToolTip(
+            'Write more detail to the log file, which helps when a problem is being looked into. The file grows '
+            'faster.')
         frame_layout.addWidget(self.detailed_log)
         form.addRow(frame)
 
@@ -667,6 +705,7 @@ class InstrumentConfigDialog(QDialog):
         self.bus = bus
 
         self.setWindowTitle("Instrument Configuration")
+        set_page_help(self, instrument_configuration_help_text)
         self.resize(700, 700)
         self.settings = QSettings("honeychrome", "instrument_configuration")
 
@@ -682,6 +721,9 @@ class InstrumentConfigDialog(QDialog):
 
         # --- Settings Widgets ---
         self.peak_detection_channel_combo = QComboBox()
+        self.peak_detection_channel_combo.setToolTip(
+            'The channel used to detect particles, usually FSC. A particle is recorded when this signal rises '
+            'above the threshold.')
         self.peak_detection_channel_combo.installEventFilter(WheelBlocker(self.peak_detection_channel_combo))
         self.peak_detection_channel_combo.addItems(adc_channels)
         form.addRow("Peak Detection Channel:", self.peak_detection_channel_combo)
@@ -691,6 +733,9 @@ class InstrumentConfigDialog(QDialog):
         # form.addRow("Width Channel:", self.width_channel_combo)
 
         self.height_channel_combo = QComboBox()
+        self.height_channel_combo.setToolTip(
+            'The channel whose peak height is recorded as well as its area. It appears in the data with -H after '
+            'its name, and is used to tell single cells from doublets.')
         self.height_channel_combo.installEventFilter(WheelBlocker(self.height_channel_combo))
         self.height_channel_combo.addItems(adc_channels)
         form.addRow("Height Channel:", self.height_channel_combo)
@@ -699,9 +744,15 @@ class InstrumentConfigDialog(QDialog):
         # form.addRow(self.use_dummy_instrument)
 
         self.steps_per_microlitre_spin = QDoubleSpinBox(minimum=0, maximum=10000, decimals=1)
+        self.steps_per_microlitre_spin.setToolTip(
+            'How many motor steps the sample pump takes to move one microlitre. It sets the true flow rate and '
+            'the cell concentrations, so measure it for your pump.')
         form.addRow("Volume calibration of the sample pump (steps per microlitre):", self.steps_per_microlitre_spin)
 
         self.threshold_spin = QSpinBox(minimum=0, maximum=10000)
+        self.threshold_spin.setToolTip(
+            'How far the signal must rise above its resting level to count as a particle. Raise it to ignore '
+            'debris and noise; lower it to see smaller particles.')
         form.addRow("Peak detection threshold over baseline [mV]:", self.threshold_spin)
 
         form.addRow(QLabel("Restart application for a change to the peak detection channel to be applied to the width channel"))
@@ -739,7 +790,7 @@ class InstrumentConfigDialog(QDialog):
         # if index >= 0:
         #     self.width_channel_combo.setCurrentIndex(index)
 
-        height_channel_retrieved = str(self.settings.value("height_channel", height_channels)) # there can be more than one height channel, but currently only allowing one
+        height_channel_retrieved = str(self.settings.value("height_channel", height_channels[0])) # there can be more than one height channel, but currently only allowing one
         index = self.height_channel_combo.findText(height_channel_retrieved)
         if index >= 0:
             self.height_channel_combo.setCurrentIndex(index)
@@ -834,6 +885,7 @@ class ExperimentSettings(QDialog):
     def __init__(self, experiment, bus, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Experiment Settings")
+        set_page_help(self, experiment_settings_help_text)
         self.resize(900, 700)
         self.settings = experiment.settings
         self.bus = bus
@@ -853,15 +905,27 @@ class ExperimentSettings(QDialog):
         experiment_path = experiment_path.parent / experiment_path.stem
 
         self.raw_samples_subdirectory_lineedit = FolderSelectorLineEdit(requirement='raw', experiment_path=str(experiment_path), current_path=str(experiment_path / self.settings['raw']['raw_samples_subdirectory']))
+        self.raw_samples_subdirectory_lineedit.setToolTip(
+            'Folder with the raw FCS files of this experiment. Click to choose one. If it is outside the '
+            'experiment folder, a link to it is made inside.')
         form.addRow("Raw Samples Folder", self.raw_samples_subdirectory_lineedit)
 
         self.single_stain_controls_subdirectory_lineedit = FolderSelectorLineEdit(requirement='single_stain_controls', experiment_path=str(experiment_path), current_path=str(experiment_path / self.settings['raw']['single_stain_controls_subdirectory']))
+        self.single_stain_controls_subdirectory_lineedit.setToolTip(
+            'Folder with the single stained controls. Click to choose one. If it is outside the experiment '
+            'folder, a link to it is made inside.')
         form.addRow("Single Stain Controls Folder:", self.single_stain_controls_subdirectory_lineedit)
 
         self.unmixed_samples_subdirectory_lineedit = FolderSelectorLineEdit(requirement='unmixed', experiment_path=str(experiment_path), current_path=str(experiment_path / self.settings['unmixed']['unmixed_samples_subdirectory']))
+        self.unmixed_samples_subdirectory_lineedit.setToolTip(
+            'Folder where unmixed FCS files are saved. Click to choose one. If it is outside the experiment '
+            'folder, a link to it is made inside.')
         form.addRow("Unmixed Samples Folder:", self.unmixed_samples_subdirectory_lineedit)
 
         self.magnitude_ceiling_combo = QComboBox()
+        self.magnitude_ceiling_combo.setToolTip(
+            'The highest value of the raw channels: the top of the plot axes, and the level above which an event '
+            'counts as off scale. Choose the one that matches your cytometer.')
         self.magnitude_ceiling_combo.installEventFilter(WheelBlocker(self.magnitude_ceiling_combo))
         self.magnitude_ceiling_combo.addItems(magnitude_ceilings)
         form.addRow("Magnitude Ceiling of Raw Channels (traditionally a large power of 2):", self.magnitude_ceiling_combo)

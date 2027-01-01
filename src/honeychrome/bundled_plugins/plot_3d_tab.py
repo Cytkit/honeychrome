@@ -76,6 +76,7 @@ import honeychrome.settings as settings
 from honeychrome.controller_components.transform import transforms_menu_items
 from honeychrome.controller_components.functions import assign_default_transforms, generate_transformations
 from honeychrome.view_components.icon_loader import icon
+from honeychrome.view_components.help_notes import set_column_help, set_page_help
 
 
 plugin_name = '3D Plots'
@@ -520,7 +521,7 @@ class AxisControlStrip(QtWidgets.QLabel):
                 action.setChecked(True)
             actions[action] = n
         chosen = menu.exec(global_pos)
-        if chosen is not None:
+        if chosen in actions:
             self.rightItemSelected = actions[chosen]
             if self.rightClickMenuFunction is not None:
                 self.rightClickMenuFunction(self.rightItemSelected, self)
@@ -539,12 +540,16 @@ class GateTitleBar(QtWidgets.QWidget):
 
         layout.addWidget(QtWidgets.QLabel("Source gate:"))
         self.gate_combo = QtWidgets.QComboBox()
+        self.gate_combo.setToolTip('The population whose cells are shown.')
         layout.addWidget(self.gate_combo)
 
         layout.addStretch(1)
 
         layout.addWidget(QtWidgets.QLabel("Colour by:"))
         self.colour_combo = QtWidgets.QComboBox()
+        self.colour_combo.setToolTip(
+            'Density: brighter where there are more cells. A population: that population and those gated from it '
+            'in their own colours.')
         layout.addWidget(self.colour_combo)
 
         self.empty_gate_label = QtWidgets.QLabel("No events in gate")
@@ -1346,16 +1351,20 @@ class NewPlot3DTile(QtWidgets.QFrame):
         self.setFrameShadow(QtWidgets.QFrame.Shadow.Plain)
 
         self.gate_combo = QtWidgets.QComboBox()
+        self.gate_combo.setToolTip('The population whose cells to show.')
         self.gate_combo.addItem("")
         self.gate_combo.addItems(gate_names)
 
         self.x_combo = QtWidgets.QComboBox()
+        self.x_combo.setToolTip('Channel on the x axis.')
         self.x_combo.addItem("")
         self.x_combo.addItems(channel_labels)
         self.y_combo = QtWidgets.QComboBox()
+        self.y_combo.setToolTip('Channel on the y axis.')
         self.y_combo.addItem("")
         self.y_combo.addItems(channel_labels)
         self.z_combo = QtWidgets.QComboBox()
+        self.z_combo.setToolTip('Channel on the z axis.')
         self.z_combo.addItem("")
         self.z_combo.addItems(channel_labels)
 
@@ -1375,6 +1384,7 @@ class NewPlot3DTile(QtWidgets.QFrame):
             layout.addLayout(row)
 
         self.create_button = QtWidgets.QPushButton("Create Plot")
+        self.create_button.setToolTip('Make the plot. A population and three channels are needed.')
         self.create_button.setEnabled(False)
         layout.addWidget(self.create_button)
         layout.addStretch()
@@ -1420,15 +1430,25 @@ class Plot3DToolbar(QtWidgets.QToolBar):
         self.setMovable(False)
 
         self.action_add_plot = QtGui.QAction(icon('plus'), "Add Plot", self)
+        self.action_add_plot.setToolTip('Add a 3D plot. Choose its population and three channels.')
         self.action_delete_plot = QtGui.QAction(icon('x'), "Delete Plot", self)
+        self.action_delete_plot.setToolTip('Delete the selected plot.')
         self.action_move_to_start = QtGui.QAction(icon('chevrons-left'), "Move Plot to Start", self)
+        self.action_move_to_start.setToolTip('Move the selected plot to the first place.')
         self.action_move_left = QtGui.QAction(icon('chevron-left'), "Move Plot Left", self)
+        self.action_move_left.setToolTip('Move the selected plot one place earlier.')
         self.action_move_right = QtGui.QAction(icon('chevron-right'), "Move Plot Right", self)
+        self.action_move_right.setToolTip('Move the selected plot one place later.')
         self.action_move_to_end = QtGui.QAction(icon('chevrons-right'), "Move Plot to End", self)
+        self.action_move_to_end.setToolTip('Move the selected plot to the last place.')
         self.action_toggle_grid = QtGui.QAction(icon('border-all'), "Grid Lines for New Plots", self)
+        self.action_toggle_grid.setToolTip(
+            'Draw grid lines in plots added from now on. Right-click a plot to change that plot.')
         self.action_toggle_grid.setCheckable(True)
         self.action_toggle_grid.setChecked(True)
         self.action_edit_gate_colours = QtGui.QAction("Edit Gate Colours...", self)
+        self.action_edit_gate_colours.setToolTip(
+            'Choose the colour of each population, used when a plot is coloured by population.')
 
         self.addAction(self.action_add_plot)
         self.addAction(self.action_delete_plot)
@@ -1443,6 +1463,9 @@ class Plot3DToolbar(QtWidgets.QToolBar):
         self.addSeparator()
         self.addWidget(QtWidgets.QLabel("Max points displayed:  "))
         self.max_points_spin = QtWidgets.QSpinBox()
+        self.max_points_spin.setToolTip(
+            'Largest number of cells drawn in a plot. When there are more, a random part of them is shown. A '
+            'lower number turns more smoothly.')
         self.max_points_spin.setRange(1_000, 1_000_000)
         self.max_points_spin.setSingleStep(10_000)
         self.max_points_spin.setValue(DEFAULT_MAX_POINTS)
@@ -1498,15 +1521,21 @@ class GateColourEditorDialog(QtWidgets.QDialog):
 
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setHeaderLabels(["Population", "Colour"])
+        set_column_help(self.tree, {
+            'Population': 'The gated population.',
+            'Colour': 'Its colour in the 3D plots. Click to change it.',
+        })
         self.tree.setColumnWidth(0, 280)
         layout.addWidget(self.tree, stretch=1)
 
         button_row = QtWidgets.QHBoxLayout()
         self.reset_button = QtWidgets.QPushButton("Reset to Defaults")
+        self.reset_button.setToolTip('Put all colours back to the original ones.')
         self.reset_button.clicked.connect(self._on_reset)
         button_row.addWidget(self.reset_button)
         button_row.addStretch(1)
         self.close_button = QtWidgets.QPushButton("Close")
+        self.close_button.setToolTip('Close the window.')
         self.close_button.clicked.connect(self.accept)
         button_row.addWidget(self.close_button)
         layout.addLayout(button_row)
@@ -1690,6 +1719,7 @@ class Plot3DGridWidget(QtWidgets.QScrollArea):
         QtCore.QTimer.singleShot(0, tile.rebuild_gl_items)
 
         close_btn = QtWidgets.QPushButton("Pop back in")
+        close_btn.setToolTip('Close this window and put the plot back on the page.')
         close_btn.clicked.connect(dialog.accept)
         layout.addWidget(close_btn)
 
@@ -1901,6 +1931,21 @@ class Plot3DGridWidget(QtWidgets.QScrollArea):
 # (data_processing_example_plugin_tab.py's docstring): plugin_name (str),
 # PluginWidget(bus=..., controller=...).
 # --------------------------------------------------------------------------
+_PAGE_HELP = '''
+<h3>3D Plots shows cells on three channels at once.</h3>
+<p>The plots use the unmixed data of the selected sample, so set up the spectral model and select a sample first.</p>
+<ul>
+<li>Click Add Plot, choose a population and three channels, then Create Plot.</li>
+<li>Drag inside a plot to turn it. Drag with the middle button to move it. Use the wheel to zoom.</li>
+<li>Click a channel name below the plot to change the channel. Right-click it to change the scale. Drag it to zoom that
+axis.</li>
+<li>Colour by shows where the cells are dense, or a population and those gated from it in their own colours.</li>
+<li>Double-click a plot to open it in its own window. Right-click it to fit or reset the axes, or to export an image.</li>
+</ul>
+<p>Plots on this page are not saved with the experiment.</p>
+'''
+
+
 class PluginWidget(QtWidgets.QWidget):
     """
     Top-level 3D Plots plugin tab.
@@ -1931,6 +1976,7 @@ class PluginWidget(QtWidgets.QWidget):
         )
 
         self.grid = Plot3DGridWidget(self.bus, self.controller, parent=self)
+        set_page_help(self, _PAGE_HELP)
         self.toolbar = Plot3DToolbar(self.grid, parent=self)
         self.grid.set_toolbar(self.toolbar)
 

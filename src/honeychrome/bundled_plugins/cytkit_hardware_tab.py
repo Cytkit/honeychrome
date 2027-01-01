@@ -17,6 +17,7 @@ from honeychrome.view_components.event_bus import EventBus
 from honeychrome.view_components.icon_loader import icon
 from honeychrome import settings
 from honeychrome.view_components.profiles_viewer import FlowLayout, LegendEntry
+from honeychrome.view_components.help_notes import set_column_help, set_page_help
 
 instrument_settings = settings.instrument_settings
 
@@ -107,6 +108,13 @@ class DacChannelTable(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Bias (range 0..255 maps onto 27..36 V)", "Reference (range 0..1023 maps onto 0..3 V)"]
         )
+        set_column_help(self.table, {
+            'Bias (range 0..255 maps onto 27..36 V)': (
+                'Gain of the detector: the voltage that makes it sensitive to light, from 27 V (0) to 36 V (255).'
+                ' Higher is brighter. Not used for FSC and SSC.'),
+            'Reference (range 0..1023 maps onto 0..3 V)': (
+                'Voltage that sets the resting level of the signal, from 0 V (0) to 3 V (1023).'),
+        })
         self.table.verticalHeader().setVisible(True)
         self.table.setVerticalHeaderLabels(adc_channels)
         self.table.setSelectionMode(QTableWidget.NoSelection)
@@ -142,6 +150,7 @@ class DacChannelTable(QWidget):
 
         # ---- reset button ----
         self.reset_button = QPushButton("Reset")
+        self.reset_button.setToolTip('Put the bias and reference of every channel back to their original values.')
         self.reset_button.clicked.connect(self.reset)
 
         button_row = QHBoxLayout()
@@ -290,6 +299,15 @@ class AdcChannelTable(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Enable", "Current Sample", "Invert", "Offset"]
         )
+        set_column_help(self.table, {
+            'Enable': 'Read this detector, with the correction (Invert and Offset) applied.',
+            'Current Sample': (
+                'The latest reading of the channel, before the correction. 0 to 16383, about 0.18 mV per unit.'),
+            'Invert': 'Turn the signal upside down, for detectors whose signal goes down when light arrives.',
+            'Offset': (
+                'Number taken away from every reading, to bring the resting level close to zero. Results below '
+                'zero become zero.'),
+        })
         self.table.verticalHeader().setVisible(True)
         self.table.setVerticalHeaderLabels(adc_channels)
         self.table.setSelectionMode(QTableWidget.NoSelection)
@@ -337,6 +355,7 @@ class AdcChannelTable(QWidget):
 
         # ---- reset button ----
         self.reset_button = QPushButton("Reset to defaults")
+        self.reset_button.setToolTip('Put the settings of every channel back to their original values.')
         self.reset_button.clicked.connect(self.reset)
 
         button_row = QHBoxLayout()
@@ -514,6 +533,28 @@ class TriggerChannelTable(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Enable", "Merge Mask", "Descending", "Level", "Hysteresis", "Delay", "Hold-off", "Skew", "Events"]
         )
+        set_column_help(self.table, {
+            'Enable': 'Watch this channel for particles.',
+            'Merge Mask': (
+                'Let the triggers of this channel start a recording. When several channels are ticked, any one of'
+                ' them does.'),
+            'Descending': 'Trigger when the signal falls through the level instead of when it rises through it.',
+            'Level': (
+                'The reading the signal must cross to count as a particle, 0 to 16383. One unit is about 0.18 mV.'),
+            'Hysteresis': (
+                'How far the signal must fall back below the level before the channel can trigger again. This '
+                'stops one noisy particle being counted several times.'),
+            'Delay': (
+                'Waiting time between the signal crossing the level and the trigger, in µs. The present firmware '
+                'ignores it.'),
+            'Hold-off': (
+                'Waiting time after a trigger before the channel can trigger again, in µs. The present firmware '
+                'ignores it.'),
+            'Skew': (
+                'Extra delay before this channel is recorded, in µs. For channels whose laser the particle '
+                'reaches later. 0 for none.'),
+            'Events': 'Number of triggers from this channel since the counts were last cleared.',
+        })
         self.table.verticalHeader().setVisible(True)
         self.table.setVerticalHeaderLabels(adc_channels)
         self.table.setSelectionMode(QTableWidget.NoSelection)
@@ -609,6 +650,7 @@ class TriggerChannelTable(QWidget):
 
         # ---- reset button ----
         self.reset_button = QPushButton("Reset to defaults")
+        self.reset_button.setToolTip('Put the trigger settings of every channel back to their original values.')
         self.reset_button.clicked.connect(self.reset)
 
         button_row = QHBoxLayout()
@@ -883,6 +925,12 @@ class CaptureChannelTable(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Enable", "Pre-trigger", "Post-trigger"]
         )
+        set_column_help(self.table, {
+            'Enable': 'Record this channel.',
+            'Pre-trigger': 'Number of readings kept from before the trigger. There are 2 readings per µs.',
+            'Post-trigger': (
+                'Number of readings kept from after the trigger. Before and after together can be at most 1024.'),
+        })
         self.table.verticalHeader().setVisible(True)
         self.table.setVerticalHeaderLabels(adc_channels)
         self.table.setSelectionMode(QTableWidget.NoSelection)
@@ -926,12 +974,15 @@ class CaptureChannelTable(QWidget):
 
         # ---- reset button ----
         self.reset_button = QPushButton("Reset")
+        self.reset_button.setToolTip('Put the capture settings of every channel back to their original values.')
         self.reset_button.clicked.connect(self.reset)
         # ---- all button ----
         self.all_button = QPushButton("All")
+        self.all_button.setToolTip('Record every channel.')
         self.all_button.clicked.connect(self.all)
         # ---- none button ----
         self.clear_button = QPushButton("None")
+        self.clear_button.setToolTip('Record no channel.')
         self.clear_button.clicked.connect(self.none)
 
         button_row = QHBoxLayout()
@@ -1098,6 +1149,52 @@ class CaptureChannelTable(QWidget):
     def all_states(self) -> list[dict]:
         return [self.row_state(r) for r in range(len(adc_channels))]
 
+# help text of each page, by tab name
+PAGE_HELP = {
+    'Connection': '''
+<h3>Connection to the Cytkit cytometer and its automatic steps.</h3>
+<p>The top shows whether the cytometer is connected and its firmware version. The settings below are used by the buttons of the acquisition panel: how the sample pump primes, settles, flushes and clears the line, and the pressure and temperature that are held while the instrument is initialised. They are remembered for next time.</p>
+''',
+    'Light': '''
+<h3>The laser, its safety interlock and the test light.</h3>
+<p>The interlock switches the laser off when the cover is open. Leave it enabled. The LED gives a steady flash to test the detectors without particles or laser.</p>
+''',
+    'Fluidics': '''
+<h3>Manual control of the pumps and the pressure sensor.</h3>
+<p>Used for testing and maintenance. While the instrument is initialised the pumps are run automatically and override what is set here. For everyday washing use Flush and Backflush in the acquisition panel.</p>
+''',
+    'DACs': '''
+<h3>The voltages supplied to the detectors.</h3>
+<p>The bias is the gain of a fluorescence detector: the same setting as in the gains panel. The reference sets the resting level of its signal. The scatter detectors (FSC and SSC) have no bias.</p>
+''',
+    'ADCs': '''
+<h3>How the signal of each detector is turned into numbers.</h3>
+<p>Each detector is read 2 million times a second as a number from 0 to 16383. One unit is about 0.18 mV. The latest reading of each channel is shown, which should sit steady at its resting level when no particles pass.</p>
+''',
+    'Triggers': '''
+<h3>What counts as a particle.</h3>
+<p>A channel triggers when its signal crosses its level. The triggers of the channels ticked under Merge Mask are combined, and each combined trigger records one event in every channel. Usually one channel, FSC, is enough.</p>
+<p>The simplest way to set the level is <i>Set trigger over baseline</i>: it measures the resting level of each channel and puts the trigger the chosen number of millivolts above it. This can also be done automatically (Connection page).</p>
+''',
+    'Capture': '''
+<h3>How much of the signal is recorded around each particle.</h3>
+<p>Each event is a short trace: a number of readings before the trigger and a number after it. Too few after the trigger cuts off the end of large or slow particles. Recorded events wait in the memory (FIFO) until the computer has read them; if it fills up, events are lost.</p>
+''',
+    'Monitoring': '''
+<h3>Temperatures, voltages, currents and the cooling fan.</h3>
+<p>Readings to check the health of the instrument. While the instrument is initialised the fan is run automatically to hold the temperature set on the Connection page.</p>
+''',
+    'Registers': '''
+<h3>Direct access to the settings inside the instrument.</h3>
+<p>For developers. Writing a wrong value can stop the instrument working until it is restarted.</p>
+''',
+    'Camera': '''
+<h3>The alignment camera shows the laser and the sample stream.</h3>
+<p>Use it to line up the laser with the flow cell. Press Start Camera, then set the exposure so that the picture is neither black nor washed out. Brightness changes only the picture on the screen.</p>
+''',
+}
+
+
 class LabeledSpinBox(QWidget):
     def __init__(self, text, min=0, max=100, default=1, step=1, parent=None, label_right=False, double_spin=False):
         super().__init__(parent)
@@ -1177,6 +1274,7 @@ class PluginWidget(QWidget):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         self.update_connection_status_btn = QPushButton("Update Connection Status")
+        self.update_connection_status_btn.setToolTip('Check again whether the cytometer is connected.')
         self.update_connection_status_btn.clicked.connect(self.update_connection_status)
         layout.addWidget(self.update_connection_status_btn)
         self.connection_status_not_connected = QLabel('<span style="font-weight:bold; color:red">Cytkit not connected</span>')
@@ -1191,6 +1289,8 @@ class PluginWidget(QWidget):
         self.datetime = QLabel()
         layout.addWidget(self.datetime)
         self.initialised = QCheckBox("Initialised")
+        self.initialised.setToolTip(
+            'Ticked when the instrument has been initialised with the button in the acquisition panel.')
         self.initialised.setEnabled(False)
         layout.addWidget(self.initialised)
 
@@ -1201,55 +1301,75 @@ class PluginWidget(QWidget):
         layout.addWidget(title)
 
         self.automatically_adjust_trigger_over_baseline_cb = QCheckBox('Automatically Adjust Trigger Over Baseline')
+        self.automatically_adjust_trigger_over_baseline_cb.setToolTip(
+            'During acquisition, keep measuring the resting level of each channel and move its trigger level '
+            'along, so that it stays the chosen threshold above.')
         self.automatically_adjust_trigger_over_baseline_cb.setChecked(settings.automatically_adjust_trigger_over_baseline_retrieved)
         self.automatically_adjust_trigger_over_baseline_cb.toggled.connect(self.automatically_adjust_trigger_over_baseline)
         layout.addWidget(self.automatically_adjust_trigger_over_baseline_cb)
 
         self.pressure_set_point_spin = LabeledSpinBox(min=-100, max=0, step=1, default=settings.pressure_set_point_retrieved, text='Sheath pressure (vacuum) set point [Pa]')
+        self.pressure_set_point_spin.setToolTip(
+            'The suction that pulls sheath fluid through the flow cell. The sheath pump is adjusted to hold it '
+            'while the instrument is initialised. More negative is faster flow.')
         self.pressure_set_point_spin.spinbox.valueChanged.connect(self.set_pressure_set_point)
         layout.addWidget(self.pressure_set_point_spin)
 
         self.temperature_set_point_spin = LabeledSpinBox(min=0, max=50, step=1, default=settings.temperature_set_point_retrieved, text='Internal temperature set point [C]')
+        self.temperature_set_point_spin.setToolTip(
+            'The temperature inside the instrument that the fan tries to hold.')
         self.temperature_set_point_spin.spinbox.valueChanged.connect(self.set_temperature_set_point)
         layout.addWidget(self.temperature_set_point_spin)
 
         self.sample_pump_priming_speed = LabeledSpinBox(min=0, max=65_535, step=100, default=settings.sample_pump_priming_speed_retrieved, text='Sample pump priming speed [steps/s]')
+        self.sample_pump_priming_speed.setToolTip('Speed at which the sample is drawn up when acquisition starts.')
         self.sample_pump_priming_speed.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_priming_speed': value}))
         layout.addWidget(self.sample_pump_priming_speed)
 
         self.sample_pump_priming_time = LabeledSpinBox(min=0, max=60, step=1, default=settings.sample_pump_priming_time_retrieved, text='Sample pump priming time [s]', double_spin=True)
+        self.sample_pump_priming_time.setToolTip(
+            'How long the sample is drawn up at the priming speed. Long enough to bring it to the flow cell.')
         self.sample_pump_priming_time.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_priming_time': value}))
         layout.addWidget(self.sample_pump_priming_time)
 
         self.sample_pump_unpriming_speed = LabeledSpinBox(min=0, max=65_535, step=100, default=settings.sample_pump_unpriming_speed_retrieved, text='Sample pump unpriming speed [steps/s]')
+        self.sample_pump_unpriming_speed.setToolTip('Speed at which the pump runs backwards when acquisition stops.')
         self.sample_pump_unpriming_speed.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_unpriming_speed': value}))
         layout.addWidget(self.sample_pump_unpriming_speed)
 
         self.sample_pump_unpriming_time = LabeledSpinBox(min=0, max=60, step=1, default=settings.sample_pump_unpriming_time_retrieved, text='Sample pump unpriming time [s]', double_spin=True)
+        self.sample_pump_unpriming_time.setToolTip('How long the pump runs backwards when acquisition stops.')
         self.sample_pump_unpriming_time.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_unpriming_time': value}))
         layout.addWidget(self.sample_pump_unpriming_time)
 
         self.sample_pump_acquisition_rate = LabeledSpinBox(min=0, max=65_535, step=100, default=settings.sample_pump_acquisition_rate_retrieved, text='Sample pump acquisition rate [uL/min]')
+        self.sample_pump_acquisition_rate.setToolTip('Flow rate of the sample while events are recorded.')
         self.sample_pump_acquisition_rate.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_acquisition_rate': value}))
         layout.addWidget(self.sample_pump_acquisition_rate)
 
         self.sample_pump_settle_time = LabeledSpinBox(min=0, max=60, step=0.1, default=settings.sample_pump_settle_time_retrieved, text='Sample pump settle time [s]', double_spin=True)
+        self.sample_pump_settle_time.setToolTip(
+            'Waiting time between reaching the acquisition rate and recording, so that the flow is steady.')
         self.sample_pump_settle_time.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_settle_time': value}))
         layout.addWidget(self.sample_pump_settle_time)
 
         self.sample_pump_flush_speed = LabeledSpinBox(min=0, max=65_535, step=100, default=settings.sample_pump_flush_speed_retrieved, text='Sample pump flush speed [steps/s]')
+        self.sample_pump_flush_speed.setToolTip('Speed of the Flush button.')
         self.sample_pump_flush_speed.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_flush_speed': value}))
         layout.addWidget(self.sample_pump_flush_speed)
 
         self.sample_pump_flush_time = LabeledSpinBox(min=0, max=600, step=1, default=settings.sample_pump_flush_time_retrieved, text='Sample pump flush time [s]', double_spin=True)
+        self.sample_pump_flush_time.setToolTip('How long the Flush button runs the pump.')
         self.sample_pump_flush_time.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_flush_time': value}))
         layout.addWidget(self.sample_pump_flush_time)
 
         self.sample_pump_backflush_speed = LabeledSpinBox(min=0, max=65_535, step=100, default=settings.sample_pump_backflush_speed_retrieved, text='Sample pump backflush speed [steps/s]')
+        self.sample_pump_backflush_speed.setToolTip('Speed of the Backflush button. The pump runs backwards.')
         self.sample_pump_backflush_speed.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_backflush_speed': value}))
         layout.addWidget(self.sample_pump_backflush_speed)
 
         self.sample_pump_backflush_time = LabeledSpinBox(min=0, max=600, step=1, default=settings.sample_pump_backflush_time_retrieved, text='Sample pump backflush time [s]', double_spin=True)
+        self.sample_pump_backflush_time.setToolTip('How long the Backflush button runs the pump.')
         self.sample_pump_backflush_time.spinbox.valueChanged.connect(lambda value: self.set_pump_controls({'sample_pump_backflush_time': value}))
         layout.addWidget(self.sample_pump_backflush_time)
 
@@ -1257,6 +1377,7 @@ class PluginWidget(QWidget):
         help_text(layout, '🛈 Note that if Cytkit is initialised, automation will override the manual settings below')
         layout.addStretch()
         toolbox.addTab(tab, "Connection")
+        set_page_help(tab, PAGE_HELP['Connection'])
 
         # Light tab: laser and LED calibration, interlock status, disable interlocks with warning
         tab = QWidget()
@@ -1265,6 +1386,7 @@ class PluginWidget(QWidget):
         title.setStyleSheet(heading_style)
         layout.addWidget(title)
         self.laser_cb = QCheckBox("Laser enable")
+        self.laser_cb.setToolTip('Switch the laser on or off by hand. It stays off while the interlock is open.')
         self.laser_cb.toggled.connect(lambda checked: self.set_laser_state({'laser_enable': checked}))
         layout.addWidget(self.laser_cb)
 
@@ -1283,10 +1405,14 @@ class PluginWidget(QWidget):
         icon_label.setPixmap(pixmap)
         frame_layout.addWidget(icon_label)
         self.interlock_enable_cb = QCheckBox("Interlock Enabled")
+        self.interlock_enable_cb.setToolTip(
+            'Switch the laser off when the cover is opened. Leave this ticked, unless a trained person is '
+            'aligning the laser.')
         self.interlock_enable_cb.toggled.connect(lambda checked: self.set_laser_state({'interlock_enabled': checked}))
         frame_layout.addWidget(self.interlock_enable_cb)
         frame_layout.addWidget(QLabel('Warning: if interlocks are disabled, laser can be on when the instrument cover is removed, thus exposing the beam. \nIt is recommended to follow laser safety training and carry out a risk assessment.'))
         self.interlock_force_cb = QCheckBox("Force interlock")
+        self.interlock_force_cb.setToolTip('Act as if the cover were open, to test that the laser switches off.')
         self.interlock_force_cb.clicked.connect(lambda checked: self.set_laser_state({'interlock_forced': checked}))
         frame_layout.addWidget(self.interlock_force_cb)
         frame_layout.addWidget(QLabel('Force interlock: when checked, simulates opening the interlock switch to turn off the laser.'))
@@ -1297,11 +1423,14 @@ class PluginWidget(QWidget):
         title.setStyleSheet(heading_style)
         layout.addWidget(title)
         self.led_flash = QCheckBox("Enable LED flash")
+        self.led_flash.setToolTip(
+            'Flash the built-in LED, a steady test signal for the fluorescence and side scatter detectors.')
         layout.addWidget(self.led_flash)
         help_text(layout, '🛈 The LED flasher is a standard signal used for testing fluorescence and side scatter sensitivity')
 
         layout.addStretch()
         toolbox.addTab(tab, "Light")
+        set_page_help(tab, PAGE_HELP['Light'])
 
 
 
@@ -1316,7 +1445,10 @@ class PluginWidget(QWidget):
         layout.addWidget(title)
         ramp_to_layout = QHBoxLayout()
         sample_pump_ramp_to_spinbox = LabeledSpinBox('Set speed automatically with ramping:', -30000, 30000, 0, 1000)
+        sample_pump_ramp_to_spinbox.setToolTip(
+            'Speed to bring the sample pump to, in steps per second. Negative runs it backwards.')
         sample_pump_ramp_to_button = QPushButton('Go!')
+        sample_pump_ramp_to_button.setToolTip('Bring the sample pump smoothly to the speed on the left.')
         sample_pump_ramp_to_button.setFixedWidth(40)
         sample_pump_ramp_to_button.clicked.connect(lambda value: self.set_instrument_state({'sample_pump_state': {'ramp_to': sample_pump_ramp_to_spinbox.spinbox.value()}}))
         ramp_to_layout.addWidget(sample_pump_ramp_to_spinbox)
@@ -1327,27 +1459,37 @@ class PluginWidget(QWidget):
         manual_controls = QGroupBox('Manual Sample Pump Controls')
         manual_controls_layout = QVBoxLayout(manual_controls)
         self.sample_pump_enable_cb = QCheckBox("Sample Pump Enable")
+        self.sample_pump_enable_cb.setToolTip('Run the sample pump at the speed below.')
         self.sample_pump_enable_cb.toggled.connect(lambda checked: self.set_instrument_state({'sample_pump_state': {'enable': checked}}))
         manual_controls_layout.addWidget(self.sample_pump_enable_cb)
         self.sample_pump_reverse_cb = QCheckBox("Sample Pump Reverse")
+        self.sample_pump_reverse_cb.setToolTip('Run the sample pump backwards.')
         self.sample_pump_reverse_cb.toggled.connect(lambda checked: self.set_instrument_state({'sample_pump_state': {'reverse': checked}}))
         manual_controls_layout.addWidget(self.sample_pump_reverse_cb)
         self.sample_pump_ramp_cb = QCheckBox("Sample Pump Ramp")
+        self.sample_pump_ramp_cb.setToolTip(
+            'Change speed step by step instead of at once, which keeps the motor from stalling.')
         self.sample_pump_ramp_cb.toggled.connect(lambda checked: self.set_instrument_state({'sample_pump_state': {'ramp': checked}}))
         manual_controls_layout.addWidget(self.sample_pump_ramp_cb)
         # frequency of pump steps 0.1 Hz, i.e. 10_000 for 1 kHz - fpga can do range(65_535)
         self.sample_pump_speed_spinbox = LabeledSpinBox('Sample Pump Speed', 0, 65_535, 0, 1000)
+        self.sample_pump_speed_spinbox.setToolTip(
+            'Speed of the sample pump in tenths of a step per second: 10,000 is 1,000 steps per second.')
         self.sample_pump_speed_spinbox.spinbox.valueChanged.connect(lambda value: self.set_instrument_state({'sample_pump_state': {'speed': value}}))
         manual_controls_layout.addWidget(self.sample_pump_speed_spinbox)
         help_text(manual_controls_layout, '🛈 Sample pump speed is the frequency of pump steps in units of 0.1 Hz')
         # steps per cycle - speed increments per cycle
         self.sample_pump_rampSpC_spinbox = LabeledSpinBox('Sample Pump Ramp SpC', 0, 100, settings.sample_pump_steps_per_cycle, 1)
+        self.sample_pump_rampSpC_spinbox.setToolTip(
+            'How much the speed changes at each step of the ramp. Larger is quicker and rougher.')
         self.sample_pump_rampSpC_spinbox.spinbox.valueChanged.connect(lambda value: self.set_instrument_state({'sample_pump_state': {'steps_per_cycle': value}}))
         manual_controls_layout.addWidget(self.sample_pump_rampSpC_spinbox)
         help_text(manual_controls_layout, '🛈 Sample pump ramp SpC (speed increments per cycle) is the ramp step to make in units of 0.1 Hz when changing the pump speed')
         # clocks per cycle - how many clock cycles before increment ramp step
         # note 100 MHz FPGA clock
         self.sample_pump_rampCpC_spinbox = LabeledSpinBox('Sample Pump Ramp CpC', 0, 2_000_000_000, settings.sample_pump_clocks_per_cycle, 100)
+        self.sample_pump_rampCpC_spinbox.setToolTip(
+            'Time between the steps of the ramp, in ticks of the instrument clock. Larger is slower and smoother.')
         self.sample_pump_rampCpC_spinbox.spinbox.valueChanged.connect(lambda value: self.set_instrument_state({'sample_pump_state': {'clocks_per_cycle': value}}))
         manual_controls_layout.addWidget(self.sample_pump_rampCpC_spinbox)
         help_text(manual_controls_layout, '🛈 Sample pump ramp CpC (cycles per clock) is the number of FPGA clock cycles to count (at 2 GHz) before changing the sample pump speed by one step')
@@ -1361,13 +1503,17 @@ class PluginWidget(QWidget):
         title.setStyleSheet(heading_style)
         layout.addWidget(title)
         self.sheath_pump_enable_cb = QCheckBox("Sheath Pump Enable")
+        self.sheath_pump_enable_cb.setToolTip('Run the sheath pump at the power below.')
         self.sheath_pump_enable_cb.toggled.connect(lambda checked: self.set_instrument_state({'sheath_pump_state': {'enable': checked}}))
         layout.addWidget(self.sheath_pump_enable_cb)
         self.sheath_pump_duty_spinbox = LabeledSpinBox('Sheath Pump Duty', 0, 255, 127, 8)
+        self.sheath_pump_duty_spinbox.setToolTip('Power of the sheath pump, from 0 (off) to 255 (full).')
         self.sheath_pump_duty_spinbox.spinbox.valueChanged.connect(lambda value: self.set_instrument_state({'sheath_pump_state': {'duty': value}}))
         layout.addWidget(self.sheath_pump_duty_spinbox)
         help_text(layout, '🛈 Sheath pump duty is a number in the range 0--255, where 0 is off, and 255 is on 100% of the time')
         self.sheath_pump_freq_spinbox = LabeledSpinBox('Sheath Pump Frequency', 0, 2_000_000_000, 1000, 100)
+        self.sheath_pump_freq_spinbox.setToolTip(
+            'How often per second the power of the sheath pump is switched. It rarely needs changing.')
         self.sheath_pump_freq_spinbox.spinbox.valueChanged.connect(lambda value: self.set_instrument_state({'sheath_pump_state': {'freq': value}}))
         layout.addWidget(self.sheath_pump_freq_spinbox)
         help_text(layout, '🛈 Sheath pump frequency is the frequency of the duty cycle in Hz')
@@ -1379,14 +1525,17 @@ class PluginWidget(QWidget):
         self.pressure_value = QLabel('0 Pa')
         layout.addWidget(self.pressure_value)
         self.pressure_measure_btn = QPushButton('Measure Pressure')
+        self.pressure_measure_btn.setToolTip('Read the sheath pressure now.')
         self.pressure_measure_btn.clicked.connect(lambda: self.get_instrument_state(['pressure']))
         layout.addWidget(self.pressure_measure_btn)
         self.pressure_zero_btn = QPushButton('Zero Pressure')
+        self.pressure_zero_btn.setToolTip('Take the present pressure as zero. Do this with the pumps off.')
         self.pressure_zero_btn.clicked.connect(lambda: self.get_instrument_state(['zero_pressure']))
         layout.addWidget(self.pressure_zero_btn)
 
         layout.addStretch()
         toolbox.addTab(tab, "Fluidics")
+        set_page_help(tab, PAGE_HELP['Fluidics'])
 
         # DACs tab:
         # dac bias, dac ref x channels
@@ -1402,6 +1551,7 @@ class PluginWidget(QWidget):
         layout.addWidget(QLabel('Note bias is not used for photodetector channels (FSC and SSC)'))
         layout.addStretch()
         toolbox.addTab(tab, "DACs")
+        set_page_help(tab, PAGE_HELP['DACs'])
 
         # ADCs tab:
         # ADC table by channel: ADC enable, current sample, invert, offset
@@ -1417,6 +1567,7 @@ class PluginWidget(QWidget):
         layout.addWidget(self.adc_table)
         layout.addStretch()
         toolbox.addTab(tab, "ADCs")
+        set_page_help(tab, PAGE_HELP['ADCs'])
 
 
         # Triggers tab:
@@ -1446,17 +1597,25 @@ class PluginWidget(QWidget):
         form.addRow('Merged:', self.merged_count)
         layout.addLayout(form)
         self.force_btn = QPushButton('Force trigger')
+        self.force_btn.setToolTip('Record one event now, without a particle, to test the recording.')
         self.force_btn.clicked.connect(lambda: self.set_instrument_state({'trigger': 'force'}))
         layout.addWidget(self.force_btn)
         self.clear_btn = QPushButton('Clear counts')
+        self.clear_btn.setToolTip('Set the trigger counts back to zero.')
         self.clear_btn.clicked.connect(lambda: self.set_instrument_state({'trigger': 'clear'}))
         layout.addWidget(self.clear_btn)
 
         set_trigger_over_baseline_layout = QHBoxLayout()
         set_trigger_over_baseline_layout.addWidget(QLabel('Set trigger over baseline by threshold [mV]:'))
         self.set_trigger_over_baseline_spin = QSpinBox(minimum=0, maximum=3000, value=settings.threshold_retrieved)
+        self.set_trigger_over_baseline_spin.setToolTip(
+            'How far above the resting level the trigger is set, in millivolts. The same threshold as in '
+            'Instrument Configuration.')
         set_trigger_over_baseline_layout.addWidget(self.set_trigger_over_baseline_spin)
         self.set_trigger_over_baseline_btn = QPushButton('Set!')
+        self.set_trigger_over_baseline_btn.setToolTip(
+            'Record a few traces, measure the resting level of each channel whose trigger is enabled, and set its'
+            ' level the chosen threshold above that.')
         self.set_trigger_over_baseline_btn.clicked.connect(self.set_trigger_over_baseline)
         set_trigger_over_baseline_layout.addWidget(self.set_trigger_over_baseline_btn)
         layout.addLayout(set_trigger_over_baseline_layout)
@@ -1467,6 +1626,7 @@ class PluginWidget(QWidget):
 
         layout.addStretch()
         toolbox.addTab(tab, "Triggers")
+        set_page_help(tab, PAGE_HELP['Triggers'])
 
         # Capture tab:
         # Capture table by channel: enable, pre-trigger, post-trigger
@@ -1494,12 +1654,15 @@ class PluginWidget(QWidget):
         form.addRow('Auto resets:', self.auto_resets)
         layout.addLayout(form)
         self.clear_fifo_btn = QPushButton('Clear FIFO')
+        self.clear_fifo_btn.setToolTip('Throw away the events waiting in the memory of the instrument.')
         self.clear_fifo_btn.clicked.connect(lambda: self.set_instrument_state({'capture': 'clear_fifo'}))
         layout.addWidget(self.clear_fifo_btn)
         read_memory_layout = QHBoxLayout()
         self.read_memory_btn = QPushButton('Transfer raw traces')
+        self.read_memory_btn.setToolTip('Fetch the latest recorded traces from the instrument and plot them.')
         self.read_memory_btn.clicked.connect(lambda: self.get_instrument_state({'test_capture_and_read_memory'}))
         self.read_memory_cb = QCheckBox('Loop')
+        self.read_memory_cb.setToolTip('Keep fetching and plotting traces until unticked.')
 
         self.read_memory_output = QLabel('')
         read_memory_layout.addWidget(self.read_memory_btn)
@@ -1511,6 +1674,7 @@ class PluginWidget(QWidget):
 
         layout.addStretch()
         toolbox.addTab(tab, "Capture")
+        set_page_help(tab, PAGE_HELP['Capture'])
 
 
         # Monitoring tab:
@@ -1523,6 +1687,7 @@ class PluginWidget(QWidget):
         title.setStyleSheet(heading_style)
         layout.addWidget(title)
         self.read_temperatures = QPushButton('Read Temperatures')
+        self.read_temperatures.setToolTip('Read the temperature now.')
         self.read_temperatures.clicked.connect(lambda: self.get_instrument_state(['temperatures']))
         layout.addWidget(self.read_temperatures)
         form = QFormLayout()
@@ -1535,11 +1700,16 @@ class PluginWidget(QWidget):
         title.setStyleSheet(heading_style)
         layout.addWidget(title)
         self.read_monitors = QPushButton('Read VI Monitors')
+        self.read_monitors.setToolTip('Read the supply voltages and currents now.')
         self.read_monitors.clicked.connect(lambda: self.get_instrument_state(['vi_monitors']))
         layout.addWidget(self.read_monitors)
 
         self.vi_table = QTableWidget(len(monitor_dictionary), 2)
         self.vi_table.setHorizontalHeaderLabels(["V [V]", "I [mA]"])
+        set_column_help(self.vi_table, {
+            'V [V]': 'Voltage of this supply line, in volts.',
+            'I [mA]': 'Current drawn from this supply line, in milliamperes.',
+        })
         for row in range(len(monitor_dictionary)):
             for col in range(2):
                 self.vi_table.setCellWidget(row, col, QLabel())
@@ -1558,24 +1728,31 @@ class PluginWidget(QWidget):
         title.setStyleSheet(heading_style)
         layout.addWidget(title)
         self.fan_enable_cb = QCheckBox("Fan Enable")
+        self.fan_enable_cb.setToolTip('Run the cooling fan at the power below.')
         self.fan_enable_cb.toggled.connect(lambda checked: self.set_instrument_state({'fan_state': {'enable': checked}}))
         layout.addWidget(self.fan_enable_cb)
         self.fan_duty_spinbox = LabeledSpinBox('Fan Duty', 0, 255, 127, 8)
+        self.fan_duty_spinbox.setToolTip('Power of the fan, from 0 (off) to 255 (full).')
         self.fan_duty_spinbox.spinbox.valueChanged.connect(lambda value: self.set_instrument_state({'fan_state': {'duty': value}}))
         layout.addWidget(self.fan_duty_spinbox)
         help_text(layout, '🛈 Fan duty is a number in the range 0--255, where 0 is off, and 255 is on 100% of the time')
         self.fan_freq_spinbox = LabeledSpinBox('Fan Frequency', 0, 2_000_000_000, 1000, 100)
+        self.fan_freq_spinbox.setToolTip(
+            'How often per second the power of the fan is switched. It rarely needs changing.')
         self.fan_freq_spinbox.spinbox.valueChanged.connect(lambda value: self.set_instrument_state({'fan_state': {'freq': value}}))
         layout.addWidget(self.fan_freq_spinbox)
         help_text(layout, '🛈 fan frequency is the frequency of the duty cycle in Hz')
         self.fan_tacho_value = QLabel('0 rpm')
         layout.addWidget(self.fan_tacho_value)
         self.fan_tacho_btn = QPushButton('Measure Fan Speed')
+        self.fan_tacho_btn.setToolTip(
+            'Read the speed of the fan. The present firmware does not measure it yet and always gives 0.')
         self.fan_tacho_btn.clicked.connect(lambda: self.get_instrument_state(['fan_state']))
         layout.addWidget(self.fan_tacho_btn)
 
         layout.addStretch()
         toolbox.addTab(tab, "Monitoring")
+        set_page_help(tab, PAGE_HELP['Monitoring'])
 
         # # Front panel display:
         # # file load dialog, upload button
@@ -1592,25 +1769,32 @@ class PluginWidget(QWidget):
         layout = QVBoxLayout(tab)
 
         self.register_combo = QComboBox()
+        self.register_combo.setToolTip('The setting inside the instrument to read or change. For developers.')
         self.register_combo.addItem('Select a register')
         self.register_combo.addItems(registers_map.keys())
         layout.addWidget(self.register_combo)
         self.register_value_lineedit = QLineEdit()
+        self.register_value_lineedit.setToolTip('The value to write, 0 to 255.')
         validator = QIntValidator(0, 255, self.register_value_lineedit)
         self.register_value_lineedit.setValidator(validator)
         self.register_value_lineedit.setPlaceholderText("Value to set 0-255")
         layout.addWidget(self.register_value_lineedit)
 
         self.set_register_button = QPushButton('Set Register Value')
+        self.set_register_button.setToolTip(
+            'Write the value to the chosen register. A wrong value can stop the instrument working until it is '
+            'restarted.')
         self.set_register_button.clicked.connect(lambda: self.set_instrument_state({'register_setter':{'register': self.register_combo.currentText(), 'value': self.register_value_lineedit.text()}}))
         layout.addWidget(self.set_register_button)
         self.get_register_button = QPushButton('Get Register Value')
+        self.get_register_button.setToolTip('Read the value of the chosen register and show it below.')
         self.get_register_button.clicked.connect(lambda: self.get_instrument_state({'register_getter':self.register_combo.currentText()}))
         layout.addWidget(self.get_register_button)
         self.register_value = QLabel('Value: None')
         layout.addWidget(self.register_value)
         layout.addStretch()
         toolbox.addTab(tab, "Registers")
+        set_page_help(tab, PAGE_HELP['Registers'])
 
         # Alignment camera tab:
         # usb webcam connection
@@ -1621,6 +1805,7 @@ class PluginWidget(QWidget):
         layout.addWidget(self.alignment_camera)
         layout.addStretch()
         toolbox.addTab(tab, "Camera")
+        set_page_help(tab, PAGE_HELP['Camera'])
 
 
         # Style the toolbox

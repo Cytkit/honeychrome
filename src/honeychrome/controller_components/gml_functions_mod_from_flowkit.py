@@ -1,3 +1,5 @@
+import json
+
 import networkx as nx
 from copy import deepcopy
 from flowkit import GatingStrategy
@@ -11,6 +13,34 @@ from lxml import etree
 
 import logging
 logger = logging.getLogger(__name__)
+
+_EXCLUDED_RANGES = 'excluded_ranges'
+
+
+def _write_excluded_ranges(gate_ml, gate, ns_map):
+    """Store a range gate's ``excluded_ranges``, which GatingML has no notion
+    of, in the gate's custom_info element. Other software ignores it."""
+    excluded = getattr(gate, _EXCLUDED_RANGES, None)
+    if excluded is None:
+        return
+    info = etree.Element('{%s}custom_info' % ns_map['data-type'])
+    info.text = json.dumps({_EXCLUDED_RANGES: [list(r) for r in excluded]})
+    gate_ml.insert(0, info)
+
+
+def _read_excluded_ranges(root_gml, gating_ns, data_type_ns):
+    """{gate name: excluded_ranges} for the gates that store them."""
+    out = {}
+    gating_url, data_url = root_gml.nsmap[gating_ns], root_gml.nsmap[data_type_ns]
+    for info in root_gml.iterfind('{*}RectangleGate/{%s}custom_info' % data_url):
+        try:
+            ranges = json.loads(info.text or '').get(_EXCLUDED_RANGES)
+        except (ValueError, AttributeError):
+            continue
+        if ranges is not None:
+            out[info.getparent().get('{%s}id' % gating_url)] = tuple((float(a), float(b)) for a, b in ranges)
+    return out
+
 
 def to_gml(gating_strategy):
     """
@@ -73,6 +103,7 @@ def _add_gates_from_gate_dict(gating_strategy, gate_dict, ns_map, parent_ml, sam
 
             if gate is not None:
                 child_ml = _add_gate_to_gml(parent_ml, gate, ns_map)
+                _write_excluded_ranges(child_ml, gate, ns_map)
 
                 if gate_dict['name'] != 'root':
                     # this is a recursion, add the parent reference
@@ -133,6 +164,7 @@ def from_gml(xml):
 
     if doc_type == 'gatingml':
         gates = _construct_gates(root_gml, gating_ns, data_type_ns)
+        excluded_ranges = _read_excluded_ranges(root_gml, gating_ns, data_type_ns)
         transformations = _construct_transforms(root_gml, xform_ns, data_type_ns)
         comp_matrices = _construct_matrices(root_gml, xform_ns, data_type_ns)
     elif doc_type == 'flowjo':
@@ -211,7 +243,10 @@ def from_gml(xml):
         gate_path = tuple(nx.shortest_path(dag, 'root', g_id))[:-1]
 
         # Convert GML gates to their superclass & add to gating strategy
-        gating_strategy.add_gate(gate.convert_to_parent_class(), gate_path)
+        gate = gate.convert_to_parent_class()
+        if g_id in excluded_ranges:
+            gate.excluded_ranges = excluded_ranges[g_id]
+        gating_strategy.add_gate(gate, gate_path)
 
     return gating_strategy
 

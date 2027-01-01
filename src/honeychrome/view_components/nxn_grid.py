@@ -282,6 +282,9 @@ class NxNGrid(QFrame):
         self.layout.setContentsMargins(0, 0, 0, 0)
 
         self.view = ResizingTable()
+        self.view.setWhatsThis(
+            'Each plot shows one fluorophore against another. A population that leans up or down points to a '
+            'spillover error. Click a plot and turn the mouse wheel to adjust it.')
         self.title = QLabel('NxN Plots')
         self.help_nxn = HelpToggleWidget(text=nxn_help_text)
 
@@ -290,6 +293,8 @@ class NxNGrid(QFrame):
         self.layout.addWidget(self.help_nxn)
         source_gate_combo_layout = QHBoxLayout()
         self.source_gate_combo = QComboBox(self)
+        self.source_gate_combo.setToolTip(
+            'The population of the current sample drawn in the NxN plots. The root is every event.')
         self.source_gate_combo.addItem("root")  # placeholder for "no selection"
         source_gate_combo_layout.addWidget(self.source_gate_combo)
         source_gate_combo_layout.addStretch()
@@ -390,8 +395,12 @@ class NxNGrid(QFrame):
         # whenever profiles selection is changed, set up new vertical and horizontal headers
         # request update of process plots since plots and hists may not be available
         old_vertical_headers = self.vertical_headers.copy()
-        if selected_label_list:
-            self.vertical_headers = selected_label_list
+        # a control without a profile yet (or without a label) is not in the unmixed data
+        unmixed_labels = [label for label in selected_label_list or [] if label in self.horizontal_headers]
+        if unmixed_labels:
+            self.vertical_headers = unmixed_labels
+        elif selected_label_list:
+            return
         else:
             self.set_headers_to_all_labels()
 

@@ -194,6 +194,28 @@ def parks_moore_w(arrays, top: float, decades: float) -> float | None:
     return max(0.0, min(decades / 2.0, w))
 
 
+def auto_width_changes(events, counts, channels, transforms: dict) -> tuple[dict, list]:
+    """Logicle widths for the channels nobody has set a width for.
+
+    *events* (pooled, untransformed, one column per channel of *channels*)
+    and *counts* ({sample: n events}, in pooling order) give the width of
+    parks_moore_w for every logicle channel of *transforms* ({channel:
+    Transform}) that still has the default width; a width of the user's own
+    is left alone. Returns ({channel: transform parameters}, channels
+    without a negative population to set the width from)."""
+    found, skipped = {}, []
+    for i, ch in enumerate(channels):
+        tr = transforms.get(ch)
+        if tr is None or tr.id != 1 or tr.logicle_w != hc_settings.logicle_w:
+            continue
+        w = parks_moore_w(split_by_counts(events[:, i], counts), tr.scale_t, tr.logicle_m)
+        if w is None:
+            skipped.append(ch)
+        elif round(w, 3) != tr.logicle_w:
+            found[ch] = {**transform_params(tr), 'logicle_w': round(w, 3)}
+    return found, skipped
+
+
 def split_by_counts(events, counts) -> list:
     """Pooled *events* (one column, or rows) split back into one array per
     sample; *counts* is {key: n events} in pooling order."""
@@ -606,6 +628,7 @@ class TransformInspector(QWidget):
         channels_col.setContentsMargins(0, 0, 0, 0)
         channels_col.addWidget(QLabel("Channels"))
         self.channel_list = QListWidget()
+        self.channel_list.setWhatsThis('The channels. Click one to see its histogram and adjust its scale.')
         self.channel_list.setFixedWidth(180)
         self.channel_list.currentItemChanged.connect(self._on_channel_item_changed)
         channels_col.addWidget(self.channel_list, stretch=1)
@@ -617,6 +640,10 @@ class TransformInspector(QWidget):
         # 1-D histogram, built once and updated in place.
         self.plots_layout.addWidget(QLabel("1-D Histogram  (drag axis to adjust transform)"))
         self._hist_gw = TransparentGraphicsLayoutWidget()
+        self._hist_gw.setWhatsThis(
+            'Histogram of the selected channel. Drag the lower part of the axis to change the width of the region'
+            ' around zero, and the upper part to change the range. The negative population should be one even '
+            'peak around zero.')
         self._hist_gw.setMinimumHeight(180)
         self._hist_gw.setMaximumHeight(280)
         self._hist_gw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -646,10 +673,12 @@ class TransformInspector(QWidget):
         biplot_header.addWidget(QLabel("Biplots  (drag axes to adjust transforms)"))
         biplot_header.addStretch()
         add_btn = QPushButton("＋ Add biplot")
+        add_btn.setToolTip('Add a plot of this channel against another one.')
         add_btn.setFixedHeight(24)
         add_btn.clicked.connect(self._add_biplot)
         biplot_header.addWidget(add_btn)
         remove_btn = QPushButton("－ Remove last")
+        remove_btn.setToolTip('Remove the last plot.')
         remove_btn.setFixedHeight(24)
         remove_btn.clicked.connect(self._remove_biplot)
         biplot_header.addWidget(remove_btn)
@@ -1107,6 +1136,7 @@ class SampleSelectorDialog(QDialog):
         layout = QVBoxLayout(self)
 
         self.filter_edit = QLineEdit()
+        self.filter_edit.setToolTip('Show only the samples whose name or folder contains this text.')
         self.filter_edit.setPlaceholderText("Filter by name or folder")
         self.filter_edit.textChanged.connect(self._apply_filter)
         layout.addWidget(self.filter_edit)
@@ -1116,12 +1146,15 @@ class SampleSelectorDialog(QDialog):
                          ("None", lambda: self._set_shown(False)),
                          ("Invert", self._invert_shown)):
             b = QPushButton(text)
+            b.setToolTip({'All': 'Tick every sample shown.', 'None': 'Untick every sample shown.',
+                          'Invert': 'Swap ticked and unticked among the samples shown.'}[text])
             b.clicked.connect(fn)
             buttons.addWidget(b)
         buttons.addStretch()
         layout.addLayout(buttons)
 
         self.tree = QTreeWidget()
+        self.tree.setWhatsThis('Tick the samples to use. Ticking a folder ticks all its samples.')
         self.tree.setHeaderHidden(True)
         self.tree.itemChanged.connect(self._update_count)
         layout.addWidget(self.tree, stretch=1)
@@ -1457,9 +1490,11 @@ class PopulationTransformsPanel(TransformInspector):
 
     def _extend_toolbar(self, toolbar: QHBoxLayout):
         self.reset_btn = QPushButton("↺ Reset")
+        self.reset_btn.setToolTip('Put the scales back to those of the Unmixed Data tab.')
         self.reset_btn.clicked.connect(self._on_reset)
         toolbar.addWidget(self.reset_btn)
         self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setToolTip('Use the scales saved with the gating model.')
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._on_apply)
         toolbar.addWidget(self.apply_btn)

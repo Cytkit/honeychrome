@@ -36,6 +36,12 @@ class CytometryToolbar(QToolBar):
         self.addAction(self.action_polygon_gate)
         self.addAction(self.action_ellipse_gate)
         self.addAction(self.action_quadrant_gates)
+        self.addSeparator()
+        self.action_time_qc = QAction(icon('wave-sine'), "Time QC", self)
+        self.action_time_qc.setToolTip('Find clogs, bubbles and other disturbances in each sample, set its Time gate '
+                                       'to leave them out, and follow the instrument over the run.')
+        self.action_time_qc.triggered.connect(lambda: self.bus.showTimeQC.emit())
+        self.addAction(self.action_time_qc)
 
         grid_widget = self.parent()
         self.action_add_plot.triggered.connect(grid_widget.show_new_plot_widget)
@@ -45,11 +51,11 @@ class CytometryToolbar(QToolBar):
         self.action_move_left.triggered.connect(lambda: grid_widget.permute_plot_widgets('left'))
         self.action_move_right.triggered.connect(lambda: grid_widget.permute_plot_widgets('right'))
         self.action_move_to_end.triggered.connect(lambda: grid_widget.permute_plot_widgets('end'))
-        self.action_range_gate.triggered.connect(lambda: grid_widget.selected_plot.new_range_gate())
-        self.action_rectangle_gate.triggered.connect(lambda: grid_widget.selected_plot.new_rectangle_gate())
-        self.action_polygon_gate.triggered.connect(lambda: grid_widget.selected_plot.initiate_polygon_roi())
-        self.action_ellipse_gate.triggered.connect(lambda: grid_widget.selected_plot.new_ellipse_gate())
-        self.action_quadrant_gates.triggered.connect(lambda: grid_widget.selected_plot.new_quadrant_gate())
+        self.action_range_gate.triggered.connect(lambda: grid_widget.selected_plot.new_range_gate() if grid_widget.selected_plot else None)
+        self.action_rectangle_gate.triggered.connect(lambda: grid_widget.selected_plot.new_rectangle_gate() if grid_widget.selected_plot else None)
+        self.action_polygon_gate.triggered.connect(lambda: grid_widget.selected_plot.initiate_polygon_roi() if grid_widget.selected_plot else None)
+        self.action_ellipse_gate.triggered.connect(lambda: grid_widget.selected_plot.new_ellipse_gate() if grid_widget.selected_plot else None)
+        self.action_quadrant_gates.triggered.connect(lambda: grid_widget.selected_plot.new_quadrant_gate() if grid_widget.selected_plot else None)
 
 
         # Adaptive stylesheet

@@ -215,12 +215,12 @@ def build_features(summaries: dict, samples: list[str], gate_defs: list[dict], *
                    min_marker_events: int = ag_results.DEFAULT_MIN_MARKER_EVENTS,
                    exclude_gating_markers: bool = True,
                    channel_antigens: dict | None = None,
-                   pop_info: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+                   pop_info: dict | None = None, populations=None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
     """Samples × features table and feature metadata.
 
     Returns (values, meta, notes). Feature ids are '<type>:<population
     key>' (marker features '<type>:<population key> | <channel>'); meta has
-    META_COLUMNS.
+    META_COLUMNS. populations : keys the features are limited to.
     """
     from honeychrome.controller_components import differential_stats as ds
 
@@ -257,7 +257,8 @@ def build_features(summaries: dict, samples: list[str], gate_defs: list[dict], *
     if 'abundance' in types:
         anchor = anchor_key or default_anchor(info, gate_defs)
         under = set(_descendants(info, anchor)) if anchor != 'root' else set(info)
-        keys = [k for k, r in info.items() if r['kind'] == 'phenotype' and k in under]
+        keys = [k for k, r in info.items() if r['kind'] == 'phenotype' and k in under
+                and (populations is None or k in populations)]
         n_ev = {s: {row['key']: float(row['n_events'])
                     for row in (summaries.get(s) or {}).get('populations', [])} for s in samples}
         if anchor == 'root':
@@ -811,7 +812,7 @@ def _zscore_t(t: np.ndarray, df: np.ndarray) -> np.ndarray:
 
 
 def camera_scores(Y: np.ndarray, X: np.ndarray, t: np.ndarray, df: np.ndarray,
-                  sets: list[tuple[np.ndarray, np.ndarray]]) -> dict:
+                  sets: list[tuple[np.ndarray, np.ndarray]], df_max: int | None = None) -> dict:
     """CAMERA competitive test (Wu & Smyth 2012) of every set.
 
     The members' signed z-scores (from their moderated t) are compared with
@@ -823,8 +824,10 @@ def camera_scores(Y: np.ndarray, X: np.ndarray, t: np.ndarray, df: np.ndarray,
     independent evidence.
 
     Y : (features, samples), NaN where not measured; t, df : per feature.
+    df_max : most degrees of freedom to allow, for samples that are not
+    independent of each other.
     Returns {'t', 'cor', 'p'} per set; p two-sided on min(residual df,
-    features − 2) degrees of freedom.
+    features − 2, df_max) degrees of freedom.
     """
     from honeychrome.controller_components import moderated_stats as ms
 
@@ -838,6 +841,8 @@ def camera_scores(Y: np.ndarray, X: np.ndarray, t: np.ndarray, df: np.ndarray,
     z = _zscore_t(t, df)
     G = z.size
     df_cam = max(min(X.shape[0] - int(np.linalg.matrix_rank(X)), G - 2), 1)
+    if df_max is not None:
+        df_cam = max(min(df_cam, int(df_max)), 1)
     for j, (idx, sgn) in enumerate(sets):
         m = len(idx)
         if m < 2 or G - m < 2:
@@ -867,8 +872,12 @@ def prepare(summaries: dict, samples: list[str], gate_defs: list[dict],
             min_marker_events: int = ag_results.DEFAULT_MIN_MARKER_EVENTS,
             exclude_gating_markers: bool = True, channel_antigens: dict | None = None,
             cell_type_overrides: dict | None = None, min_set_size: int = MIN_SET_SIZE,
-            min_parent_events: int = 0) -> dict:
+            min_parent_events: int = 0, populations=None, refine=None) -> dict:
     """Features, cell types and library matching, without any test.
+
+    populations   : keys the features are limited to; None for all.
+    refine(values, meta) : optional; returns the features to go on with,
+                    before duplicates are collapsed.
 
     Returns {'anchor', 'values' (kept features), 'features' (metadata of
     every feature, with kept, orientation and cell_type), 'hygiene',
@@ -882,7 +891,9 @@ def prepare(summaries: dict, samples: list[str], gate_defs: list[dict],
         summaries, samples, gate_defs, anchor_key=anchor, feature_types=feature_types,
         use_stats_parent=use_stats_parent, min_parent_events=min_parent_events,
         min_marker_events=min_marker_events, exclude_gating_markers=exclude_gating_markers,
-        channel_antigens=channel_antigens, pop_info=info)
+        channel_antigens=channel_antigens, pop_info=info, populations=populations)
+    if refine is not None:
+        values, meta = refine(values, meta)
     kept_values, meta, hygiene = collapse_redundant(values, meta)
     pop_map = fl.map_populations(info, overrides=cell_type_overrides)
     meta['cell_type'] = [(pop_map.get(k) or {}).get('cell_type') or '' for k in meta['pop_key']]
@@ -1014,17 +1025,134 @@ def enough_relabellings(plans: list[dict], blocked: list[dict], min_relabelings:
             compared = (codes == 0) | (codes == plan['groups'].index(other))
             _perms, total, _exhaustive = individual_relabellings(codes, block, compared, 0)
             if total < int(min_relabelings):
-                n_ind = len({str(b) for b, c in zip(block, compared) if c})
+                n_of = {g: len({str(b) for b, c in zip(block, codes) if c == plan['groups'].index(g)})
+                        for g in (other, base)}
                 blocked.append({'comparison': f"{other} vs {base}",
-                                'reason': f"{other} vs {base}: {n_ind} individuals give {total} distinct "
-                                          f"labellings; enrichment needs at least {int(min_relabelings)} "
-                                          "(the least distinct labellings setting)."})
+                                'reason': f"{other} vs {base}: the samples come from only "
+                                          f"{sum(n_of.values())} individuals ("
+                                          + ", ".join(f"{g}: {n}" for g, n in n_of.items())
+                                          + "), and the test shuffles individuals between the "
+                                          f"groups, not samples. That gives {total} distinct "
+                                          "labellings, so no p-value could be below about "
+                                          f"{1 / max(total, 1):.2g}; enrichment needs at least "
+                                          f"{int(min_relabelings)} (Least distinct labellings)."})
             else:
                 ok.append((base, other))
         if ok:
             plan['comparisons'] = ok
             kept.append(plan)
     return kept
+
+
+def index_sets(testable: list[dict], features, min_set_size: int) -> tuple[list, list[int]]:
+    """Positions and signs of each set's members among *features*, and which
+    sets keep at least *min_set_size* members."""
+    col_of = {f: i for i, f in enumerate(features)}
+    out = []
+    for s in testable:
+        pairs = [(col_of[f], sg) for f, sg in zip(s['features'], s['signs']) if f in col_of]
+        out.append((np.array([p[0] for p in pairs], dtype=int),
+                    np.array([p[1] for p in pairs], dtype=float)))
+    return out, [i for i, (idx, _s) in enumerate(out) if len(idx) >= min_set_size]
+
+
+def comparison_tables(comp: str, testable: list[dict], sets_idx: list, ok_sets: list[int],
+                      features, observed: dict, camera: dict, label_of: dict, min_set_size: int,
+                      null: np.ndarray | None = None, mean_t_null: np.ndarray | None = None
+                      ) -> tuple[list[dict], list[dict], pd.DataFrame]:
+    """State rows, member rows and the ranking of one comparison.
+
+    sets_idx, ok_sets : from ``index_sets``; observed : {'logFC', 't', 'df',
+    'r'} per feature; camera : ``camera_scores`` of the sets in ok_sets.
+    null, mean_t_null : enrichment scores and mean signed t of those sets
+    under relabelling (relabellings × sets). Without them the NES, p, FDR,
+    FWER and self-contained columns are empty and the direction is that of
+    the competitive test; a state whose running sum peaks on the other side
+    then has no leading edge.
+    """
+    from honeychrome.controller_components import moderated_stats as ms
+
+    sets_eval = [sets_idx[i] for i in ok_sets]
+    n = len(sets_eval)
+    r_obs = observed['r']
+    es = enrichment_scores(r_obs[None, :], sets_eval)[0] if n else np.zeros(0)
+    mean_t = _set_mean_t(observed['t'], sets_eval)[0]
+    nes, p, fdr, fwer, p_self, fdr_self = (np.full(n, np.nan) for _i in range(6))
+    if null is not None:
+        nes, p, fwer = _null_summary(es, null)
+        fdr = ms.bh_adjust(p)
+        p_self = (1 + (np.abs(mean_t_null) >= np.abs(mean_t)).sum(axis=0)) / (1 + len(null))
+        fdr_self = ms.bh_adjust(p_self)
+    fdr_cam = ms.bh_adjust(camera['p'])
+    state_rows, member_rows = [], []
+    for j, j_set in enumerate(ok_sets):
+        s = testable[j_set]
+        idx, sg = sets_idx[j_set]
+        rs = running_sum(r_obs, idx, sg)
+        gained = es[j] >= 0 if null is not None else camera['t'][j] >= 0
+        leading = np.asarray(rs['leading'], dtype=bool)
+        if gained != (es[j] >= 0):
+            leading = np.zeros(len(idx), dtype=bool)
+        lead = [features[i] for i, flag in zip(idx, leading) if flag]
+        state_rows.append({
+            'comparison': comp, 'immune_state': s['name'], 'n_library': s['n_library'],
+            'n_matched': s['n_matched'], 'n_tested': int(len(idx)),
+            'ES': float(es[j]), 'NES': float(nes[j]), 'p': float(p[j]),
+            'FDR': float(fdr[j]), 'FWER': float(fwer[j]),
+            'mean_t': float(mean_t[j]), 'p_self': float(p_self[j]),
+            'FDR_self': float(fdr_self[j]), 'camera_t': float(camera['t'][j]),
+            'camera_cor': float(camera['cor'][j]), 'p_camera': float(camera['p'][j]),
+            'FDR_camera': float(fdr_cam[j]), 'direction': 'gained' if gained else 'lost',
+            'leading_edge': '; '.join(label_of.get(f, f) for f in lead),
+            'n_leading': len(lead), 'note': s['note']})
+        for i, sign, flag, pos in zip(idx, sg, leading, rs['positions']):
+            f = features[i]
+            member_rows.append({
+                'comparison': comp, 'immune_state': s['name'], 'feature': f,
+                'label': label_of.get(f, f), 'sign': int(sign),
+                'logFC': float(observed['logFC'][i]), 't': float(observed['t'][i]),
+                'r': float(r_obs[i]), 'rank': int(pos) + 1, 'leading_edge': bool(flag)})
+    for j_set, s in enumerate(testable):
+        if j_set not in ok_sets:
+            n_measured = len(sets_idx[j_set][0])
+            state_rows.append(_empty_state(comp, s, n_measured,
+                                           f"not testable in this comparison: {n_measured} "
+                                           f"features measured / {min_set_size}"))
+    ranks = pd.DataFrame({'comparison': comp, 'feature': features, 'logFC': observed['logFC'],
+                          't': observed['t'], 'df': observed['df'], 'r': r_obs})
+    return state_rows, member_rows, ranks
+
+
+def _empty_state(comp: str, s: dict, n_tested: int, note: str) -> dict:
+    """The row of a state that could not be tested."""
+    return {'comparison': comp, 'immune_state': s['name'], 'n_library': s['n_library'],
+            'n_matched': s['n_matched'], 'n_tested': n_tested, 'ES': np.nan, 'NES': np.nan,
+            'p': np.nan, 'FDR': np.nan, 'FWER': np.nan, 'direction': '', 'leading_edge': '',
+            'n_leading': 0, 'note': note}
+
+
+def untestable_rows(comp: str, sets: list[dict]) -> list[dict]:
+    """Rows of *comp* for the states with too few matched features."""
+    return [_empty_state(comp, s, 0, s['note']) for s in sets if not s['testable']]
+
+
+def reading_columns(states: pd.DataFrame) -> dict:
+    """The columns to read a table of states by: the enrichment score's,
+    or CAMERA's when a tested comparison of the table had no relabelling
+    test, so that all its rows show one statistic.
+
+    Returns {'score', 'p', 'fdr': column names, 'name': the score's name}.
+    """
+    tested = states[states['ES'].notna()] if 'ES' in states.columns else states
+    if len(tested) and tested['NES'].isna().all():
+        bare = True
+    elif len(tested) and 'comparison' in tested.columns:
+        bare = bool(tested.groupby('comparison')['NES'].apply(lambda v: v.isna().all()).any())
+    else:
+        bare = False
+    if bare:
+        return {'score': 'camera_t', 'p': 'p_camera', 'fdr': 'FDR_camera', 'name': 'CAMERA t'}
+    return {'score': 'NES', 'p': 'p', 'fdr': 'FDR', 'name': 'NES'}
 
 
 def enrich_sets(values: pd.DataFrame, meta: pd.DataFrame, sets: list[dict], plans: list[dict], *,
@@ -1064,6 +1192,7 @@ def enrich_sets(values: pd.DataFrame, meta: pd.DataFrame, sets: list[dict], plan
                 chosen[(id(plan), base, other)] = np.atleast_2d(np.asarray(permutations(plan, base, other),
                                                                            dtype=int))
     rng = np.random.default_rng(int(seed))
+    label_of = dict(zip(meta['feature'], meta['label']))
     state_rows, member_rows, rank_frames = [], [], []
     total_steps = (sum(len(v) for v in chosen.values()) if chosen
                    else sum(len(p['comparisons']) for p in plans) * n_perm)
@@ -1089,19 +1218,10 @@ def enrich_sets(values: pd.DataFrame, meta: pd.DataFrame, sets: list[dict], plan
             n_o = np.isfinite(Y[:, codes == k]).sum(axis=1)
             usable = ((n_b >= MIN_OBSERVED_PER_GROUP) & (n_o >= MIN_OBSERVED_PER_GROUP)
                       & np.isfinite(ob['r']))
-            col_of = {f: i for i, f in enumerate(feats[usable])}
-            r_obs = ob['r'][usable]
-            sets_idx = []
-            for s in testable:
-                pairs = [(col_of[f], sg) for f, sg in zip(s['features'], s['signs']) if f in col_of]
-                sets_idx.append((np.array([p[0] for p in pairs], dtype=int),
-                                 np.array([p[1] for p in pairs], dtype=float)))
-            ok_sets = [i for i, (idx, _s) in enumerate(sets_idx) if len(idx) >= min_set_size]
+            usable_feats = feats[usable]
+            sets_idx, ok_sets = index_sets(testable, usable_feats, min_set_size)
             sets_eval = [sets_idx[i] for i in ok_sets]
             comp = f"{other} vs {base}"
-            es_obs = enrichment_scores(r_obs[None, :], sets_eval)[0] if sets_eval else np.zeros(0)
-            t_obs = ob['t'][usable]
-            mt_obs = _set_mean_t(t_obs, sets_eval)[0]
             Yu = Y[usable]
             given = chosen.get((id(plan), base, other))
             n_null = n_perm if given is None else len(given)
@@ -1177,60 +1297,15 @@ def enrich_sets(values: pd.DataFrame, meta: pd.DataFrame, sets: list[dict], plan
                     done += 1
                     if (i + 1) % 50 == 0 or i + 1 == n_perm:
                         _progress(done / total_steps, f"{comp}: {i + 1} of {n_perm} permutations")
-            nes, p, fwer = _null_summary(es_obs, null)
-            fdr = ms.bh_adjust(p)
-            p_self = (1 + (np.abs(mt_null) >= np.abs(mt_obs)).sum(axis=0)) / (1 + n_null)
-            fdr_self = ms.bh_adjust(p_self)
-            cam = camera_scores(Yu, plan['X'], t_obs, ob['df'][usable], sets_eval)
-            fdr_cam = ms.bh_adjust(cam['p'])
-            usable_feats = feats[usable]
-            label_of = dict(zip(meta['feature'], meta['label']))
-            for j_eval, j_set in enumerate(ok_sets):
-                s = testable[j_set]
-                idx, sg = sets_idx[j_set]
-                rs = running_sum(r_obs, idx, sg)
-                lead = [usable_feats[i] for i, flag in zip(idx, rs['leading']) if flag]
-                state_rows.append({
-                    'comparison': comp, 'immune_state': s['name'], 'n_library': s['n_library'],
-                    'n_matched': s['n_matched'], 'n_tested': int(len(idx)),
-                    'ES': float(es_obs[j_eval]), 'NES': float(nes[j_eval]), 'p': float(p[j_eval]),
-                    'FDR': float(fdr[j_eval]), 'FWER': float(fwer[j_eval]),
-                    'mean_t': float(mt_obs[j_eval]), 'p_self': float(p_self[j_eval]),
-                    'FDR_self': float(fdr_self[j_eval]), 'camera_t': float(cam['t'][j_eval]),
-                    'camera_cor': float(cam['cor'][j_eval]), 'p_camera': float(cam['p'][j_eval]),
-                    'FDR_camera': float(fdr_cam[j_eval]),
-                    'direction': 'gained' if es_obs[j_eval] >= 0 else 'lost',
-                    'leading_edge': '; '.join(label_of.get(f, f) for f in lead),
-                    'n_leading': len(lead), 'note': s['note']})
-                for i, sign, flag, pos in zip(idx, sg, rs['leading'], rs['positions']):
-                    f = usable_feats[i]
-                    member_rows.append({
-                        'comparison': comp, 'immune_state': s['name'], 'feature': f,
-                        'label': label_of.get(f, f), 'sign': int(sign),
-                        'logFC': float(ob['logFC'][usable][i]), 't': float(ob['t'][usable][i]),
-                        'r': float(r_obs[i]), 'rank': int(pos) + 1, 'leading_edge': bool(flag)})
-            for j_set, s in enumerate(testable):
-                if j_set in ok_sets:
-                    continue
-                state_rows.append({
-                    'comparison': comp, 'immune_state': s['name'], 'n_library': s['n_library'],
-                    'n_matched': s['n_matched'], 'n_tested': int(len(sets_idx[j_set][0])),
-                    'ES': np.nan, 'NES': np.nan, 'p': np.nan, 'FDR': np.nan, 'FWER': np.nan,
-                    'direction': '', 'leading_edge': '', 'n_leading': 0,
-                    'note': f"not testable in this comparison: {len(sets_idx[j_set][0])} "
-                            f"features measured / {min_set_size}"})
-            rank_frames.append(pd.DataFrame({
-                'comparison': comp, 'feature': usable_feats, 'logFC': ob['logFC'][usable],
-                't': ob['t'][usable], 'df': ob['df'][usable], 'r': r_obs}))
-    for s in sets:
-        if not s['testable']:
-            for plan in plans:
-                for base, other in plan['comparisons']:
-                    state_rows.append({
-                        'comparison': f"{other} vs {base}", 'immune_state': s['name'],
-                        'n_library': s['n_library'], 'n_matched': s['n_matched'], 'n_tested': 0,
-                        'ES': np.nan, 'NES': np.nan, 'p': np.nan, 'FDR': np.nan, 'FWER': np.nan,
-                        'direction': '', 'leading_edge': '', 'n_leading': 0, 'note': s['note']})
+            observed = {k_: v[usable] for k_, v in ob.items()}
+            cam = camera_scores(Yu, plan['X'], observed['t'], observed['df'], sets_eval)
+            s_rows, m_rows, rank_frame = comparison_tables(
+                comp, testable, sets_idx, ok_sets, usable_feats, observed, cam, label_of,
+                min_set_size, null, mt_null)
+            state_rows += s_rows
+            member_rows += m_rows
+            rank_frames.append(rank_frame)
+            state_rows += untestable_rows(comp, sets)
     _progress(1.0, "Enrichment complete.")
     states = pd.DataFrame(state_rows).sort_values(['comparison', 'p'], kind='stable',
                                                   na_position='last').reset_index(drop=True)

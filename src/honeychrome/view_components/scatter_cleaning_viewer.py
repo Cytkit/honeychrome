@@ -198,6 +198,7 @@ class ScatterCleaningViewer(QFrame):
         ctrl_row = QHBoxLayout()
         ctrl_row.addWidget(QLabel('Control:'))
         self._combo = QComboBox()
+        self._combo.setToolTip('The cleaned control to show.')
         self._combo.setMinimumWidth(220)
         self._combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._combo.installEventFilter(WheelBlocker(self._combo))
@@ -233,6 +234,9 @@ class ScatterCleaningViewer(QFrame):
         left_box.addWidget(self._neg_title)
         _scatter_param = controller.experiment.settings['raw'].get('scatter_param', ['FSC-A', 'SSC-A'])
         self._neg_plot = _SquareScatterWidget(_scatter_param[0], _scatter_param[1])
+        self._neg_plot.setWhatsThis(
+            'The cells or beads of the unstained sample by size and granularity (FSC and SSC). They are used as '
+            'the background of the control.')
         self._neg_plot.setMinimumSize(320, 320)
         self._neg_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._neg_wheel_blocker = WheelBlocker(self)
@@ -250,6 +254,9 @@ class ScatterCleaningViewer(QFrame):
         self._pos_title.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         right_box.addWidget(self._pos_title)
         self._pos_plot = _SquareScatterWidget(_scatter_param[0], _scatter_param[1])
+        self._pos_plot.setWhatsThis(
+            'The cells or beads of the single-stained control by size and granularity (FSC and SSC). They should '
+            'lie in the same place as those of the unstained sample.')
         self._pos_plot.setMinimumSize(320, 320)
         self._pos_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._pos_wheel_blocker = WheelBlocker(self)

@@ -30,15 +30,30 @@ class AcquisitionWidget(QWidget):
         acquisition_toolbar = QToolBar("Acquisition Toolbar")
         acquisition_toolbar.setMovable(False)
         self.action_initialise = QAction(icon('plug-connected'), "Initialise", self)
+        self.action_initialise.setToolTip('Initialise: switch on the laser and the sheath flow, ready to acquire. '
+                                          'Press again for standby. The instrument goes to standby by itself after '
+                                          '10 minutes without use.')
         self.action_start_acquisition = QAction(icon('player-record', colour='red'), "Start Acquisition", self)
+        self.action_start_acquisition.setToolTip(
+            'Start Acquisition: prime the sample line, bring the sample up to the chosen flow rate, let it '
+            'settle, then record events. Initialise the instrument first.')
         self.action_start_acquisition.setEnabled(False)
         self.action_stop_acquisition = QAction(icon('player-stop'), "Stop Acquisition", self)
+        self.action_stop_acquisition.setToolTip(
+            'Stop Acquisition: stop recording, then run the sample pump backwards for a moment to clear the '
+            'sample line.')
         self.action_stop_acquisition.setEnabled(False)
         self.action_restart_acquisition = QAction(icon('repeat'), "Restart Acquisition", self)
+        self.action_restart_acquisition.setToolTip(
+            'Restart Acquisition: discard the events recorded so far for this sample and start recording again.')
         self.action_restart_acquisition.setEnabled(False)
         self.action_flush = QAction(icon('wash'), "Flush", self)
+        self.action_flush.setToolTip(
+            'Flush: run the sample pump forwards at the flush speed to wash the sample line.')
         self.action_flush.setEnabled(False)
         self.action_backflush = QAction(icon('wiper-wash'), "Backflush", self)
+        self.action_backflush.setToolTip(
+            'Backflush: run the sample pump backwards to clear the sample line, for example when it is blocked.')
         self.action_backflush.setEnabled(False)
         self.action_initialise.triggered.connect(self.initialise)
         self.action_start_acquisition.triggered.connect(self.start_acquisition)
@@ -66,9 +81,15 @@ class AcquisitionWidget(QWidget):
         # Flow rate slider and spinbox
         slider_layout = QHBoxLayout()
         self.slider = QSlider(Qt.Horizontal)
+        self.slider.setToolTip(
+            'Sample flow rate, 10 to 100 µL per minute. A faster flow records events sooner, but widens the '
+            'sample stream and makes coincident events more likely.')
         self.slider.setRange(10, 100)
         self.slider.setValue(settings.sample_flow_rate_retrieved)
         self.spinbox = QSpinBox()
+        self.spinbox.setToolTip(
+            'Sample flow rate, 10 to 100 µL per minute. A faster flow records events sooner, but widens the '
+            'sample stream and makes coincident events more likely.')
         self.spinbox.setRange(10, 100)
         self.spinbox.setValue(settings.sample_flow_rate_retrieved)
 

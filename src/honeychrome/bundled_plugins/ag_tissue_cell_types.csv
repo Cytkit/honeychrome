@@ -1,0 +1,12 @@
+cell_type,species,tissue,gate_parent,gate_markers
+CD45low macrophage,mouse,,Leukocyte,CD11b+;CD45dim;F4/80+|CD11b+;CD45dim;CD64+
+Microglia,mouse,Brain,Leukocyte,CD11b+;CD45dim|CD64+;CD45dim|F4/80+;CD45dim
+Microglia,human,Brain,Leukocyte,CD11b+;CD45dim|CD64+;CD45dim
+DAM,mouse,Brain,Microglia,CD11c+|CD9+
+BAM,mouse,Brain,Leukocyte,CD11b+;CD206+|CD64+;CD206+|F4/80+;CD206+|CD11b+;LYVE1+
+BAM,human,Brain,Leukocyte,CD11b+;CD206+|CD64+;CD206+|CD11b+;LYVE1+
+Oligodendrocyte,human;mouse,Brain,Viable cells,CD45-;O4+
+Astrocyte,human;mouse,Brain,Viable cells,CD45-;ACSA-2+|CD45-;GFAP+
+LSEC,human;mouse,Liver,Viable cells,CD45-;CD146+|CD45-;Stabilin2+
+Langerhans cell,human,Skin,DC,CD207+;EpCAM+|CD207+
+Macrophage,human,Tissue,Non-T non-B,CD64+;MerTK+|CD64+;CD68+|HLA-DR+;CD206+|HLA-DR+;CD68+

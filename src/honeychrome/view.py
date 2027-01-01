@@ -51,6 +51,7 @@ from PySide6.QtCore import Signal, QObject, Slot, QTimer, Qt
 
 import honeychrome.settings as settings
 from honeychrome.view_components.busy_cursor import with_busy_cursor
+from honeychrome.view_components.context_help import ClickContext, HelpAndFeedback
 from honeychrome.view_components.event_bus import EventBus
 from honeychrome.view_components.splash_dialog import SplashScreen
 from honeychrome.view_components.main_window import MainWindow
@@ -95,6 +96,8 @@ class View(QObject):
 
         # set theme
         app = QApplication.instance()
+
+        self.help_and_feedback = HelpAndFeedback(app, controller, parent=self)
 
         palette = app.palette()
         base_color = palette.color(QPalette.ColorRole.Base)
@@ -161,6 +164,7 @@ class View(QObject):
         # change spectral model, unmix!, change fine tuning matrix
         self.bus.spectralModelUpdated.connect(self.controller.refresh_spectral_process)
         self.bus.spectralProcessRefreshed.connect(lambda : self.init_plot_grids_and_gating_trees('unmixed'))
+        self.bus.gatesAndPlotsReplaced.connect(self.init_plot_grids_and_gating_trees)
         self.bus.channelLabelsChanged.connect(self.refresh_channel_labels)
         self.bus.requestUpdateProcessHists.connect(self.controller.reinitialise_data_for_process_plots)
 
@@ -168,6 +172,7 @@ class View(QObject):
         self.bus.popupMessage.connect(self.popup_message)
         self.bus.warningMessage.connect(self.warning_message)
         self.bus.aboutHoneychrome.connect(self.about_honeychrome)
+        self.bus.userReportRequested.connect(self.report_from_help_menu)
 
         ### changing experiment triggers autosave
         self.bus.sampleTreeUpdated.connect(lambda: self.bus.autoSaveRequested.emit())
@@ -181,6 +186,12 @@ class View(QObject):
         self.bus.updateRois.connect(lambda: self.bus.autoSaveRequested.emit())
         self.bus.spectralModelUpdated.connect(lambda: self.bus.autoSaveRequested.emit())
         self.bus.spectralProcessRefreshed.connect(lambda: self.bus.autoSaveRequested.emit())
+
+    @Slot(str)
+    def report_from_help_menu(self, kind):
+        """Open the report form for the tab on screen."""
+        page = self.current_window.tabs.currentWidget() or self.current_window
+        self.help_and_feedback.show_report(kind, ClickContext(page))
 
     @Slot()
     def about_honeychrome(self):

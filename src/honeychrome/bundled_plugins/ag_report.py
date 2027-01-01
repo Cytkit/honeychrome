@@ -43,7 +43,9 @@ import numpy as np
 import pandas as pd
 
 import ag_core
+import ag_outlines
 import ag_results
+from ag_cell_types import tissue_of_events
 from drc_report import ReportItem
 from honeychrome.view_components.differential_plots import (
     GROUP_COLOURS as _GROUP_COLOURS, make_group_values_figure,
@@ -107,18 +109,27 @@ def pooled_display(display: dict, samples: list[str], gate_name: str,
     return np.concatenate(chunks), np.concatenate(parents), channels or []
 
 
+def pooled_tissue(display: dict, samples: list[str]) -> np.ndarray | None:
+    """Tissue of each event of pooled_display, None when no sample names one."""
+    have = [s for s in samples if display.get(s)]
+    return tissue_of_events(have, [len(display[s]['events']) for s in have])
+
+
 def pooled_population(display: dict, samples: list[str], gate_def: dict, pop: str,
-                      max_events: int | None = None, seed: int = 0):
+                      max_events: int | None = None, seed: int = 0,
+                      within: str | None = None, member_key: str | None = None):
     """Parent-population events of one gate pooled over *samples*, with the
     membership of population *pop* (as each sample was gated).
 
     With *max_events*, each sample contributes an equal share of at most
-    that many parent events in all (a seeded subsample).
+    that many parent events in all (a seeded subsample). *within* keeps only
+    the parent events that are also in that population, and *member_key*
+    names the population that marks membership in place of *pop*.
 
     Returns (events, parent mask, population mask, channels) over the pooled
     events; events is None when no sample has display data.
     """
-    key = ag_core.population_key(gate_def['gate_name'], pop)
+    key = member_key or ag_core.population_key(gate_def['gate_name'], pop)
     have = [s for s in samples if display.get(s)]
     if not have:
         return None, None, None, []
@@ -132,6 +143,9 @@ def pooled_population(display: dict, samples: list[str], gate_def: dict, pop: st
             channels = disp['channels']
         parent = ag_results.display_parent_mask(disp, gate_def['gate_name'], gate_def)
         member = ag_results.display_population_mask(disp, key)
+        if parent is not None and within is not None:
+            kept = ag_results.display_population_mask(disp, within)
+            parent = None if kept is None else parent & kept
         if parent is None:
             continue
         idx = np.flatnonzero(parent)
@@ -148,7 +162,7 @@ def pooled_population(display: dict, samples: list[str], gate_def: dict, pop: st
 
 def boundary_fractions(gate_def: dict, boundary: dict, events: np.ndarray | None,
                        channels: list[str], parent_mask: np.ndarray | None,
-                       transforms: dict) -> dict:
+                       transforms: dict, tissue=None) -> dict:
     """{pop: fraction of the parent events} for *boundary* applied to
     untransformed *events* (e.g. the stored boundary on pooled display
     events), so the fractions describe the boundary that is drawn.
@@ -171,7 +185,9 @@ def boundary_fractions(gate_def: dict, boundary: dict, events: np.ndarray | None
               if getattr(transforms.get(ch), 'limits', None) is not None}
     masks = ag_core.population_masks(gate_def, boundary, data,
                                      {ch: i for i, ch in enumerate(gate_chans)},
-                                     axis_limits=limits)
+                                     axis_limits=limits,
+                                     tissue=tissue if tissue is None or isinstance(tissue, str)
+                                     or len(tissue) != len(mask) else tissue[mask])
     return {pop: float(m.mean()) for pop, m in masks.items()}
 
 
@@ -200,6 +216,9 @@ def label_position(gate_type: str, region: str | None, entry: dict,
         tx = float(entry.get('threshold_x') or 0.0)
         xs = coords[:, 0] if coords.ndim == 2 and len(coords) else np.array([tx])
         return float(np.mean(xs)), 0.5 * (y_lim[0] + y_lim[1]), 'center', 'center'
+    if region == ag_core.REGION_OUTSIDE:
+        return (x_lim[1] - 0.02 * (x_lim[1] - x_lim[0]), y_lim[1] - 0.02 * (y_lim[1] - y_lim[0]),
+                'right', 'top')
     if coords.ndim == 2 and len(coords):
         return float(coords[:, 0].mean()), float(coords[:, 1].mean()), 'center', 'center'
     return 0.5 * (x_lim[0] + x_lim[1]), 0.5 * (y_lim[0] + y_lim[1]), 'center', 'center'
@@ -318,7 +337,13 @@ def make_gate_figure(gate_def: dict, boundary: dict, events: np.ndarray | None,
     pos = ax.get_position()
     ax_w = fig.get_figwidth() * pos.width
     ax_h = fig.get_figheight() * pos.height
-    for pop, entry in (boundary or {}).items():
+    drawn, beside = ag_outlines.drawn_boundary(boundary)
+    for tissue, polygon in beside:
+        at = np.asarray(polygon, dtype=float)
+        ax.plot(at[:, 0], at[:, 1], color=colour, linewidth=1.5)
+        ax.text(at[:, 0].mean(), at[:, 1].max(), tissue.replace(';', ', '), color=colour,
+                ha='center', va='bottom', fontsize=GATE_LABEL_FONT)
+    for pop, entry in drawn.items():
         label = (pops.get(pop) or {}).get('label', pop)
         frac = fractions.get(pop)
         text = f"{label}\n{frac * 100:.1f}%" if frac is not None else label
@@ -404,6 +429,7 @@ def build_report_items(*, gate_defs: list[dict], reference_boundaries: dict, mod
                        population_figure=None,
                        enrichment: dict | None = None,
                        group_colours: dict | None = None,
+                       group_markers: dict | None = None,
                        trend: dict | None = None,
                        build_trend_figures=None,
                        trend_enrichment: dict | None = None) -> list[ReportItem]:
@@ -417,6 +443,7 @@ def build_report_items(*, gate_defs: list[dict], reference_boundaries: dict, mod
                         population's group comparison.
     group_colours     : {group: colour} for the statistics figures and the
                         sample PCA (default palette when None).
+    group_markers     : {group: marker} for the sample PCA, or None.
     enrichment        : ag_fsea.run_enrichment() result, or None.
     trend_enrichment  : ag_fsea.run_trend_enrichment() result, or None.
     trend             : ag_results.run_trend_statistics() result, or None.
@@ -454,7 +481,7 @@ def build_report_items(*, gate_defs: list[dict], reference_boundaries: dict, mod
                 events, parent, channels = pooled_display(display, samples, _name, _eff)
                 boundary = reference_boundaries.get(_name, {})
                 fractions = boundary_fractions(_eff, boundary, events, channels, parent,
-                                               transforms)
+                                               transforms, pooled_tissue(display, samples))
                 return make_gate_figure(_eff, boundary, events, channels, parent, transforms,
                                         axis_labels, title, fractions=fractions, ax=ax)
 
@@ -560,7 +587,8 @@ def build_report_items(*, gate_defs: list[dict], reference_boundaries: dict, mod
 
         items.append(ReportItem(
             key='sample_pca', tab='Statistics', label='Sample PCA',
-            get_figure=lambda: make_pca_figure(pca, False, group_colours=group_colours),
+            get_figure=lambda: make_pca_figure(pca, False, group_colours=group_colours,
+                                               group_markers=group_markers),
             get_tables=lambda: {'scores': _pca_scores(), 'loadings': pca['loadings']}))
     if predictive:
         summary = predictive['summary']
@@ -657,7 +685,9 @@ def enrichment_report_items(result: dict, fdr_threshold: float) -> list[ReportIt
         get_figure=lambda: fp.make_dot_plot(result['states'], comps, fdr_threshold, False),
         get_tables=lambda: ag_fsea.result_tables(result))]
     states = result['states']
-    sig = states[states['FDR'] < fdr_threshold]
+    sig = [part[part[ag_fsea.reading_columns(part)['fdr']] < fdr_threshold]
+           for _comp, part in states.groupby('comparison')]
+    sig = pd.concat(sig) if sig else states
     for _i, row in sig.iterrows():
         comp, name = row['comparison'], row['immune_state']
         members = result['members']
@@ -789,10 +819,12 @@ def _group_colours(groups: list[str]) -> dict:
 
 def make_pca_figure(pca: dict, is_dark: bool, sample_labels: dict | None = None,
                     show_loadings: bool = True, label_points: bool = False,
-                    group_colours: dict | None = None):
+                    group_colours: dict | None = None, group_markers: dict | None = None):
     """Samples on PC1 × PC2 coloured by group, with the top loadings as
     arrows; hovering names a sample or loading (fig._hover_handler).
-    *group_colours* ({group: colour}) overrides the default palette. When
+    *group_colours* ({group: colour}) overrides the default palette, and
+    *group_markers* ({group: marker}) sets the points' shapes and the order
+    of the groups in the legend. When
     *pca* has 'colour_values' (one number per sample, e.g. age), samples
     are coloured by that value instead, with a colour bar named
     'colour_label', and shaped by group."""
@@ -814,16 +846,20 @@ def make_pca_figure(pca: dict, is_dark: bool, sample_labels: dict | None = None,
                             pca['colour_values'], groups, label=pca.get('colour_label') or 'value',
                             is_dark=is_dark)
     else:
-        for grp, colour in colours.items():
+        shapes = group_markers or {}
+        order = [g for g in shapes if g in colours] + [g for g in colours if g not in shapes]
+        for grp in order:
+            colour = colours[grp]
             mask = np.array([g == grp for g in groups])
             ax.scatter(scores['PC1'].values[mask], scores['PC2'].values[mask], s=60, color=colour,
-                       edgecolors=fg, linewidths=0.4, label=grp or 'no group', zorder=3)
+                       marker=shapes.get(grp, 'o'), edgecolors=fg, linewidths=0.4, label=grp or 'no group', zorder=3)
     hover_xy = list(zip(scores['PC1'].values, scores['PC2'].values))
     hover_labels = list(names)
     if label_points:
         for x, y, name in zip(scores['PC1'].values, scores['PC2'].values, names):
             ax.annotate(name, xy=(x, y), xytext=(4, 4), textcoords='offset points',
                         fontsize=6, color=fg, zorder=5)
+    loading_notes = []
     if show_loadings and len(loadings):
         score_max = max(float(scores[['PC1', 'PC2']].abs().values.max()), 1e-6)
         load_max = max(float(loadings[['PC1', 'PC2']].abs().values.max()), 1e-12)
@@ -831,8 +867,11 @@ def make_pca_figure(pca: dict, is_dark: bool, sample_labels: dict | None = None,
         for feat, (x, y) in zip(loadings.index, ends):
             ax.annotate('', xy=(x, y), xytext=(0, 0),
                         arrowprops=dict(arrowstyle='-|>', color='#7fa7c9', lw=1.1), zorder=4)
-            ax.annotate(str(feat), xy=(x, y), xytext=(3, 3), textcoords='offset points',
-                        fontsize=6, color=fg, zorder=5)
+            note = ax.annotate(str(feat), xy=(x, y), xytext=(3, 3), textcoords='offset points',
+                               fontsize=6, color=fg, zorder=5,
+                               arrowprops=dict(arrowstyle='-', color='#7fa7c9', lw=0.5))
+            note.arrow_patch.set_visible(False)
+            loading_notes.append(note)
             for t in np.linspace(0.2, 1.0, 6):
                 hover_xy.append((x * t, y * t))
                 hover_labels.append(str(feat))
@@ -853,6 +892,7 @@ def make_pca_figure(pca: dict, is_dark: bool, sample_labels: dict | None = None,
     ax.set_title(f"Sample PCA ({' + '.join(pca['sources'])})", fontsize=10)
     ax.legend(fontsize=7, loc='best')
     dp.style_figure_theme(fig, is_dark)
+    dp._separate_labels(fig, loading_notes)
     return fig
 
 

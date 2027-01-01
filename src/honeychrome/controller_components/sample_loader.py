@@ -18,8 +18,8 @@ The work is split in two:
     unmixing method (``unmix_method.method_state``: noise model, spectral
     variants, per-sample corrected spectra; None for per-cell AF), and the
     noise-aware AF context (``af_posterior.noise_context``; None for the
-    clamped AF abundance). Also collects per-sample time-QC keep-masks when
-    the ``time_qc`` module is present.
+    clamped AF abundance). Also collects the samples' Time gates once time QC
+    has set them (``time_qc.keep_masks``).
 
 ``load_unmixed(experiment_dir, sample_key, snapshot)``
     Worker-safe. Reads one FCS file, applies an optional keep-mask and a
@@ -271,24 +271,13 @@ def unmixing_signature(controller, sample_keys) -> dict:
 
 
 def _time_qc_masks(controller, sample_keys) -> dict:
-    """Per-sample keep-masks from the time-QC module, when it is installed."""
-    try:
-        from honeychrome.controller_components import time_qc
-    except ImportError:
+    """Per sample, the events its Time gate keeps (``time_qc.TimeGateMask``),
+    once time QC has been run on the experiment."""
+    from honeychrome.controller_components import time_qc
+
+    if not time_qc.is_active(controller):
         return {}
-    getter = getattr(time_qc, 'get_keep_mask', None)
-    if getter is None:
-        return {}
-    masks = {}
-    for key in sample_keys:
-        try:
-            mask = getter(controller, key)
-        except Exception as exc:
-            logger.warning('time QC mask unavailable for %s: %s', key, exc)
-            continue
-        if mask is not None:
-            masks[str(key)] = np.asarray(mask, dtype=bool).copy()
-    return masks
+    return time_qc.keep_masks(controller, sample_keys)
 
 
 def snapshot_unmix_state(controller, sample_keys=None,
@@ -527,6 +516,8 @@ def load_unmixed(experiment_dir, sample_key: str, snap: UnmixSnapshot,
     """
     key = str(sample_key)
     mask = keep_mask if keep_mask is not None else snap.qc_by_sample.get(key)
+    if hasattr(mask, 'keep_mask'):
+        mask = mask.keep_mask(Path(experiment_dir) / key)
     raw, event_index, n_file, n_kept = read_raw_subsample(
         Path(experiment_dir) / key, snap, key, max_events, seed=seed, keep_mask=mask)
 

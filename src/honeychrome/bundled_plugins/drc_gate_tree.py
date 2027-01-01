@@ -293,6 +293,9 @@ class GateTreeWidget(QWidget):
         super().__init__(parent)
         self.model = _CheckableGateTreeModel(self)
         self.tree_view = QTreeView()
+        self.tree_view.setWhatsThis(
+            'The gated populations of the experiment. Tick those whose cells to use. With several ticked, a cell '
+            'in any of them is used.')
         self.tree_view.setModel(self.model)
         self.tree_view.setHeaderHidden(True)
         self.tree_view.header().setStretchLastSection(True)

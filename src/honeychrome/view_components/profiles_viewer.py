@@ -225,6 +225,9 @@ class ProfilesViewer(QFrame):
         # Create the PyQtGraph widget
         bottom_axis_vertical_tick_labels = BottomAxisVerticalTickLabels(angle=45)
         self.plot_widget = TransparentPlotWidget(axisItems={'bottom': bottom_axis_vertical_tick_labels})
+        self.plot_widget.setWhatsThis(
+            'The spectra: how brightly each fluorophore shows in each detector, as a share of its brightest '
+            'detector. Two spectra of a similar shape are hard to tell apart.')
         self.layout.addWidget(self.plot_widget, stretch=1)
         vb = self.plot_widget.getViewBox()
         vb.setMenuEnabled(False)  # disable right-click menu
@@ -256,6 +259,7 @@ class ProfilesViewer(QFrame):
         hist_ctrl_row = QHBoxLayout()
         hist_ctrl_row.addWidget(QLabel('Control:'))
         self._hist_combo = QComboBox()
+        self._hist_combo.setToolTip('The control whose events are shown in the plot below.')
         self._hist_combo.setMinimumWidth(220)
         self._hist_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._hist_combo.installEventFilter(WheelBlocker(self._hist_combo))

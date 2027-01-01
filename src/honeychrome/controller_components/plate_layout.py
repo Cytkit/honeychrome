@@ -14,7 +14,7 @@ physical routes:
 
 Plate position and acquisition time come from the FCS keywords the
 instrument writes ($WELLID or $LOCATIONID, $PLATENAME, PLATEROWS,
-PLATECOLS, $DATE, $BTIM), with the well read from a leading file-name
+PLATECOLS, $DATE, $BTIM, $VOL), with the well read from a leading file-name
 prefix such as "A1 " when the keyword is missing. Tube racks (layouts of
 fewer than 96 positions) give no candidates: separate tubes neither splash
 into each other nor carry over appreciably.
@@ -48,6 +48,7 @@ class WellInfo:
     rows: int
     cols: int
     start: datetime | None
+    volume: float | None = None     # acquired volume in microlitres
 
     @property
     def row_col(self) -> tuple[int, int] | None:
@@ -85,6 +86,18 @@ def _start_time(text: dict) -> datetime | None:
     return None
 
 
+def _volume(text: dict) -> float | None:
+    """$VOL in microlitres. The FCS standard gives it in nanolitres, but Cytek
+    instruments write microlitres; no tube or well yields 5000 microlitres."""
+    try:
+        volume = float(text.get('vol', ''))
+    except ValueError:
+        return None
+    if not volume > 0:
+        return None
+    return volume / 1000 if volume > 5000 else volume
+
+
 def _int(value) -> int:
     try:
         return int(str(value).strip())
@@ -106,7 +119,7 @@ def read_well_info(abs_path) -> WellInfo:
         well = f'{m.group(1)}{int(m.group(2))}' if m else None
     return WellInfo(well=well, plate=(text.get('platename') or '').strip() or None,
                     rows=_int(text.get('platerows')), cols=_int(text.get('platecols')),
-                    start=_start_time(text))
+                    start=_start_time(text), volume=_volume(text))
 
 
 def read_layout(experiment_dir, sample_keys) -> dict:

@@ -65,6 +65,8 @@ def copy_gate_geometry(src_gate, dst_gate):
 
     Covers the gate types Honeychrome edits: Rectangle/Range (``dimensions``)
     and Ellipsoid (``coordinates`` / ``covariance_matrix`` / ``distance_square``).
+    The stretches a Time gate leaves out are not copied: they belong to one
+    sample's acquisition.
     """
     for attr in ('dimensions', 'coordinates', 'covariance_matrix', 'distance_square'):
         if hasattr(src_gate, attr) and hasattr(dst_gate, attr):

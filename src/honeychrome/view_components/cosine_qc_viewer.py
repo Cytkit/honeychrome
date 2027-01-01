@@ -77,6 +77,7 @@ class CosineQCViewer(QFrame):
         ctrl_row = QHBoxLayout()
         ctrl_row.addWidget(QLabel('Control:'))
         self._combo = QComboBox()
+        self._combo.setToolTip('The control to compare with its reference spectrum.')
         self._combo.setMinimumWidth(220)
         self._combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._combo.installEventFilter(WheelBlocker(self._combo))
@@ -110,6 +111,9 @@ class CosineQCViewer(QFrame):
         self._plot_widget = TransparentPlotWidget(
             axisItems={'bottom': self._axis_bottom}
         )
+        self._plot_widget.setWhatsThis(
+            'The spectrum calculated from the control over its reference spectrum. The two should have the same '
+            'shape. If they do not, the control may hold the wrong dye, be contaminated, or have no clear stain.')
         self._plot_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._plot_widget.setMinimumHeight(200)
         vb = self._plot_widget.getViewBox()

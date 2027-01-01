@@ -431,8 +431,10 @@ class HeatmapPopoutWindow(QWidget):
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
         self.fit_check = QCheckBox('Fit to window')
+        self.fit_check.setToolTip('Resize the cells so that the whole matrix fits the window.')
         self.fit_check.setChecked(True)
         self.size_spin = QSpinBox()
+        self.size_spin.setToolTip('Size of each cell. Untick Fit to window to change it.')
         self.size_spin.setRange(self.MIN_CELL, self.MAX_CELL)
         self.size_spin.setSingleStep(4)
         self.size_spin.setSuffix(' px')
@@ -445,6 +447,7 @@ class HeatmapPopoutWindow(QWidget):
         layout.addLayout(controls)
 
         self.view = QTableView()
+        self.view.setWhatsThis(editor.view.whatsThis())
         self.view.setModel(editor.model)
         self.view.setSelectionModel(editor.view.selectionModel())
         self.view.setItemDelegate(HeatmapDelegate(self.view, **editor.delegate_kwargs))
@@ -516,6 +519,23 @@ class HeatmapPopoutWindow(QWidget):
 # Main Application
 # -----------------------------------------------------
 
+_MATRIX_HELP = {
+    'similarity_matrix': (
+        'How alike the spectra of each pair of fluorophores are: 0 for no overlap, 1 for the same spectrum. Pairs close '
+        'to 1 are hard to tell apart, so avoid them on markers found on the same cells.'),
+    'hotspot_matrix': (
+        'Where the panel as a whole makes unmixing less precise. High values mark fluorophores, or pairs of them, whose '
+        'signal will spread more after unmixing.'),
+    'unmixing_matrix': (
+        'The weight given to each detector when the amount of each fluorophore is calculated. Each row is a fluorophore '
+        'and each column a detector.'),
+    'spillover': (
+        'Fine tuning of the unmixed data: how much of the row\'s fluorophore to subtract from the column\'s. Zero means no '
+        'correction. Double-click a cell to type a value, or click it and roll the mouse wheel, and watch the NxN plots. '
+        'Good controls should need little or no fine tuning.'),
+}
+
+
 class HeatmapViewEditor(QFrame):
     def __init__(self, bus, controller, process_key, is_dark, parent=None):
         super().__init__(parent)
@@ -559,6 +579,7 @@ class HeatmapViewEditor(QFrame):
             self.title = QLabel('Spillover (Fine Tuning) Matrix: double click to edit, or click to select then roll scroll wheel')
             self.delegate_kwargs = dict(enable_editor=True, disable_diagonal=True)
             heatmap_range = (-0.5,0.5)
+        self.view.setWhatsThis(_MATRIX_HELP.get(process_key, ''))
         delegate = HeatmapDelegate(**self.delegate_kwargs)
 
         if self.bus:
