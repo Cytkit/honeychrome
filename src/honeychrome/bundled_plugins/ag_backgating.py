@@ -437,9 +437,10 @@ def train_with_backgating(gate_defs: list[dict], data: np.ndarray, channel_index
             defs[name].setdefault('gate_param', {}).pop(f'threshold_shift_{axis}', None)
     # An outline of bright cells can hold fewer than a hundred cells, too few
     # to place the gates above it, so it is drawn when all thresholds are final.
-    small = [n for n, g in defs.items()
-             if (g.get('gate_param') or {}).get('outline') == ag_outlines.BRIGHT]
-    for name in small:
+    # That of transitional B cells follows the final naive B cells.
+    late = {n: g['gate_param']['outline'] for n, g in defs.items()
+            if (g.get('gate_param') or {}).get('outline') in ag_outlines.LATE}
+    for name in late:
         del defs[name]['gate_param']['outline']
 
     def fit(i):
@@ -486,9 +487,9 @@ def train_with_backgating(gate_defs: list[dict], data: np.ndarray, channel_index
                 defs[n]['gate_param'] = settled[n]
             break
         result, settled = checked, before
-    for name in small:
-        defs[name]['gate_param']['outline'] = ag_outlines.BRIGHT
-    if small and not result.stopped:
+    for name, outline in late.items():
+        defs[name]['gate_param']['outline'] = outline
+    if late and not result.stopped:
         final = fit(max_rounds)
         result = result if final.stopped else final
     return {'gate_defs': list(defs.values()), 'result': result,

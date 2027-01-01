@@ -1,5 +1,5 @@
 """
-Automated Gating: elliptical outlines of small populations.
+Automated Gating: outlines of populations that straight thresholds cut badly.
 
 Lay summary
 -----------
@@ -10,6 +10,11 @@ little CD45, such as microglia, form a tilted cloud, because their CD45
 signal rises with CD11b. Both get an ellipse drawn round them in place of
 the thresholds, when the cells really do form a population of their own;
 otherwise the thresholds of the gate hold.
+
+Human transitional B cells are not a population apart: CD24 and CD38 fall
+together as the cells mature, so a cut on each marker alone goes through the
+slope. They get a cut across the slope, then straight up and straight to the
+right (the shape of openCyto's transitional gate).
 
 Method
 ------
@@ -29,6 +34,14 @@ start the fit): one ellipse from all samples together, as one sample often
 has fewer than ten such cells. Outlines are stored with the population
 ('outlines': [{'tissue', 'boundary'}]); 'all' is for every sample without an
 outline of its own.
+
+Transitional B cells (``outline`` 'diagonal', ``outline_from`` {'population':
+key of the naive B cells}): the cut is the upper edge of the naive B cells
+(IgD+ CD27-) along the slope, which rises by the spread of each marker among
+the densest half of them. Their long axis is not used: where they form a
+nearly round cloud it can point anywhere. Nearly all naive B cells of foetal
+and cord blood are transitional, so only samples with switched memory B
+cells (IgD- CD27+) count; the gate then holds for every sample.
 """
 
 from __future__ import annotations
@@ -38,7 +51,8 @@ import numpy as np
 import ag_core
 from ag_cell_types import plain_marker
 
-ELLIPSE, BRIGHT = 'ellipse', 'bright'
+ELLIPSE, BRIGHT, DIAGONAL = 'ellipse', 'bright', 'diagonal'
+LATE = (BRIGHT, DIAGONAL)       # drawn when all thresholds are final (ag_backgating)
 EVERY_TISSUE = 'all'
 OUTLINE_POINTS = 64
 
@@ -60,6 +74,20 @@ BRIGHT_CELLS = {'width': 0.95, 'min_events': 8, 'max_events': 30000, 'components
 # Populations with an outline of bright cells: their two markers, of which
 # the second tells the cells that start the fit.
 BRIGHT_POPULATIONS = {'CD27+CD38+ B cell': ('CD27', 'CD38')}
+
+# Transitional B cells.
+# memory      smallest share of switched memory among the B cells of a sample
+# min_events  fewest naive B cells to calculate from
+# tail        share of the naive B cells beyond the cut
+# core        share of the cells, the most densely packed ones, that give the
+#             slope; max_core: most cells used for it; grid: points of the density
+# width       share of the cells between the ends of the cut, across the slope
+# top         where the gate ends, beyond any value of a cell
+TRANSITIONAL = {'memory': 0.02, 'min_events': 200, 'tail': 0.01, 'core': 0.5, 'max_core': 4000,
+                'grid': 100, 'width': 0.9, 'top': 1.5}
+TRANSITIONAL_POPULATIONS = {'Transitional B cell': ('CD24', 'CD38')}
+NAIVE_B = 'Na\u00efve B cell'
+NAIVE_MARKERS = ('CD27', 'IgD')     # the naive B cells are negative for the first
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +227,114 @@ def outline_bright_population(xy: np.ndarray, start: np.ndarray, settings: dict 
     if centre == 0 or np.sum((way >= 0.7) & (way < 1)) / (1 - 0.7 ** 2) / centre >= settings['edge']:
         return None
     return _ellipse(fit, settings['width'])
+
+
+# ---------------------------------------------------------------------------
+# Transitional B cells
+# ---------------------------------------------------------------------------
+
+def _density_at(q: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """(density at each of the points *q*, place of its peak) on an n x n
+    grid, with a normal kernel of the normal reference bandwidth; None when
+    nearly all points share a value."""
+    low, high = np.percentile(q, [25, 75], axis=0)
+    h = 1.06 * np.minimum(q.std(axis=0, ddof=1), (high - low) / 1.34) * len(q) ** -0.2
+    if not np.all(h > 0):
+        return None
+    grid = [np.linspace(q[:, j].min(), q[:, j].max(), n) for j in (0, 1)]
+    kernel = [np.exp(-((grid[j][:, None] - q[:, j]) / h[j]) ** 2 / 2) for j in (0, 1)]
+    z = kernel[0] @ kernel[1].T
+    at = [np.clip(np.searchsorted(grid[j], q[:, j], side='right') - 1, 0, n - 2) for j in (0, 1)]
+    i, j = np.unravel_index(int(np.argmax(z)), z.shape)
+    return z[at[0], at[1]], np.array([grid[0][i], grid[1][j]])
+
+
+def outline_transitional(xy: np.ndarray, settings: dict = TRANSITIONAL) -> list | None:
+    """Diagonal gate above the naive B cells *xy* (n x 2, from samples with
+    mature B cells) as a closed polygon, or None with too few cells."""
+    xy = np.asarray(xy, dtype=float)
+    xy = xy[np.isfinite(xy).all(axis=1)]
+    n = len(xy)
+    if n < settings['min_events']:
+        return None
+    q = xy[np.round(np.linspace(1, n, min(n, settings['max_core']))).astype(int) - 1]
+    found = _density_at(q, settings['grid'])
+    if found is None:
+        return None
+    density, peak = found
+    along = q[density >= np.quantile(density, 1 - settings['core'])].std(axis=0, ddof=1)
+    along = along / np.sqrt(np.sum(along ** 2))
+    across = np.array([-along[1], along[0]])
+    edge = ag_core.threshold_upper_edge(xy @ along, settings['tail'])
+    middle = peak + (edge - peak @ along) * along
+    beside = xy @ across
+    half = np.sqrt(_limit(settings['width'])) * 1.4826 * np.median(np.abs(beside - np.median(beside)))
+    a, b, top = middle + half * across, middle - half * across, settings['top']
+    return [[float(x), float(y)] for x, y in
+            (a, (a[0], top), (top, top), (top, b[1]), b, a)]
+
+
+def _naive_and_switched(source, data, channel_index, result, by_name) -> tuple | None:
+    """(rows of the naive B cells, rows of the switched memory ones, rows of
+    their parent), each a mask over *data*; None when the gate of the naive
+    cells has no thresholds. Switched memory: the other side of both."""
+    key = (source or {}).get('population')
+    if not key:
+        return None
+    gate, pop = ag_core.split_population_key(key, by_name)
+    boundary, parent = result.boundaries.get(gate), result.parent_masks.get(gate)
+    naive = result.population_mask(gate, pop)
+    if gate not in by_name or not boundary or parent is None or naive is None \
+            or ag_core.is_shape_boundary(boundary):
+        return None
+    gate_def = ag_core.effective_gate_def(by_name[gate], by_name)
+    region = ag_core.population_regions(gate_def, boundary).get(pop)
+    if gate_def.get('gate_type') != '2dsep' or region not in ('x-y+', 'x+y-'):
+        return None
+    above = {a: threshold_distance(gate_def, boundary, a, data[parent], channel_index) >= 0 for a in 'xy'}
+    switched = np.zeros(len(data), dtype=bool)
+    switched[parent] = above['x'] & ~above['y'] if region == 'x-y+' else ~above['x'] & above['y']
+    return naive, switched, parent
+
+
+def add_transitional(gate_def: dict, boundary: dict, data: np.ndarray, channel_index: dict,
+                     result, by_name: dict, sample=None, reference: dict | None = None) -> tuple[dict, str]:
+    """(*boundary* with the diagonal gate of transitional B cells where the
+    gate asks for it, a note when the thresholds hold instead).
+
+    data, result : all events, and the gates calculated so far on them
+    sample       : sample of each event; None when all are of one
+    reference    : a trained boundary. It decides whether there is a diagonal
+                   gate, which is kept where these events give none, as in a
+                   sample of cord blood."""
+    gp = gate_def.get('gate_param') or {}
+    if gp.get('outline') != DIAGONAL:
+        return boundary, ''
+    concerned = _concerned(gate_def, boundary, 'x+y+', 'xy')
+    if not concerned:
+        return boundary, ''
+    reference = reference or {}
+    known = (reference.get(concerned[0]) or {}).get('outlines')
+    if concerned[0] in reference and not known:
+        return boundary, ''
+    outline, why = None, 'the naive B cells it is calculated on are not gated'
+    found = _naive_and_switched(gp.get('outline_from'), data, channel_index, result, by_name)
+    if found is not None:
+        naive, switched, parent = found
+        sample = np.zeros(len(data), dtype=int) if sample is None or len(sample) != len(data) \
+            else np.unique(np.asarray(sample), return_inverse=True)[1]
+        cells = np.bincount(sample[parent], minlength=sample.max() + 1)
+        memory = np.bincount(sample[switched], minlength=len(cells))
+        mature = memory >= TRANSITIONAL['memory'] * np.maximum(cells, 1)
+        why = f"no sample has {100 * TRANSITIONAL['memory']:g}% or more switched memory B cells"
+        if mature.any():
+            rows = naive & mature[sample]
+            channels = [channel_index[c] for c in ag_core.gate_channels(gate_def)[:2]]
+            outline = outline_transitional(data[np.ix_(rows, channels)])
+            why = (f"the {int(rows.sum())} naive B cells of samples with memory B cells are too few")
+    outlines = known if outline is None else [{'tissue': EVERY_TISSUE, 'boundary': outline}]
+    return _with_outlines(boundary, concerned, outlines), \
+        '' if outlines else f"straight thresholds instead of the diagonal gate: {why}"
 
 
 # ---------------------------------------------------------------------------
@@ -390,3 +526,34 @@ def give_bright_outline(gate_def: dict, types: dict, channel_map: dict) -> dict:
     gp = {**(gate_def.get('gate_param') or {}), 'outline': BRIGHT,
           'outline_bright': next(a for a, m in carried.items() if m == plain_marker(markers[1]))}
     return {**gate_def, 'gate_param': gp}
+
+
+def give_transitional_outline(gate_defs: list[dict], planned: dict, channel_map: dict) -> list[dict]:
+    """*gate_defs*, where a gate that selects one of TRANSITIONAL_POPULATIONS
+    on its two markers asks for the diagonal gate, if the model gates the
+    naive B cells on IgD and CD27; *planned*: {'gate/pop': cell type}."""
+    from ag_expression import independent_populations
+    by_name = ag_core.gates_by_name(gate_defs)
+
+    def carried(g):
+        return [plain_marker(channel_map.get(ag_core.axis_channel(g, a)) or ag_core.axis_channel(g, a))
+                for a in 'xy']
+
+    def on_markers(g, markers):
+        return g.get('gate_type') == '2dsep' and set(carried(g)) == {plain_marker(m) for m in markers}
+
+    naive = []
+    for key in (k for k, t in planned.items() if t == NAIVE_B):
+        gate, pop = ag_core.split_population_key(key, by_name)
+        g = by_name.get(gate)
+        if g and on_markers(g, NAIVE_MARKERS) and ag_core.population_regions(g).get(pop) == (
+                'x-y+' if carried(g)[0] == plain_marker(NAIVE_MARKERS[0]) else 'x+y-'):
+            naive.append(key)
+    out = []
+    for g in gate_defs:
+        types = [planned.get(ag_core.population_key(g['gate_name'], p)) for p in ag_core.population_regions(g)]
+        markers = next((TRANSITIONAL_POPULATIONS[t] for t in types if t in TRANSITIONAL_POPULATIONS), None)
+        source = independent_populations(naive, g, gate_defs) if markers and on_markers(g, markers) else []
+        out.append({**g, 'gate_param': {**(g.get('gate_param') or {}), 'outline': DIAGONAL,
+                                        'outline_from': {'population': source[0]}}} if source else g)
+    return out

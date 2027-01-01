@@ -998,5 +998,12 @@ def build_gates(plan: list[dict], channel_map: dict, species: str = HUMAN,
                                                   channel_map, types, table)
         if why:
             reason[g['gate_name']] = why
+    defs = ag_outlines.give_transitional_outline(defs, selected, channel_map)
+    straight = {ag_core.population_key(g['gate_name'], p) for g in defs for p in g['populations']
+                if g['gate_type'] == '2dsep' and g['gate_param'].get('outline') != ag_outlines.DIAGONAL}
+    for r in builder.plan:
+        if species == HUMAN and r['cell_type'] in ag_outlines.TRANSITIONAL_POPULATIONS and r['gate'] in straight:
+            builder.note(r, f'straight thresholds; the diagonal gate needs {ag_outlines.NAIVE_B}, '
+                            'gated on IgD and CD27')
     return {'gate_defs': expression.replicate_origin_gates(defs, origin), 'plan': builder.plan,
             'reason': reason}

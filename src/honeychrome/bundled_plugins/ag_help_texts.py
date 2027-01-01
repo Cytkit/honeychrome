@@ -347,6 +347,12 @@ few cells brightest for CD141.</li>
 <li>Plasmablasts and mouse microglia get an elliptical outline when the
 cells form a group of their own, because straight thresholds cut them
 badly.</li>
+<li>Human transitional B cells are cut with a diagonal line on CD24 and CD38
+when Naïve B cell is in the plan too. The line lies at the upper edge of the
+naive B cells of those samples in which at least 2% of the B cells are
+switched memory (IgD-CD27+), and holds for every sample. Train foetal and cord
+blood together with adult blood: without an adult sample, two straight
+thresholds are used and the status of the gate says so.</li>
 <li>A population of one tissue, such as microglia, is gated only in samples
 whose names mention that tissue, or no tissue at all.</li>
 <li>Look through the gates after training as you would look through a

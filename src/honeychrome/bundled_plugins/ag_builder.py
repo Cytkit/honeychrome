@@ -600,6 +600,9 @@ class GatingModelState:
                         part['population'] = ref(*ag_core.split_population_key(
                             part['population'], positions))
                 gp[f'replicate_{axis}'] = unnamed
+            naive = (gp.get('outline_from') or {}).get('population')
+            if naive:
+                gp['outline_from'] = ref(*ag_core.split_population_key(naive, positions))
             own['gate_param'] = gp
             if self.tail_fraction != ag_core.DEFAULT_TAIL_FRACTION \
                     and ag_core.follows_model_tail(g):
@@ -5709,6 +5712,7 @@ class _TrainingWorker(QThread):
         counts = [len(c) for c in chunks]
         del chunks
         tissue = tissue_of_events(per_sample, [v['n_events_used'] for v in per_sample.values()])
+        samples = np.repeat(np.arange(len(counts)), counts)
         widths, skipped, widths_from = {}, [], (None, 1.0)
         if self._auto_transform:
             self.progress.emit("Setting the axis transforms from the viable cells")
@@ -5730,7 +5734,8 @@ class _TrainingWorker(QThread):
         gate_defs = self._gate_defs
         limits = _axis_limits(self._transforms)
         training = {'axis_limits': limits, 'stop_check': self._stopping,
-                    'transforms': self._transforms, 'tail_fraction': self._tail_fraction}
+                    'transforms': self._transforms, 'tail_fraction': self._tail_fraction,
+                    'sample': samples}
         moves = []
         if self._backgating:
             out = ag_backgating.train_with_backgating(
@@ -5751,7 +5756,6 @@ class _TrainingWorker(QThread):
             if len(counts) < 2:
                 untested = "Stability was not checked: it needs at least two training samples."
             else:
-                samples = np.repeat(np.arange(len(counts)), counts)
                 try:
                     rows = ag_training_checks.gate_stability(
                         gate_defs, result, data, index, samples, seed=self._seed,
@@ -6783,7 +6787,8 @@ class _ReviewWorker(QThread):
     at the same number of events, pool them and, given *channels* and
     *transforms* ({channel: Transform}), transform them for display."""
 
-    finished = Signal(bool, str, object)   # ok, message, (unmixed, transformed or None)
+    finished = Signal(bool, str, object)   # ok, message, (unmixed, transformed or None,
+                                           # tissue and sample of each event)
 
     def __init__(self, experiment_dir, sample_keys, snapshot, max_events, channels=None,
                  transforms=None, parent=None):
@@ -6807,7 +6812,8 @@ class _ReviewWorker(QThread):
             if self._channels is not None and self._transforms is not None:
                 data_t = ag_core.transform_columns(raw, self._channels, self._transforms)
             tissue = tissue_of_events(self._keys, [len(c) for c in chunks])
-            self.finished.emit(True, '', (raw, data_t, tissue))
+            sample = np.repeat(np.arange(len(chunks)), [len(c) for c in chunks])
+            self.finished.emit(True, '', (raw, data_t, tissue, sample))
         except Exception as exc:
             log.exception("review sample load failed")
             self.finished.emit(False, str(exc), None)
@@ -7550,6 +7556,7 @@ class ReviewTab(QWidget):
         self._raw = None
         self._data_t = None
         self._tissue = None             # tissue of each loaded event, when samples name any
+        self._sample = None             # sample of each loaded event
         self._loaded_keys = None
         self._loaded_dir = None
         self._wanted_keys = None
@@ -8004,7 +8011,7 @@ class ReviewTab(QWidget):
         if not ok:
             self.lbl_status.setText(f"Could not load the review sample: {message}")
             return
-        raw, data_t, self._tissue = data
+        raw, data_t, self._tissue, self._sample = data
         self._raw = raw
         self._loaded_keys = tuple(keys)
         if data_t is not None and signature is not None \
@@ -8124,7 +8131,7 @@ class ReviewTab(QWidget):
             subset, self._data_t, {c: i for i, c in enumerate(pnn)},
             reference=reference, modes=modes, default_mode=ag_core.MODE_FIXED,
             axis_limits=self._axis_limits(), transforms=self.tf.objects, tissue=self._tissue,
-            tail_fraction=self.state.tail_fraction)
+            tail_fraction=self.state.tail_fraction, sample=self._sample)
         for name in kept:
             self._result.status[name] = previous.status[name]
         self._gated = names
@@ -9359,6 +9366,9 @@ class ReviewTab(QWidget):
             tissue = self._tissue_of(self._mask)
             if algo not in (None, ag_core.ALGORITHM_IMPORTED) and name not in self._fallbacks:
                 boundary = ag_outlines.add_outlines(eff, boundary, parent, index, tissue)
+                if self._result is not None:
+                    boundary, _note = ag_outlines.add_transitional(
+                        eff, boundary, self._data_t, index, self._result, by_name, self._sample)
             masks = ag_core.population_masks(eff, boundary, parent, index, axis_limits=limits,
                                              tissue=tissue)
             for pop, m in masks.items():

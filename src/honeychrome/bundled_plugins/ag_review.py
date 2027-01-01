@@ -2073,11 +2073,9 @@ def rename_populations(gate_defs: list[dict], gate_name: str, renames: dict,
                     src[field] = {renames.get(p, p): v for p, v in src[field].items()}
         if g.get('parent_gate') == gate_name and g.get('parent_popul') in renames:
             g['parent_popul'] = renames[g['parent_popul']]
-        gp = g.get('gate_param') or {}
-        for axis in ('x', 'y'):
-            for src in ag_core.source_parts(gp.get(f'replicate_{axis}')):
-                if src.get('population'):
-                    src['population'] = key(src['population'])
+        for src in ag_core.gate_sources(g.get('gate_param')):
+            if src.get('population'):
+                src['population'] = key(src['population'])
         sp = g.get('stats_parent')
         if isinstance(sp, dict):
             for k, v in list(sp.items()):
@@ -2849,6 +2847,10 @@ def _clear_sources(gate_defs: list[dict], removed: set) -> list[str]:
     known = {g['gate_name'] for g in gate_defs} | set(removed)
     for g in gate_defs:
         gp = g.get('gate_param') or {}
+        naive = (gp.get('outline_from') or {}).get('population')
+        if naive and ag_core.split_population_key(naive, known)[0] in removed:
+            # Without the naive B cells the thresholds of transitional ones hold.
+            del gp['outline'], gp['outline_from']
         for axis in ('x', 'y'):
             src = gp.get(f'replicate_{axis}')
             if not isinstance(src, dict):
@@ -3006,15 +3008,13 @@ def paste_gates(gate_defs: list[dict], clipboard: list[dict], target_gate, targe
             c['parent_gate'] = renamed[c['parent_gate']]
         if c.get('origin_gate') in renamed:
             c['origin_gate'] = renamed[c['origin_gate']]
-        gp = c.get('gate_param') or {}
-        for axis in ('x', 'y'):
-            for src in ag_core.source_parts(gp.get(f'replicate_{axis}')):
-                if src.get('gate') in renamed:
-                    src['gate'] = renamed[src['gate']]
-                elif src.get('population'):
-                    gate, pop = ag_core.split_population_key(src['population'], renamed)
-                    if gate in renamed:
-                        src['population'] = ag_core.population_key(renamed[gate], pop)
+        for src in ag_core.gate_sources(c.get('gate_param')):
+            if src.get('gate') in renamed:
+                src['gate'] = renamed[src['gate']]
+            elif src.get('population'):
+                gate, pop = ag_core.split_population_key(src['population'], renamed)
+                if gate in renamed:
+                    src['population'] = ag_core.population_key(renamed[gate], pop)
         sp = c.get('stats_parent')
         if isinstance(sp, dict):
             for k, v in list(sp.items()):
@@ -3036,15 +3036,13 @@ def rename_references(gate_defs: list[dict], old: str, new: str) -> None:
             g['parent_gate'] = new
         if g.get('origin_gate') == old:
             g['origin_gate'] = new
-        gp = g.get('gate_param') or {}
-        for axis in ('x', 'y'):
-            for src in ag_core.source_parts(gp.get(f'replicate_{axis}')):
-                if src.get('gate') == old:
-                    src['gate'] = new
-                elif src.get('population'):
-                    gate, pop = ag_core.split_population_key(src['population'], {old})
-                    if gate == old:
-                        src['population'] = ag_core.population_key(new, pop)
+        for src in ag_core.gate_sources(g.get('gate_param')):
+            if src.get('gate') == old:
+                src['gate'] = new
+            elif src.get('population'):
+                gate, pop = ag_core.split_population_key(src['population'], {old})
+                if gate == old:
+                    src['population'] = ag_core.population_key(new, pop)
         sp = g.get('stats_parent')
         if isinstance(sp, dict):
             for k, v in list(sp.items()):

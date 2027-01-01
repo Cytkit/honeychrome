@@ -28,6 +28,7 @@ import ag_flowjo  # noqa: E402
 import ag_gating_plan as gating_plan  # noqa: E402
 import ag_outlines  # noqa: E402
 import ag_population_shape as shapes  # noqa: E402
+import ag_review  # noqa: E402
 import ag_training_checks as checks  # noqa: E402
 
 PANEL = {'FSC-A': 'FSC-A', 'FSC-H': 'FSC-H', 'SSC-A': 'SSC-A', 'd1': 'Viability', 'd2': 'CD3',
@@ -340,6 +341,108 @@ def test_outlines_survive_a_model_file_and_reach_an_export(tmp_path):
     pytest.importorskip('flowkit')
     strategy = ag.model_to_gating_strategy(BRIGHT[:1], out.boundaries, {})
     assert len(strategy.get_gate('bright/both').vertices) > 30
+
+
+def _maturing_cells(adults=3, foetal=2, seed=1):
+    """CD24, CD38, CD27 and IgD of B cells: the first two fall together as the cells mature."""
+    r = np.random.default_rng(seed)
+
+    def blob(n, x, y):
+        return np.column_stack([r.normal(x, .04, n), r.normal(y, .04, n)])
+
+    def along(n, start, sd):
+        s = r.normal(start, sd, n)
+        return np.column_stack([.35 + .6 * s + r.normal(0, .03, n), .3 + .8 * s + r.normal(0, .03, n)])
+
+    parts, sample, kind = [], [], []
+    for i, (naive, early, memory) in enumerate([(1500, 40, 600)] * adults + [(300, 1500, 5)] * foetal):
+        parts.append(np.vstack([np.hstack([along(naive, 0, .08), blob(naive, .2, .7)]),
+                                np.hstack([along(early, .5, .06), blob(early, .2, .7)]),
+                                np.hstack([blob(memory, .5, .25), blob(memory, .65, .2)])]))
+        kind += ['naive'] * naive + ['early'] * early + ['memory'] * memory
+        sample += [f'{"adult" if i < adults else "foetal"}{i}'] * (naive + early + memory)
+    return np.vstack(parts), np.array(sample), np.array(kind)
+
+
+def _diagonal(**params):
+    return [_gate('early', 'CD24', 'blend', y='CD38', gtype='2dsep', populations={'early': 'x+y+'},
+                  outline='diagonal', outline_from={'population': 'naive/naive'}, **params),
+            _gate('naive', 'CD27', 'blend', y='IgD', gtype='2dsep', populations={'naive': 'x-y+'})]
+
+
+MATURING = {'CD24': 0, 'CD38': 1, 'CD27': 2, 'IgD': 3}
+
+
+def test_transitional_b_cells_get_a_diagonal_gate_from_the_adult_samples():
+    data, sample, kind = _maturing_cells()
+    out = ag.run_gating(_diagonal(), data, MATURING, sample=sample)
+    outline, = out.boundaries['early']['early']['outlines']
+    inside = out.masks['early']['early']
+    assert outline['tissue'] == ag_outlines.EVERY_TISSUE
+    assert inside[kind == 'early'].mean() > .95
+    assert inside[kind == 'naive'].mean() < .03 and inside[kind == 'memory'].mean() < .01
+    adults = np.char.startswith(sample, 'adult')
+    alone = ag.run_gating(_diagonal(), data[adults], MATURING, sample=sample[adults])
+    assert np.abs(np.subtract(alone.boundaries['early']['early']['outlines'][0]['boundary'],
+                              outline['boundary'])).max() < .03
+    # A cord blood sample keeps the trained gate.
+    cord = ag.run_gating(_diagonal(), data[sample == 'foetal3'], MATURING, reference=out.boundaries,
+                         default_mode=ag.MODE_RECALCULATE)
+    assert cord.boundaries['early']['early']['outlines'] == [outline]
+    assert 'diagonal' not in cord.status['early']['message']
+
+
+def test_thresholds_hold_without_mature_samples_or_when_set_by_hand():
+    data, sample, _kind = _maturing_cells(adults=0)
+    out = ag.run_gating(_diagonal(), data, MATURING, sample=sample)
+    entry = out.boundaries['early']['early']
+    assert not entry.get('outlines')
+    assert 'no sample has 2% or more switched memory B cells' in out.status['early']['message']
+    assert np.array_equal(out.masks['early']['early'],
+                          (data[:, 0] >= entry['threshold_x']) & (data[:, 1] >= entry['threshold_y']))
+    data, sample, _kind = _maturing_cells(1, 0)
+    assert 'not gated' in ag.run_gating(_diagonal()[:1], data, MATURING).status['early']['message']
+    hand = ag.run_gating(_diagonal(fixed_threshold_x=.5, fixed_threshold_y=.5), data, MATURING)
+    assert not hand.boundaries['early']['early'].get('outlines')
+    assert ag_outlines.outline_transitional(data[:150, :2]) is None
+
+
+def test_the_diagonal_cut_does_not_tilt_for_a_round_cloud():
+    r = np.random.default_rng(4)
+    for _ in range(5):
+        (ax, ay), *_rest, (bx, by), _end = ag_outlines.outline_transitional(r.normal((.35, .3), .05, (1500, 2)))
+        assert (ay - by) / (bx - ax) == pytest.approx(1, abs=.25)
+
+
+def test_backgating_draws_the_diagonal_gate_last():
+    data, sample, _kind = _maturing_cells()
+    out = backgating.train_with_backgating(_diagonal(), data, MATURING, sample=sample)
+    assert out['result'].boundaries['early']['early']['outlines']
+    assert out['gate_defs'][0]['gate_param']['outline'] == 'diagonal'
+
+
+def test_the_diagonal_gate_follows_the_gate_of_the_naive_cells():
+    gates = _diagonal()
+    assert ag.gate_dependencies(gates[0]) == {'naive'}
+    ag_review.rename_references(gates, 'naive', 'resting')
+    assert gates[0]['gate_param']['outline_from'] == {'population': 'resting/naive'}
+    left, _removed, broken = ag_review.delete_gates(_diagonal(), ['naive'])
+    assert broken == [] and 'outline' not in left[0]['gate_param']
+
+
+def test_a_plan_asks_for_the_diagonal_gate_where_naive_b_cells_are_gated():
+    panel = {**PANEL, 'd12': 'IgD', 'd13': 'CD24'}
+
+    def build(*names):
+        built = gating_plan.build_gates(gating_plan.plan_populations(['B cell', *names], panel), panel)
+        return ([g for g in built['gate_defs'] if g['gate_param'].get('outline') == 'diagonal'],
+                ' '.join(r['note'] for r in built['plan']))
+
+    (gate,), notes = build('Na\u00efve B cell', 'Transitional B cell')
+    assert gate['gate_param']['outline_from']['population'].endswith('/Na\u00efve B cell')
+    assert 'straight' not in notes
+    asked, notes = build('Transitional B cell')
+    assert not asked and 'straight thresholds; the diagonal gate needs' in notes
 
 
 # -- backgating ---------------------------------------------------------------------------

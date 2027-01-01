@@ -79,7 +79,7 @@ def gated_widths(events, sizes, channels, transforms: dict, gate_defs: list[dict
         limits = {ch: tuple(map(float, transforms[ch].limits[:2])) for ch in used
                   if ch in transforms and getattr(transforms[ch], 'limits', None) is not None}
         return ag_core.train_boundaries(gates, columns, {ch: i for i, ch in enumerate(used)}, done=done,
-                                        axis_limits=limits, transforms=transforms, tissue=tissue,
+                                        axis_limits=limits, transforms=transforms, tissue=tissue, sample=sample,
                                         stop_check=stop_check, tail_fraction=tail_fraction)
 
     anchor = ag_core.anchor_population(_without_anchor_flags(gate_defs), viability)

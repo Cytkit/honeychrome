@@ -749,11 +749,20 @@ def source_parts(src: dict | None) -> list[dict]:
     return [p for p in parts if isinstance(p, dict)]
 
 
+def gate_sources(gate_param: dict | None) -> list[dict]:
+    """Every part of the settings of a gate that names another 'gate' or
+    'population': its replicate sources (source_parts), and the naive cells
+    that the gate of transitional B cells is calculated on (ag_outlines)."""
+    gp = gate_param or {}
+    return [part for key in ('replicate_x', 'replicate_y', 'outline_from') for part in source_parts(gp.get(key))]
+
+
 def gate_dependencies(gate_def: dict, gates=None) -> set:
     """Names of the gates that must be calculated before *gate_def*: its
     parent, a replicate gate's origin, and the gates or reference
-    populations its replicated thresholds come from. *gates*: the model's
-    gate names, for reading population keys (see split_population_key)."""
+    populations its replicated thresholds and its diagonal outline
+    (ag_outlines) come from. *gates*: the model's gate names, for reading
+    population keys (see split_population_key)."""
     deps = {d for d in (gate_def.get('parent_gate'), gate_def.get('origin_gate')) if d}
     for src in replicate_sources(gate_def).values():
         for part in source_parts(src):
@@ -761,6 +770,9 @@ def gate_dependencies(gate_def: dict, gates=None) -> set:
                 deps.add(part['gate'])
             elif part.get('population'):
                 deps.add(split_population_key(part['population'], gates)[0])
+    for part in source_parts((gate_def.get('gate_param') or {}).get('outline_from')):
+        if part.get('population'):
+            deps.add(split_population_key(part['population'], gates)[0])
     return deps
 
 
@@ -980,13 +992,11 @@ def replace_name_slashes(gate_defs: list[dict], trained: dict | None = None,
             g['parent_popul'] = safe_name(g.get('parent_popul') or 'root')
         if g.get('origin_gate'):
             g['origin_gate'] = safe_name(g['origin_gate'])
-        gp = g.get('gate_param') or {}
-        for axis in ('x', 'y'):
-            for rsrc in source_parts(gp.get(f'replicate_{axis}')):
-                if rsrc.get('gate'):
-                    rsrc['gate'] = safe_name(rsrc['gate'])
-                if rsrc.get('population'):
-                    rsrc['population'] = ref(rsrc['population'])
+        for rsrc in gate_sources(g.get('gate_param')):
+            if rsrc.get('gate'):
+                rsrc['gate'] = safe_name(rsrc['gate'])
+            if rsrc.get('population'):
+                rsrc['population'] = ref(rsrc['population'])
         sp = g.get('stats_parent')
         if isinstance(sp, dict):
             for k in list(sp):
@@ -4119,7 +4129,7 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                axis_limits: dict | None = None,
                stop_check=None, keep_partial: bool = False,
                transforms: dict | None = None, borrow_below: int = 0,
-               tissue=None, tail_fraction: float | None = None) -> GatingResult:
+               tissue=None, tail_fraction: float | None = None, sample=None) -> GatingResult:
     """Run a gate hierarchy on one transformed event array.
 
     Without *reference* every gate is calculated from the data (training).
@@ -4146,16 +4156,19 @@ def run_gating(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
     own (the model's tail strictness); by default DEFAULT_TAIL_FRACTION. The
     status of a calculated gate lists the axes whose thresholds depend on it
     in ``tail_axes``.
+    *sample* names the sample of each event, when they are of several: the
+    gate of transitional B cells is calculated on those with memory B cells
+    (ag_outlines.add_transitional).
     """
     with model_tail_fraction(tail_fraction):
         return _run_gating(gate_defs, data, channel_index, reference, modes, default_mode,
                            drift_limit, drift_action, axis_limits, stop_check, keep_partial,
-                           transforms, borrow_below, tissue)
+                           transforms, borrow_below, tissue, sample)
 
 
 def _run_gating(gate_defs, data, channel_index, reference, modes, default_mode, drift_limit,
                 drift_action, axis_limits, stop_check, keep_partial, transforms, borrow_below,
-                tissue) -> GatingResult:
+                tissue, sample) -> GatingResult:
     """run_gating with the tail fraction in use (model_tail_fraction)."""
     import ag_outlines
     data = np.asarray(data)
@@ -4231,7 +4244,9 @@ def _run_gating(gate_defs, data, channel_index, reference, modes, default_mode, 
                                               trained=result.boundaries, by_name=by_name)
                     boundary = ag_outlines.add_outlines(eff, boundary, parent_data, channel_index,
                                                         parent_tissue, ref)
-                    notes.extend(calc.notes)
+                    boundary, straight = ag_outlines.add_transitional(
+                        eff, boundary, data, channel_index, result, by_name, sample, ref)
+                    notes.extend([*calc.notes, *([straight] if straight else [])])
                     if notes:
                         log_notes(name, notes)
                         status['message'] = '; '.join(notes)
@@ -4297,7 +4312,7 @@ def _run_gating(gate_defs, data, channel_index, reference, modes, default_mode, 
 def train_boundaries(gate_defs: list[dict], data: np.ndarray, channel_index: dict,
                      axis_limits: dict | None = None, done: dict | None = None,
                      stop_check=None, transforms: dict | None = None,
-                     tissue=None, tail_fraction: float | None = None) -> GatingResult:
+                     tissue=None, tail_fraction: float | None = None, sample=None) -> GatingResult:
     """Calculate every gate from pooled training data (see run_gating).
 
     done       : {gate: boundary} already trained (a paused training run);
@@ -4310,12 +4325,14 @@ def train_boundaries(gate_defs: list[dict], data: np.ndarray, channel_index: dic
     if not done:
         return run_gating(gate_defs, data, channel_index, reference=None,
                           axis_limits=axis_limits, stop_check=stop_check, keep_partial=True,
-                          transforms=transforms, tissue=tissue, tail_fraction=tail_fraction)
+                          transforms=transforms, tissue=tissue, tail_fraction=tail_fraction,
+                          sample=sample)
     modes = {g['gate_name']: (MODE_FIXED if g['gate_name'] in done else MODE_RECALCULATE)
              for g in gate_defs}
     result = run_gating(gate_defs, data, channel_index, reference=dict(done), modes=modes,
                         axis_limits=axis_limits, stop_check=stop_check, keep_partial=True,
-                        transforms=transforms, tissue=tissue, tail_fraction=tail_fraction)
+                        transforms=transforms, tissue=tissue, tail_fraction=tail_fraction,
+                        sample=sample)
     for status in result.status.values():
         if status.get('source') in ('recalculated', 'fixed'):
             status['source'] = 'trained'
