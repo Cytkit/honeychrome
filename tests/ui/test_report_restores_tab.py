@@ -1,9 +1,13 @@
-"""Exporting a report returns the app to the tab it was started from."""
+"""Exporting a report returns the app to the tab it was started from, and a tab
+change while it runs does not disturb it."""
 import sys
 from types import SimpleNamespace
 
+import docx
+import numpy as np
 import pyqtgraph as pg
 import pytest
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from honeychrome import settings
@@ -67,3 +71,53 @@ def test_a_report_that_fails_also_returns_to_the_tab(controller, monkeypatch):
     assert controller.data_for_cytometry_plots is controller.data_for_cytometry_plots_unmixed
     assert (pg.getConfigOption('background'), pg.getConfigOption('foreground')) == colours
     assert QApplication.overrideCursor() is None
+
+
+@pytest.fixture
+def controller_with_events(qtbot, tmp_path, monkeypatch):
+    """A raw sample with its plots and gate statistics, open on the Raw Data tab."""
+    for section in ('raw', 'unmixed', 'process'):
+        monkeypatch.setattr(settings, f'report_include_{section}_retrieved', section == 'raw')
+    controller = Controller()
+    controller.new_experiment(tmp_path / 'exp')
+    controller.current_sample = SimpleNamespace(event_count=260, get_metadata=dict)
+    controller.current_sample_path = 'Raw/sample.fcs'
+    n_channels = len(controller.data_for_cytometry_plots_raw['pnn'])
+    controller.raw_event_data = np.random.default_rng(0).uniform(100, 200000, (260, n_channels))
+    controller.set_mode('Raw Data')
+    controller.calculate_lookup_tables()
+    controller.initialise_data_for_cytometry_plots(force_recalc_histograms=True)
+    return controller
+
+
+@pytest.mark.parametrize('calculated', [True, False], ids=['plots ready', 'plots not calculated yet'])
+def test_changing_to_a_plugin_tab_during_a_report_leaves_the_report_complete(controller_with_events, calculated):
+    controller = controller_with_events
+    raw = controller.data_for_cytometry_plots_raw
+    gates = list(raw['statistics'])
+    assert raw['plots'] and gates
+    if not calculated:
+        controller.clear_data_for_cytometry_plots()
+    bus = EventBus()
+    modes = []
+
+    def change_tab():
+        controller.set_mode('Honeycluster')
+        modes.append(controller.current_mode)
+
+    def on_status(message):
+        if message == 'ReportGenerator: adding Raw Data':
+            QTimer.singleShot(0, change_tab)
+
+    bus.statusMessage.connect(on_status)
+    bus.statusMessage.connect(lambda message: modes.append('plot') if 'adding plot' in message else None)
+    ReportGenerator(bus, controller).export()
+
+    # the tab changed before the first plot was drawn
+    assert modes == ['Honeycluster'] + ['plot'] * len(raw['plots'])
+    report = docx.Document(controller.experiment_dir / 'Reports' / 'sample.docx')
+    assert len(report.inline_shapes) == len(raw['plots'])
+    assert [row.cells[0].text for row in report.tables[0].rows[1:]] == gates
+    assert controller.current_mode == 'raw'
+    assert controller.data_for_cytometry_plots is raw
+
