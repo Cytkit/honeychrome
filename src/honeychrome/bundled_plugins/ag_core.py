@@ -747,12 +747,14 @@ def _viability_lookup(channels: tuple) -> tuple:
     return out
 
 
-def anchor_population(gate_defs: list[dict]) -> str | None:
+def anchor_population(gate_defs: list[dict], viability=()) -> str | None:
     """'gate/pop' key of the anchor population: the one marked with
     ANCHOR_FLAG; else the viable population of the deepest gate using a
     viability dye channel (its population on the dye's negative side, or
     its only population); else the deepest singlets population; else the
-    population labelled 'Cells'. None when there is none of these."""
+    population labelled 'Cells'. None when there is none of these.
+    *viability* names channels labelled as a viability stain whose dye is
+    not known as one."""
     for g in gate_defs:
         for pop, meta in (g.get('populations') or {}).items():
             if (meta or {}).get(ANCHOR_FLAG):
@@ -766,7 +768,7 @@ def anchor_population(gate_defs: list[dict]) -> str | None:
     used = set()
     for g in gate_defs:
         used |= set(referenced_channels(g))
-    viability = viability_channels(used)
+    viability = viability_channels(used) | (used & set(viability))
 
     def deepest(gates):
         return max(gates, key=lambda g: depth.get(g['gate_name'], 0)) if gates else None

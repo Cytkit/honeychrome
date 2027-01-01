@@ -194,7 +194,8 @@ peaks.</p>
 
 <h4>What to do here</h4>
 <ol>
-<li>Pick a <b>population</b> (Singlets or Cells to start with).</li>
+<li>Pick a <b>population</b> (viable cells to start with, else Singlets or
+Cells).</li>
 <li>Select a channel on the right to see its histogram and biplots.</li>
 <li>If the negative population looks wrong, drag the lower half of the axis
 to change its width (W), or use <b>Auto-transform</b> for every
@@ -222,7 +223,8 @@ does.</li>
 <li>The upper half of an axis changes the displayed range. Axes dragged on
 the Import/Setup and Hierarchy plots change the same scales.</li>
 <li><b>Auto-transform</b> sets W for every logicle channel from the events
-shown (Parks, Roederer and Moore 2006). W is set by how far the negative
+shown (Parks, Roederer and Moore 2006). Keep a gated population selected:
+debris and dead cells spread far below zero and make W too wide. W is set by how far the negative
 events spread below zero, measured in each sample separately (the 5th
 percentile of its negative events) and then taking the median over the
 samples. A sample only counts when at least 1% of its events are below
@@ -298,7 +300,9 @@ brighter part of the positive cells and dim the part below that.</li>
 workspace. Its drawn gates are left out, which helps when they were drawn
 for other samples or another instrument.</li>
 <li>The first training also runs <b>Auto-transform</b> on the training
-events, for every axis still at the default width. Without it the negative
+events, for every axis still at the default width. It calculates the scatter
+gates first, sets the viability axis from the cells they leave, and sets every
+other axis from the viable cells. Without it the negative
 cells of a dim marker can be squeezed together or split in two, and thresholds
 end up in the wrong place. Axes you have set yourself stay as they are.</li>
 <li>How each threshold is found depends on what is expected of the marker. A

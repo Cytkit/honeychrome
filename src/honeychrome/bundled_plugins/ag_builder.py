@@ -84,6 +84,7 @@ import ag_landmarks  # noqa: E402
 import ag_outlines  # noqa: E402
 import ag_results  # noqa: E402
 import ag_review  # noqa: E402
+import ag_scaling  # noqa: E402
 import ag_training_checks  # noqa: E402
 from ag_core import (  # noqa: E402
     ALGORITHMS_BY_GATE_TYPE,
@@ -94,7 +95,9 @@ from ag_core import (  # noqa: E402
 )
 import ag_help_texts  # noqa: E402
 from ag_marker_panel import MarkerGatesPanel  # noqa: E402
-from ag_cell_types import STACKED_SEPARATOR, stacked_labels, tissue_of_events, tissue_of_sample  # noqa: E402
+from ag_cell_types import (  # noqa: E402
+    STACKED_SEPARATOR, VIABILITY, stacked_labels, stained_channels, tissue_of_events, tissue_of_sample,
+)
 import transforms_panel as tp  # noqa: E402
 from ag_widgets import (  # noqa: E402
     DecadeSpinBox,
@@ -5580,6 +5583,13 @@ def _take_transforms(new: dict, transforms: dict, gate_defs: list, boundaries: d
                                         ag_core.transform_params(transforms[ch]), points_per_edge=16)
 
 
+def _viability_channels(controller) -> list:
+    """Channels labelled as the viability stain in the experiment."""
+    antigens = {**{ch: '' for ch in _experiment_channels(controller)}, **_antigen_map(controller)}
+    channel = stained_channels({ch: antigen or ch for ch, antigen in antigens.items()}).get(VIABILITY)
+    return [channel] if channel else []
+
+
 class _TrainingWorker(QThread):
     """Load training samples, pool them and calculate every gate.
 
@@ -5604,9 +5614,12 @@ class _TrainingWorker(QThread):
     the tail strictness (ag_core.run_gating).
 
     With *auto_transform*, the logicle channels still at the default width
-    first get the width that suits the training events
-    (transforms_panel.auto_width_changes). payload['widths'] holds their new
-    parameters and payload['widths_skipped'] the channels left as they were.
+    first get the width that suits the viable cells of the training events
+    (ag_scaling.gated_widths, transforms_panel.auto_width_changes).
+    payload['widths'] holds their new parameters, payload['widths_skipped']
+    the channels left as they were and payload['widths_from'] the population
+    used and its share of the events. *viability* names the channels labelled
+    as a viability stain.
     """
 
     progress = Signal(str)
@@ -5615,9 +5628,10 @@ class _TrainingWorker(QThread):
     def __init__(self, experiment_dir, sample_keys, snapshot, gate_defs, channels,
                  transforms, events_per_sample: int, display_cap: int, seed: int,
                  done: dict | None = None, backgating: bool = False, stability: bool = False,
-                 tail_fraction: float | None = None, auto_transform: bool = False, parent=None):
+                 tail_fraction: float | None = None, auto_transform: bool = False, viability=(), parent=None):
         super().__init__(parent)
         self._auto_transform = auto_transform
+        self._viability = tuple(viability)
         self._tail_fraction = tail_fraction
         self._done = dict(done or {})
         self._backgating = backgating
@@ -5684,18 +5698,25 @@ class _TrainingWorker(QThread):
         pooled = np.concatenate(chunks, axis=0)
         counts = [len(c) for c in chunks]
         del chunks
-        widths, skipped = {}, []
+        tissue = tissue_of_events(per_sample, [v['n_events_used'] for v in per_sample.values()])
+        widths, skipped, widths_from = {}, [], (None, 1.0)
         if self._auto_transform:
-            self.progress.emit("Setting the axis transforms from the training events")
-            widths, skipped = tp.auto_width_changes(
-                pooled, {k: v['n_events_used'] for k, v in per_sample.items()},
-                self._channels, self._transforms)
-            _take_transforms(widths, self._transforms, self._gate_defs, {})
+            self.progress.emit("Setting the axis transforms from the viable cells")
+
+            def fit(events, sizes, channels):
+                found, without = tp.auto_width_changes(events, dict(enumerate(sizes)), channels, self._transforms)
+                _take_transforms(found, self._transforms, self._gate_defs, {})
+                widths.update(found)
+                skipped.extend(without)
+
+            widths_from = ag_scaling.gated_widths(
+                pooled, counts, self._channels, self._transforms, self._gate_defs, fit,
+                viability=self._viability, tissue=tissue, stop_check=self._stopping,
+                tail_fraction=self._tail_fraction)
         n_left = len(self._gate_defs) - len(self._done)
         self.progress.emit(f"Calculating {n_left} gate(s) on {len(pooled):,} pooled events …")
         data = ag_core.transform_columns(pooled, self._channels, self._transforms)
         index = {ch: i for i, ch in enumerate(self._channels)}
-        tissue = tissue_of_events(per_sample, [v['n_events_used'] for v in per_sample.values()])
         gate_defs = self._gate_defs
         limits = _axis_limits(self._transforms)
         training = {'axis_limits': limits, 'stop_check': self._stopping,
@@ -5759,6 +5780,7 @@ class _TrainingWorker(QThread):
             'untested': untested,
             'widths': widths,
             'widths_skipped': skipped,
+            'widths_from': widths_from,
         }
 
 
@@ -6583,7 +6605,8 @@ class TrainTab(QWidget):
             display_cap=display_cap, seed=TRAINING_SEED, done=done,
             backgating=self.state.backgating, stability=self.state.check_stability,
             tail_fraction=self.state.tail_fraction,
-            auto_transform=self.state.auto_transform and not done, parent=self,
+            auto_transform=self.state.auto_transform and not done,
+            viability=_viability_channels(self.controller), parent=self,
         )
         self._worker.progress.connect(self._on_worker_progress)
         self._worker.finished.connect(lambda *_: token.release())
@@ -6626,7 +6649,10 @@ class TrainTab(QWidget):
     def _widths_text(payload: dict) -> str:
         """Which axes were auto-transformed, in short."""
         widths, skipped = payload.get('widths') or {}, payload.get('widths_skipped') or []
-        text = f"\n\nAuto-transform set {len(widths)} axes from these events (Transforms page)." \
+        population, share = payload.get('widths_from') or (None, 1.0)
+        source = f"{population} ({share:.0%} of these events)" if population else \
+            "all of these events, because they could not be gated on scatter and viability first"
+        text = f"\n\nAuto-transform set {len(widths)} axes from {source} (Transforms page)." \
             if widths else ''
         if skipped:
             text += ("\n\nPlease check these axes on the Transforms page. They have too few cells "

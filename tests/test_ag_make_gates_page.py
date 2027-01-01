@@ -348,6 +348,58 @@ def test_training_sets_the_widths_nobody_has_set(worker):
     assert 1500 < raw < 6000
 
 
+def test_dead_cells_do_not_set_the_widths(monkeypatch):
+    """Dead cells and debris throw a marker far below zero; the widths come from
+    the viable cells, and the viability axis from the cells before that gate."""
+    channels = ['FSC-A', 'SSC-A', 'L-D', 'CD4']
+
+    def load(_dir, key, _snap, **_):
+        r = np.random.default_rng(int(key))
+        live, dead, debris = 6000, 1500, 1500
+        x = np.vstack([
+            np.column_stack([r.normal(120e3, 12e3, live), r.normal(60e3, 8e3, live), r.normal(0, 400, live),
+                             np.where(r.random(live) < .3, r.normal(3e4, 5e3, live), r.normal(0, 500, live))]),
+            np.column_stack([r.normal(110e3, 15e3, dead), r.normal(65e3, 9e3, dead), r.normal(1e5, 2e4, dead),
+                             r.normal(-6e4, 1e4, dead)]),
+            np.column_stack([r.normal(12e3, 4e3, debris), r.normal(9e3, 3e3, debris), r.normal(0, 400, debris),
+                             r.normal(-3e4, 1e4, debris)])]).astype(np.float32)
+        return {'unmixed': x, 'n_events_file': len(x), 'n_events_kept': len(x), 'af_profiles': []}
+
+    monkeypatch.setattr(ag_builder, 'load_unmixed', load)
+
+    def gate(name, kind, x, y, parent, pop, region, algorithm):
+        return {'gate_name': name, 'gate_type': kind, 'gate_marker_x': x, 'gate_marker_y': y,
+                'parent_gate': parent, 'parent_popul': parent or 'root', 'algorithm': algorithm, 'gate_param': {},
+                'populations': {pop: {'label': pop, 'region': region}}, 'stats_parent': {}, 'origin_gate': None}
+
+    gates = [gate('Cells', 'free', 'FSC-A', 'SSC-A', None, 'Cells', 'inside', 'cells'),
+             gate('Viable cells', '1dsep', 'L-D', None, 'Cells', 'Viable cells', 'below', 'mixture'),
+             gate('CD4', '1dsep', 'CD4', None, 'Viable cells', 'CD4', 'above', 'mixture')]
+    gates[2]['populations']['CD4']['anchor'] = True
+
+    def scatter():
+        from honeychrome.controller_components.transform import Transform
+        tr = Transform(scale_t=262144)
+        tr.set_transform(id=0, limits=[0., 1.])
+        return tr
+
+    def widths(chosen):
+        transforms = {'FSC-A': scatter(), 'SSC-A': scatter(), 'L-D': _transform(.5), 'CD4': _transform(.5)}
+        w = ag_builder._TrainingWorker('', ['1', '2'], None, chosen, channels, transforms, 0, 0, 1,
+                                       auto_transform=True, viability=['L-D'])
+        out = w._execute()
+        return {ch: p['logicle_w'] for ch, p in out['widths'].items()}, out['widths_from'], out
+
+    gated, (population, share), out = widths(gates)
+    assert population == 'Viable cells' and .55 < share < .75
+    from honeychrome.controller_components.auto_transform import parks_moore_w
+    clean = np.random.default_rng(0).normal(0, 500, 20000)
+    assert abs(gated['CD4'] - parks_moore_w([clean], 4194304, 4.5)) < .06
+    ungated, source, _ = widths(gates[2:])
+    assert source[0] is None and ungated['CD4'] > gated['CD4'] + .7
+    assert 'Viable cells (6' in ag_builder.TrainTab._widths_text(out)
+
+
 def test_the_model_takes_the_widths_of_its_first_training(page, worker):
     page._on_marker_gates_requested([{'gate_name': 'g'}], [], True, 'human')
     assert page.state.auto_transform
