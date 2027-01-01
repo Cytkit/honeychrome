@@ -61,6 +61,11 @@ HIGH_MARGIN = 2.0
 HIGH_POSITIVE = 5.0         # percent: fewest positive cells of the parent for rule 1
 LYMPHOCYTES = ('T cell', 'B cell', 'NK')
 STEADIER = {'MAIT': 'CD4 Tconv'}
+# Activation markers take their thresholds from these cells (naive_threshold),
+# but not the markers that naive T cells carry.
+NAIVE = {'CD4': ('Na\u00efve CD4 Tconv',), 'CD8': ('Na\u00efve CD8', 'Na\u00efve CD8 Tconv')}
+ON_NAIVE = ('CD2', 'CD3', 'TCRab', 'TCRbeta', 'CD5', 'CD6', 'CD7', 'CD27', 'CD28', 'CD31', 'CD45',
+            'CD45RA', 'CD45RB', 'CD62L', 'CD90', 'CD90.2', 'CD127', 'CCR7', 'Bcl-2', 'LEF1', 'TCF1')
 
 # Markers with a rule of their own, by the population that is split:
 #   marker     the marker whose threshold it sets
@@ -77,6 +82,9 @@ STEADIER = {'MAIT': 'CD4 Tconv'}
 #   lower_on   the first of these markers that is stained is shown beside the
 #              marker, and its positive cells get a lower threshold where they
 #              are dimmer
+#   pass_down  the gates below the same CD4 or CD8 T cells copy both thresholds
+#              of the gate instead of calculating their own
+#              (pass_down_thresholds)
 # CD45 divides the viable cells by a mixture: debris, erythrocytes and tissue
 # cells can outnumber the leukocytes. Without a viability gate above it, it is
 # cut at the edge of the negative events, so that cells with little CD45
@@ -103,6 +111,15 @@ STEADIER = {'MAIT': 'CD4 Tconv'}
 # dendritic cells, whose plasmacytoid ones are a clear CD123+ group. Most
 # conventional DCs carry some CD141, and cDC1 are the few bright ones. 'bright'
 # puts the threshold at the dip below such a group (ag_population_shape).
+# CD44 of the mouse rises gradually on CD4 T cells, and the naive cells alone
+# have two levels in some stains, so neither all T cells nor a mixture show
+# where the memory cells begin. It does show on the CD62L+ cells, nearly all
+# naive in the lymphoid organs of young mice and in two groups where central
+# memory is common (ag_core.threshold_naive). In tissues hardly any T cell
+# carries CD62L, and a mixture would divide the negative ones, so CD62L is cut
+# by the blend. CD4 and CD8 T cells each have thresholds of their own;
+# regulatory T cells, which are less clearly divided, and other gates below
+# them copy these.
 MARKER_RULES = (
     {'marker': 'CD45', 'on': ('Leukocyte',), 'algorithm': 'mixture', 'cut': 'separate',
      'within': {'CD11b': '+', 'CD64': '+', 'F4/80': '+'}, 'outline': {'CD11b': 'ellipse'}},
@@ -123,6 +140,13 @@ MARKER_RULES = (
      'within': {'CD45RA': '-', 'CD45RO': '+'}},
     {'marker': 'CD45RA', 'on': ('CD8', 'CD8 Tconv'), 'algorithm': 'mixture', 'components': 3,
      'cut': 'lower'},
+    {'marker': 'CD44', 'on': ('CD4', 'CD4 Tconv', 'CD8', 'CD8 Tconv'), 'species': MOUSE,
+     'algorithm': 'mixture', 'cut': 'naive', 'within': {'CD62L': '+', 'CCR7': '+'},
+     'pass_down': True},
+    {'marker': 'CD62L', 'on': ('CD4', 'CD4 Tconv'), 'species': MOUSE, 'algorithm': 'blend',
+     'beside': 'CD44'},
+    {'marker': 'CD62L', 'on': ('CD8', 'CD8 Tconv'), 'species': MOUSE, 'algorithm': 'blend',
+     'beside': 'CD44', 'source': 'T cell'},
     {'marker': 'CD15', 'on': ('Non-T non-B',), 'species': HUMAN, 'algorithm': 'mixture'},
     {'marker': 'CD66b', 'on': ('Non-T non-B',), 'species': HUMAN, 'algorithm': 'mixture'},
     {'marker': 'CD123', 'on': ('Non-T non-B', 'Non-granulocyte', 'DC'), 'algorithm': 'kde_min'},
@@ -170,10 +194,14 @@ SPLIT_RULES = (
     ('CD3', 'CD27', 'B cell', 'mixture', None, False, False),
     ('CD123', 'CD45', None, 'blend', None, True, False),
 )
+# Markers that exclude each other by degrees: T cells lose CD62L as they gain
+# CD44. Both thresholds follow the gap between the populations
+# (slope_negatives 'gap'), because few cells are negative for both.
+GAP_PAIRS = (('CD44', 'CD62L'),)
 # Thresholds that stay straight against another marker because the cells
 # positive for that one carry less of the marker itself.
-STRAIGHT_PAIRS = (('IgD', 'CD27'), ('CD38', 'CD24'), ('CD24', 'CD38'), ('CD21', 'CD27'),
-                  ('CD27', 'CD21'))
+STRAIGHT_PAIRS = (('IgD', 'CD27'), ('CD38', 'CD24'), ('CD24', 'CD38'),
+                  ('CD21', 'CD27'), ('CD27', 'CD21'))
 
 # Markers that say where a cell comes from, not what it is: the genotype in a
 # chimera or transfer (CD45.1, CD45.2), and CD45 antibody injected shortly
@@ -589,6 +617,7 @@ def recommend_algorithm(gate_def: dict, gate_defs: list[dict], channel_map: dict
     types = population_cell_types(others + [gate_def], cell_types, table, species)
     out, reason = recommend_for_types(gate_def, gate_defs, channel_map, types, table)
     out, reason = threshold_from_steadier(out, reason, gate_defs, channel_map, types, table)
+    out, reason = naive_threshold(out, reason, gate_defs, channel_map, types, table)
     return apply_origin_rules(out, origin_channels(stained_channels(channel_map)), reason)
 
 
@@ -661,6 +690,143 @@ def apply_marker_rules(gate_def: dict, line: list, channel_map: dict, reason: di
     return out, reason
 
 
+def t_cell_lineage(gate_def: dict, gate_defs: list[dict], types: dict) -> str | None:
+    """'CD4' or 'CD8' for a threshold gate below one of these T cells."""
+    if not is_threshold_gate(gate_def):
+        return None
+    above = {re.sub(' Tconv$', '', t) for _k, t in parent_line(gate_def, gate_defs, types) if t}
+    found = above & {'CD4', 'CD8'}
+    return found.pop() if len(found) == 1 else None
+
+
+def _share_naive_tail(gate_def: dict) -> None:
+    """Keep the thresholds taken from naive T cells (naive_threshold) the same
+    for all subsets, in place: a tail fraction of the gate's own
+    (TAIL_FRACTIONS) goes to the source's 'otherwise' ('tail'), for samples
+    with too few naive cells."""
+    gp = gate_def['gate_param']
+    for axis in ag_core.threshold_axes(gate_def):
+        src = gp.get(f'replicate_{axis}')
+        s = _suffix(gate_def, axis)
+        own = ag_core.own_tail_fraction(gp, s)
+        if own is not None and isinstance(src, dict) and src.get('otherwise'):
+            src['otherwise']['tail'] = own
+            ag_core.set_own_tail_fraction(gp, s, None)
+
+
+def naive_threshold(gate_def: dict, reason: dict, gate_defs: list[dict], channel_map: dict,
+                    types: dict, table: ExpressionTable) -> tuple[dict, dict]:
+    """(definition, reasons) in which the thresholds of activation markers on
+    CD4 or CD8 T cells are the upper edge of the naive cells of that lineage
+    (ag_core.threshold_upper_edge), the same for all its subsets, regulatory T
+    cells included. Naive cells hardly carry these markers, so their edge is
+    steadier than a threshold calculated on activated cells, and the subsets
+    can be compared.
+
+    Left as they are: thresholds set by hand, with a rule for the marker or on
+    one side of the gate's other marker; the markers of the gate of the naive
+    cells; the brighter part of positive cells; and markers that naive cells
+    carry (ON_NAIVE, or more than MAJORITY percent of them by the table).
+
+    When the gates are trained, the threshold of the other lineage's naive
+    cells ('beside') is used where it is clearly lower: naive CD8 T cells of
+    mice carry CD103. Where naive cells are too few, 'otherwise' holds how the
+    threshold is calculated without them (ag_core.without_naive_cells)."""
+    lineage = t_cell_lineage(gate_def, gate_defs, types)
+    gp = gate_def.get('gate_param') or {}
+    if lineage is None or gate_def.get('algorithm') == ag_core.ALGORITHM_IMPORTED \
+            or gp.get('slope_negatives') == 'split' or gp.get('outline') or gp.get('clean_up'):
+        return gate_def, reason
+    naive = {line: next(iter(independent_populations([k for k, t in types.items() if t in names],
+                                                     gate_def, gate_defs)), None)
+             for line, names in NAIVE.items()}
+    own = naive.pop(lineage)
+    beside = next(iter(naive.values()))
+    if own is None:
+        return gate_def, reason
+    by_name = ag_core.gates_by_name(gate_defs)
+    source = by_name[ag_core.split_population_key(own, by_name)[0]]
+    taken = {source.get('gate_marker_x'), source.get('gate_marker_y'),
+             *origin_channels(stained_channels(channel_map))}
+    line = [types[own]] + [t for _k, t in parent_line(source, gate_defs, types) if t]
+    carried = {plain_marker(m) for m in ON_NAIVE}
+    out, reason = _copy(gate_def), dict(reason)
+    gp = out['gate_param']
+    for axis in ag_core.threshold_axes(gate_def):
+        channel = ag_core.axis_channel(gate_def, axis)
+        antigen = str(channel_map.get(channel) or channel)
+        s = _suffix(gate_def, axis)
+        cut = gp.get(f'mixture_cut{s}')
+        old = gp.get(f'replicate_{axis}')
+        if channel in taken or carried & {plain_marker(m) for m in carried_markers(antigen)} \
+                or gp.get(f'fixed_threshold_{axis}') is not None or gp.get(f'fixed_curve_{axis}') \
+                or gp.get(f'within_{axis}') or gp.get(f'bright_group_{axis}') \
+                or cut in ('upper', ag_core.MIXTURE_CUT_NAIVE) \
+                or str(reason.get(axis, '')).startswith('rule for ') \
+                or (isinstance(old, dict) and old.get('otherwise')):
+            continue
+        entry = next((e for t in line if (e := table.entry(t, antigen)) is not None), None)
+        if entry is not None and entry['percent'] > MAJORITY:
+            continue
+        otherwise = {'algorithm': ag_core.axis_algorithm(gate_def, axis), 'replicate': old,
+                     'expected': gp.pop(f'expected_{axis}', None),
+                     'borrowed': gp.pop(f'borrowed_{axis}', None),
+                     'components': gp.pop(f'mixture_components{s}', None),
+                     'cut': gp.pop(f'mixture_cut{s}', None)}
+        gp[f'replicate_{axis}'] = {
+            'population': own, 'algorithm': ag_core.ALGORITHM_UPPER_EDGE,
+            **({'beside': {'population': beside}} if beside else {}),
+            'otherwise': {k: v for k, v in otherwise.items() if v is not None}}
+        _set_algorithm(out, axis, ag_core.ALGORITHM_REPLICATE)
+        if s:
+            gp[ag_core.boundary_shape_key(gate_def, axis)] = ag_core.BOUNDARY_STRAIGHT
+        reason[axis] = f"upper edge of the naive {lineage} T cells, the same for all {lineage} T cells"
+    _share_naive_tail(out)
+    _finish_axes(out)
+    return out, reason
+
+
+def pass_down_thresholds(gate_defs: list[dict], types: dict, channel_map: dict,
+                         reason: dict | None = None) -> tuple[list, dict]:
+    """(definitions, reasons) in which the gates of a lineage, CD4 or CD8 T
+    cells, copy the thresholds of its gate between naive and memory cells
+    (rules with 'pass_down') for the same channels, unless that gate depends
+    on them. *reason*: {gate: {axis: reason}}."""
+    reason = dict(reason or {})
+
+    lineage = [t_cell_lineage(g, gate_defs, types) for g in gate_defs]
+    sources = {}
+    for g, line in zip(gate_defs, lineage):
+        if line and ag_core.has_naive_cut(g):
+            sources.setdefault(line, g)
+    out = []
+    for g, line in zip(gate_defs, lineage):
+        source = sources.get(line)
+        if source is None or g['gate_name'] == source['gate_name'] or not independent_populations(
+                [ag_core.population_key(source['gate_name'], '')], g, gate_defs):
+            out.append(g)
+            continue
+        given = {ag_core.axis_channel(source, a) for a in ag_core.threshold_axes(source)}
+        g, why = _copy(g), dict(reason.get(g['gate_name'], {}))
+        gp = g['gate_param']
+        for axis in ag_core.threshold_axes(g):
+            channel = ag_core.axis_channel(g, axis)
+            if channel not in given or gp.get(f'fixed_threshold_{axis}') is not None:
+                continue
+            s = _suffix(g, axis)
+            for key in (f'expected_{axis}', f'borrowed_{axis}', f'bright_group_{axis}',
+                        f'within_{axis}', f'mixture_components{s}', f'mixture_cut{s}'):
+                gp.pop(key, None)
+            gp[f'replicate_{axis}'] = {'gate': source['gate_name']}
+            _set_algorithm(g, axis, ag_core.ALGORITHM_REPLICATE)
+            why[axis] = f"{channel_map.get(channel) or channel} threshold of the {line} T cells"
+        _finish_axes(g)
+        if why:
+            reason[g['gate_name']] = why
+        out.append(g)
+    return out, reason
+
+
 def clean_up_gate(gate_def: dict, types: dict, channel_map: dict) -> dict:
     """*gate_def* as a second, lower cut on lineage markers that rare cell
     types lack: the robust tail at CLEAN_UP_TAIL of cells known to lack the
@@ -693,6 +859,7 @@ def apply_tail_fractions(gate_def: dict, planned: dict, species: str = HUMAN) ->
         return gate_def
     out = _copy(gate_def)
     out['gate_param']['tail_fraction'] = max(fractions)
+    _share_naive_tail(out)
     return out
 
 
@@ -743,9 +910,17 @@ def is_scatter(channel) -> bool:
 def give_slopes(gate_def: dict, channel_map: dict) -> dict:
     """Sloped thresholds that follow the negatives along the other marker
     (slope_negatives 'auto') for a gate on two markers, but for
-    STRAIGHT_PAIRS and thresholds calculated within one side."""
+    STRAIGHT_PAIRS and thresholds calculated within one side. Both
+    thresholds of GAP_PAIRS follow the gap (slope_negatives 'gap')."""
     out = _copy(gate_def)
     gp = out['gate_param']
+    if gate_def.get('gate_type') == '2dsep' and gp.get('slope_negatives') is None \
+            and set(_pair(gate_def, 'x', channel_map) or ()) in \
+            [{plain_marker(m) for m in pair} for pair in GAP_PAIRS]:
+        for axis in 'xy':
+            gp.setdefault(ag_core.boundary_shape_key(gate_def, axis), ag_core.BOUNDARY_SLOPED)
+        gp['slope_negatives'] = ag_core.SLOPE_NEGATIVES_GAP
+        return out
     straight = {(plain_marker(a), plain_marker(b)) for a, b in STRAIGHT_PAIRS}
     given = False
     for axis in ag_core.threshold_axes(gate_def):

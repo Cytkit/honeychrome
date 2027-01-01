@@ -68,7 +68,8 @@ debris</i> where the corner population is the large majority of the events.
 <b>landmarks</b> finds cells by their staining first and then draws the gate
 round where they lie: viable, CD45+ cells positive for a lineage marker (CD3,
 CD4, CD14, CD16 or CD56 in human samples; a lymphocyte and a myeloid marker
-in mouse samples). Monocytes and lymphocytes both stay in, however the debris
+in mouse samples; without a myeloid marker, the viable cells that carry no
+lymphocyte marker take its place). Monocytes and lymphocytes both stay in, however the debris
 lies. A second peak of small T cells is left out as dying cells where dead
 cells are at least three times as frequent at that size (always in mouse
 samples). Tick <i>Whole blood</i> to take granulocytes in. Without the
@@ -96,6 +97,15 @@ as many of those widths as the <b>tail fraction</b> asks for.</li>
 <li><b>positive_tail</b>: robust_tail turned round, for a marker nearly all
 cells carry: the lower edge of the positive population, leaving the tail
 fraction of it below the threshold.</li>
+<li><b>upper_edge</b>: the upper edge of cells that are nearly all negative,
+measured on the upper side of their peak. Gates built from marker names use it
+for the activation markers of CD4 and CD8 T cells: the threshold is calculated
+once on the naive cells of the lineage and used for all its subsets, regulatory
+T cells included. Where naive cells carry the marker, as CD103 on CD8 T cells of
+mice, the threshold of the other lineage is used. With fewer than 100 naive
+cells, as in gut alone, the threshold is calculated as it was without them: train
+such samples together with spleen or lymph nodes. Include the naive cells in the
+populations to gate.</li>
 <li><b>mixture</b>: threshold where two (or three) Gaussian components
 cross. Good for two clear peaks.</li>
 <li><b>blend</b>: a weighted mean of the mixture and robust_tail
@@ -164,6 +174,16 @@ and events per slice are under Advanced parameters.</li>
 <li><b>Calculated on</b> (Advanced parameters of a 2dsep gate): calculates
 one threshold only on the cells on one side of the other, for example CCR7 on
 the CD45RA negative T cells.</li>
+<li><b>Mixture cut: naive | memory</b> (Advanced parameters): for CD44 on mouse
+T cells, calculated on the CD62L+ cells. Where nearly all of these are naive
+(lymphoid organs of young mice) it is the upper edge of the naive cells; where
+many are central or virtual memory cells (old mice, CD8 T cells) it is where two
+components cross. Models built from the panel use it for mouse CD4 and CD8 T
+cells, each on their own; regulatory T cells and other gates below copy the
+thresholds of their CD4 or CD8 T cells. With fewer than 50 CD62L+ cells, as in
+some gut samples, it is the <i>blend</i> of all cells, and the log says so: train
+such tissues together with spleen or lymph nodes if CD44 is equally bright in
+them.</li>
 <li><b>Threshold shift</b> (Advanced parameters): a fixed amount added to the
 calculated threshold. Models trained with <i>backgating</i> in the AutoGating
 R package carry the moves it made here.</li>
@@ -626,7 +646,13 @@ against CD45RA or CD45RO is calculated on the memory cells: nearly all naive
 cells are positive and hide the negative ones.</li>
 <li><b>Slopes.</b> A gate drawn on two markers is proposed with sloped
 thresholds that follow the negatives along the other marker, because spillover
-spread raises the negatives where the other marker is bright. An axis stays
+spread raises the negatives where the other marker is bright. Where the cells
+positive for the other marker do not show the negatives, as with CD4 and CD8,
+the threshold bends along the gap between the populations instead, close to the
+straight threshold. Beside the cells negative for the other
+marker, which carry no spread, the threshold is lower: the tail of the cells
+negative for both, such as the CD4- CD8- T cells. A curve joins the two heights.
+CD44 and CD62L always follow the gap. An axis stays
 straight when a straight threshold agrees at least 0.10 better, and for pairs
 where the marker itself changes along the other (IgD and CD27, CD38 and CD24,
 CD21 and CD27).</li>

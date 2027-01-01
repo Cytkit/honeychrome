@@ -781,6 +781,9 @@ class _Builder:
                 gate['gate_param'] = {'landmarks': self.landmarks}
                 if self.sample != SAMPLE_DEFAULT:
                     gate['gate_param']['sample'] = self.sample
+            elif cells:
+                self.note(r, 'no lymphocyte marker is stained to find the cells by; the gate is '
+                             'a rectangle')
             on['scatter'] = (*on['scatter'], gate_id)
             return self.place(on, gate_id, name, ag_core.REGION_INSIDE, gate, r['cell_type']), known
         self.note(r, 'no further scatter channels; same as the population above')
@@ -986,6 +989,13 @@ def build_gates(plan: list[dict], channel_map: dict, species: str = HUMAN,
     for i, g in enumerate(defs):
         defs[i], why = expression.threshold_from_steadier(g, reason.get(g['gate_name'], {}), defs,
                                                           channel_map, types, table)
+        if why:
+            reason[g['gate_name']] = why
+    defs, reason = expression.pass_down_thresholds(defs, types, channel_map, reason)
+    defs = list(defs)
+    for i, g in enumerate(defs):
+        defs[i], why = expression.naive_threshold(g, reason.get(g['gate_name'], {}), defs,
+                                                  channel_map, types, table)
         if why:
             reason[g['gate_name']] = why
     return {'gate_defs': expression.replicate_origin_gates(defs, origin), 'plan': builder.plan,

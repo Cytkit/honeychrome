@@ -29,7 +29,11 @@ Lymphocyte limit: the lowest density peak on side scatter plus
 LIMIT_SPREADS times the root mean square distance of the events below it.
 
 The markers are in gate_param ``landmarks``: {'markers': {marker: channel}}
-for human samples, {'lymphoid': *markers*, 'myeloid': *markers*} for mouse samples,
+for human samples (in a panel without CD3 or CD14, the first lymphocyte marker
+found on enough cells and, without CD14, the viable cells without any marker),
+{'lymphoid': *markers*, 'myeloid': *markers*} for mouse samples
+(without 'myeloid' in a panel that lacks such a marker: the viable cells without
+a lymphocyte marker then stand in for the myeloid cells),
 and optionally 'viability' and 'cd45' (a channel each).
 """
 
@@ -45,6 +49,9 @@ from ag_cell_types import carried_markers
 HUMAN, MOUSE = 'human', 'mouse'
 SPECIES = (HUMAN, MOUSE)
 HUMAN_MARKERS = ('CD3', 'CD4', 'CD14', 'CD16', 'CD56')
+# Taken instead in a panel without CD3 or CD14, first choice first.
+HUMAN_OTHER = ('CD3', 'CD4', 'CD8', 'CD19', 'CD20', 'CD56', 'CD14', 'CD16')
+NOT_LYMPHOID = ('CD14', 'CD16')
 # First choice first.
 MOUSE_LYMPHOID = ('CD4', 'CD3', 'CD19', 'B220', 'CD8')
 MOUSE_MYELOID = ('CD11b', 'Gr-1', 'Ly6G', 'Ly6C', 'F4/80')
@@ -53,6 +60,8 @@ HUMAN_ONLY = ('CD14', 'CD16', 'CD56', 'CD45RA', 'CD45RO', 'HLA-DR', 'CD123', 'CD
 MOUSE_ONLY = ('B220', 'Gr-1', 'Ly6G', 'Ly6C', 'F4/80', 'NK1.1', 'CD45.1', 'CD45.2', 'I-A/I-E',
               'CD49b', 'Siglec-F', 'H-2Kb')
 WHOLE_BLOOD = 'whole blood'
+# The viable cells without a marker, in panels without a myeloid marker.
+UNMARKED = 'unmarked'
 
 MIN_LANDMARK_EVENTS = 100
 KEEP = 0.95
@@ -67,7 +76,7 @@ SMALL_PEAK = 0.05
 SMALL_SIZE = 0.75
 # Largest share of the viable events outside the gate and above the T cells
 # on side scatter.
-UNMARKED = 0.2
+LARGEST_OUTSIDE = 0.2
 # Landmark that neutrophils carry; in whole blood they may be smaller than
 # the T cells.
 GRANULOCYTE_MARKER = 'CD16'
@@ -121,10 +130,26 @@ def guess_species(labels: dict) -> str:
     return MOUSE if n_mouse > n_human else HUMAN
 
 
+def _roles(among, species: str) -> dict | None:
+    """The markers of a ``landmarks`` definition, or None without a
+    lymphocyte marker. among : function (markers) -> {marker: channel} of
+    those stained."""
+    if species == MOUSE:
+        out = {'lymphoid': among(MOUSE_LYMPHOID), 'myeloid': among(MOUSE_MYELOID)}
+        if not out['lymphoid']:
+            return None
+        if not out['myeloid']:
+            del out['myeloid']
+        return out
+    markers = among(HUMAN_MARKERS)
+    if not {'CD3', 'CD14'} <= set(markers):
+        markers = among(HUMAN_OTHER)
+    return {'markers': markers} if set(markers) - set(NOT_LYMPHOID) else None
+
+
 def choose_landmarks(labels: dict, species: str | None = None) -> dict | None:
     """The ``landmarks`` of a panel ({channel: marker label}), or None when it
-    lacks them: CD3 and CD14 for human samples, a lymphoid and a myeloid
-    marker for mouse samples."""
+    has no lymphocyte marker."""
     species = species if species in SPECIES else guess_species(labels)
     stained = _stained({ch: m for ch, m in labels.items()
                         if not re.match(r'(FSC|SSC|Time|AF\b)', str(ch), re.IGNORECASE)})
@@ -132,14 +157,9 @@ def choose_landmarks(labels: dict, species: str | None = None) -> dict | None:
     def among(markers):
         return {m: _find(stained, m) for m in markers if _find(stained, m) is not None}
 
-    if species == MOUSE:
-        out = {'lymphoid': among(MOUSE_LYMPHOID), 'myeloid': among(MOUSE_MYELOID)}
-        if not all(out.values()):
-            return None
-    else:
-        out = {'markers': among(HUMAN_MARKERS)}
-        if not {'CD3', 'CD14'} <= set(out['markers']):
-            return None
+    out = _roles(among, species)
+    if out is None:
+        return None
     viability = next((ch for ch, m in labels.items() if VIABILITY.search(str(m or ch))), None)
     if viability is not None:
         out['viability'] = viability
@@ -156,14 +176,9 @@ def landmarks_of(stained: dict, species: str) -> dict | None:
     def among(markers):
         return {m: stained[plain_marker(m)] for m in markers if plain_marker(m) in stained}
 
-    if species == MOUSE:
-        out = {'lymphoid': among(MOUSE_LYMPHOID), 'myeloid': among(MOUSE_MYELOID)}
-        if not all(out.values()):
-            return None
-    else:
-        out = {'markers': among(HUMAN_MARKERS)}
-        if not {'CD3', 'CD14'} <= set(out['markers']):
-            return None
+    out = _roles(among, species)
+    if out is None:
+        return None
     for role, marker in (('viability', DYE), ('cd45', 'CD45')):
         if marker in stained:
             out[role] = stained[marker]
@@ -196,7 +211,7 @@ def _landmark_cells(data, scatter, landmarks: dict, channel_index: dict, transfo
     the marker names ``lymphoid`` and ``myeloid`` the gate is placed from.
 
     Events positive for both of these are left out, and human CD16 and CD56
-    count on CD3- cells only. In mouse samples CD45 is cut before viability,
+    count on the cells without the lymphoid marker only. In mouse samples CD45 is cut before viability,
     since debris without CD45 would set the viability threshold, and
     lymphocytes with the markers of another lineage (autofluorescent cells)
     are left out."""
@@ -234,15 +249,26 @@ def _landmark_cells(data, scatter, landmarks: dict, channel_index: dict, transfo
     for role in ('markers', 'lymphoid', 'myeloid'):
         channels.update(landmarks.get(role) or {})
     found = {m: live & (column(ch) > cut(ch, live)) for m, ch in channels.items()}
+    unmarked = live & ~np.logical_or.reduce(list(found.values()))
+
+    def first(markers):
+        n = {m: int(found[m].sum()) for m in markers}
+        return next((m for m in markers if n[m] >= MIN_LANDMARK_EVENTS), max(n, key=n.get))
+
     lymphoid, myeloid = 'CD3', 'CD14'
+    if not mouse and not {'CD3', 'CD14'} <= set(found):
+        lymphoid = first([m for m in found if m not in NOT_LYMPHOID])
+        if 'CD14' not in found:
+            myeloid = UNMARKED
+            found[UNMARKED] = unmarked
     if mouse:
         found = _clean_lymphocytes(found)
-
-        def first(markers):
-            n = {m: int(found[m].sum()) for m in markers}
-            return next((m for m in markers if n[m] >= MIN_LANDMARK_EVENTS), max(n, key=n.get))
-
-        lymphoid, myeloid = first(landmarks['lymphoid']), first(landmarks['myeloid'])
+        lymphoid = first(landmarks['lymphoid'])
+        if landmarks.get('myeloid'):
+            myeloid = first(landmarks['myeloid'])
+        else:
+            myeloid = UNMARKED
+            found[UNMARKED] = unmarked
         if int(found[lymphoid].sum()) < MIN_LANDMARK_EVENTS:
             found[lymphoid] = np.logical_or.reduce([found[m] for m in landmarks['lymphoid']])
         found = {m: found[m] for m in (lymphoid, myeloid)}
@@ -250,7 +276,7 @@ def _landmark_cells(data, scatter, landmarks: dict, channel_index: dict, transfo
     both = t_cells & found[myeloid]
     found = {m: rows & ~both for m, rows in found.items()}
     for m in ('CD16', 'CD56'):
-        if m in found:
+        if m in found and m != lymphoid:
             found[m] = found[m] & ~t_cells
     return {'on_scale': on, 'viable': viable, 'live': live, 'found': found,
             'lymphoid': lymphoid, 'myeloid': myeloid}
@@ -367,7 +393,7 @@ def landmark_gate(data, gate_def: dict, channel_index: dict, transforms: dict) -
     """(polygon or None, notes) of a scatter gate drawn round the landmark
     cells (see the module notes). None asks for the 'cells' rectangle
     instead: the markers are not all measured, too few cells carry them, or
-    more than UNMARKED of the viable cells lie outside the gate high on side
+    more than LARGEST_OUTSIDE of the viable cells lie outside the gate high on side
     scatter (the granulocytes of whole blood).
 
     With gate_param ``sample`` WHOLE_BLOOD the gate takes granulocytes in:
@@ -420,11 +446,11 @@ def landmark_gate(data, gate_def: dict, channel_index: dict, transforms: dict) -
     whole = cells['live'] if mouse else cells['viable']
     outside = whole & (side > top)
     outside[outside] = ~MplPath(hull).contains_points(data[outside][:, scatter])
-    if int(outside.sum()) > UNMARKED * int(whole.sum()):
+    if int(outside.sum()) > LARGEST_OUTSIDE * int(whole.sum()):
         if not blood:
             return None, ["many cells high on side scatter carry no landmark marker; "
                           "a rectangle was used"]
-        found['unmarked'] = outside & (forward >= lowest)
+        found[UNMARKED] = found.get(UNMARKED, False) | (outside & (forward >= lowest))
         hull = outline()
     return [[float(a), float(b)] for a, b in hull], notes
 

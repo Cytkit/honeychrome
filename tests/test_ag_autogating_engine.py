@@ -22,6 +22,8 @@ if str(_PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_DIR))
 
 import ag_core as ag  # noqa: E402
+import ag_density_path  # noqa: E402
+import ag_expression  # noqa: E402
 import ag_landmarks  # noqa: E402
 import ag_review  # noqa: E402
 import ag_thresholds_above as above  # noqa: E402
@@ -159,18 +161,92 @@ def test_split_boundary_matches_autogating(negatives):
         'slope_negatives': negatives, 'tail_fraction': 1e-3, 'slope_zero': .1,
         'slope_above': np.column_stack([v + .01, c]), 'axis_lo': 0.0, 'axis_hi': 1.0})
     assert note == ''
-    assert ag.curve_values(knots, AT) == pytest.approx(
-        [.35642, .35642, .36200, .38621, .41042, .42909], abs=2e-3)
+    at = AT if negatives == 'split' else AT[-2:]
+    assert ag.curve_values(knots, at) == pytest.approx(
+        [.35642, .35642, .36200, .38621, .41042, .42909][-len(at):], abs=2e-3)
     assert np.all(np.diff(knots[:, 1]) >= 0)
 
 
-def test_auto_boundary_is_straight_for_markers_of_the_same_cells():
+def test_each_side_of_the_other_marker_has_a_cut_of_its_own():
+    """CD4 and CD8 T cells and a few cells without either. CD4 spreads on
+    the CD8 T cells."""
+    r = np.random.default_rng(7)
+    cd4 = np.concatenate([r.normal(.65, .03, 10000), r.normal(.2, .07, 9000),
+                          r.normal(.16, .03, 600)])
+    cd8 = np.concatenate([r.normal(.25, .04, 10000), r.normal(.72, .04, 9000),
+                          r.normal(.25, .04, 600)])
+    params = {'slope_negatives': 'auto', 'tail_fraction': 1e-4}
+    knots, _ = ag.fit_sloped_threshold(cd4, cd8, 'mixture', params)
+    straight = ag.compute_threshold(cd4, 'mixture', {})
+    low, high = ag.curve_values(knots, [.2, .7])
+    tail = ag.threshold_robust_tail(cd4[(cd8 < .5) & (cd4 < straight)], 1e-4)
+    assert low == pytest.approx(tail, abs=5e-3) and low < straight - .08
+    assert high == pytest.approx(float(ag.curve_values(knots[:, [0, 2]], .7)))
+    # A move up takes the lower part back before it moves the rest.
+    assert ag.curve_values(ag.shift_knots(knots, .05), [.2, .7]) == pytest.approx([low + .05, high])
+    lowered = np.max(knots[:, 2] - knots[:, 1])
+    assert ag.shift_knots(knots, lowered + .01)[:, 1] == pytest.approx(knots[:, 2] + .01)
+    knots, _ = ag.fit_sloped_threshold(cd4, cd8, 'mixture', {**params, 'slope_min_events': 5000})
+    assert knots.shape[1] == 2
+
+
+def test_auto_boundary_follows_the_gap_for_markers_of_the_same_cells():
     r = np.random.default_rng(4)
     positive = r.random(6000) < .5
     c = np.where(positive, r.normal(.7, .05, 6000), r.normal(.25, .05, 6000))
     v = np.where(positive, r.normal(.7, .05, 6000), r.normal(.25, .05, 6000))
     knots, note = ag.fit_sloped_threshold(v, c, 'mixture', {'slope_negatives': 'auto'})
-    assert knots is None and 'do not show the negatives' in note
+    along, _ = ag_density_path.density_path(v, c, ag.compute_threshold(v, 'mixture', {}))
+    at = [.6, .7, .8]
+    assert note == '' and ag.curve_values(knots, at) == pytest.approx(
+        ag.curve_values(along, at), abs=5e-3)
+
+
+def _pair_of_populations(n=20000):
+    """Two populations that exclude each other, as CD4 and CD8 T cells."""
+    r = np.random.default_rng(3)
+    a = r.random(n) < .5
+    return (np.where(a, r.normal(.58, .04, n), r.normal(.44, .04, n)),
+            np.where(a, r.normal(.25, .06, n), r.normal(.65, .06, n)), a)
+
+
+def test_threshold_bends_along_the_gap_and_keeps_its_height():
+    v, c, a = _pair_of_populations()
+    knots, note = ag_density_path.density_path(v, c, .51)
+    low, high = ag.curve_values(knots, [.25, .65])
+    assert note == '' and low < .49 and high > .53
+    assert (low + high) / 2 == pytest.approx(.51, abs=.02)
+    assert np.mean((v >= .51) == a) < .97
+    assert np.mean((v >= ag.curve_values(knots, c)) == a) > .985
+
+
+def test_threshold_along_the_gap_stays_where_it_is_held():
+    v, c, _ = _pair_of_populations()
+    knots, _ = ag_density_path.density_path(v, c, .51, hold=lambda x: x >= .45)
+    assert np.all(knots[knots[:, 0] >= .45, 1] == .51)
+
+
+def test_threshold_is_straight_without_a_gap_or_cells():
+    r = np.random.default_rng(4)
+    knots, _ = ag_density_path.density_path(r.normal(.2, .04, 20000), r.random(20000), .6)
+    assert np.ptp(knots[:, 1]) < .02
+    knots, note = ag_density_path.density_path(r.random(50), r.random(50), .5)
+    assert knots is None and 'straight threshold was used' in note
+
+
+def test_cd44_bends_only_on_the_side_it_was_not_calculated_on():
+    r = np.random.default_rng(6)
+    naive = r.random(20000) < .6
+    data = np.column_stack([np.where(naive, r.normal(.3, .05, 20000), r.normal(.65, .06, 20000)),
+                            np.where(naive, r.normal(.7, .05, 20000), r.normal(.3, .07, 20000))])
+    gate = ag_expression.give_slopes({
+        'gate_name': 'g', 'gate_type': '2dsep', 'algorithm': 'mixture', 'gate_marker_x': 'a',
+        'gate_marker_y': 'b', 'populations': {'naive': {'region': 'x-y+'}},
+        'gate_param': {'within_x': '+'}}, {'a': 'CD44', 'b': 'CD62L'})
+    assert gate['gate_param']['slope_negatives'] == 'gap'
+    entry = ag.GateCalculator({}, {})._calc_2dsep(data, gate, {'a': 0, 'b': 1})['naive']
+    x, y = np.asarray(entry['curve_x']), np.asarray(entry['curve_y'])
+    assert np.ptp(x[x[:, 0] > y[:, 1].max(), 1]) < 1e-9
 
 
 @pytest.mark.parametrize('algorithm, expected', [
@@ -320,6 +396,19 @@ def test_landmark_gate_keeps_cells_and_leaves_debris_out():
     assert gate['gate_param']['landmarks'] == LANDMARKS
 
 
+def test_landmark_gate_of_a_mouse_panel_without_a_myeloid_marker():
+    data, names = _scatter_sample()
+    index = {c: i for i, c in enumerate(['F', 'S', 'V', 'T', 'M'])}
+    gate = _gate('Cells', 'free', 'F', 'S', algorithm='landmarks',
+                 landmarks={'lymphoid': {'CD3': 'T'}, 'viability': 'V'})
+    data, names = data[names != 'debris'], names[names != 'debris']
+    result = ag.run_gating([gate], data, index)
+    inside = next(iter(result.masks['Cells'].values()))
+    assert len({p[0] for p in next(iter(result.boundaries['Cells'].values()))['boundary']}) > 2
+    kept = {k: inside[names == k].mean() for k in np.unique(names)}
+    assert kept['t'] > .9 and kept['mono'] > .85
+
+
 def test_landmark_gate_without_its_markers_is_the_cells_rectangle():
     data, _names = _scatter_sample()
     index = {'F': 0, 'S': 1}
@@ -362,7 +451,13 @@ def test_choosing_landmarks_from_a_panel():
     assert ag_landmarks.choose_landmarks(mouse) == {
         'lymphoid': {'CD4': 'A', 'CD8': 'B'}, 'myeloid': {'CD11b': 'C', 'Ly6G': 'D'},
         'viability': 'F'}
-    assert ag_landmarks.choose_landmarks({'A': 'CD4', 'B': 'CD8'}) is None
+    lymphoid = {ch: m for ch, m in mouse.items() if ch not in 'CD'}
+    assert ag_landmarks.choose_landmarks(lymphoid) == {
+        'lymphoid': {'CD4': 'A', 'CD8': 'B'}, 'viability': 'F'}
+    # A human panel without CD3 or CD14 is gated from the markers it has.
+    assert ag_landmarks.choose_landmarks({'A': 'CD4', 'B': 'CD8'}) == {
+        'markers': {'CD4': 'A', 'CD8': 'B'}}
+    assert ag_landmarks.choose_landmarks({'A': 'CD14', 'B': 'CD45'}) is None
 
 
 def test_outside_population_is_exported_as_a_complement():

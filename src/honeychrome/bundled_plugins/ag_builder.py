@@ -223,17 +223,21 @@ def _channel_to_antigen(controller, channel: str) -> str:
 # Text of each choice of ag_core's mixture cuts and of the events a sloped
 # threshold takes as negative.
 MIXTURE_CUT_CHOICES = (('outer', 'lowest | highest'), ('lower', 'lowest two'),
-                       ('upper', 'highest two'), (ag_core.MIXTURE_CUT_SEPARATE, 'dim | bright'))
+                       ('upper', 'highest two'), (ag_core.MIXTURE_CUT_SEPARATE, 'dim | bright'),
+                       (ag_core.MIXTURE_CUT_NAIVE, 'naive | memory'))
 MIXTURE_CUT_TOOLTIP = (
     "Which two Gaussian components, ordered by mean, cross at the threshold; the first three "
     "differ only with three or more components. 'dim | bright' uses two: it cuts between dim and "
     "bright cells where they are clearly separate, and otherwise at the lower edge of the gate's "
-    "other cells (CD45 of tissue macrophages, say).")
+    "other cells (CD45 of tissue macrophages, say). 'naive | memory' is for CD44 on the CD62L+ "
+    "cells: the upper edge of the naive cells where nearly all are naive, and the crossing of "
+    "two components where many are central memory cells.")
 SLOPE_NEGATIVES_CHOICES = (
     (ag_core.SLOPE_NEGATIVES_MAIN, 'Main population'),
     (ag_core.SLOPE_NEGATIVES_RARE, 'Rare population'),
     (ag_core.SLOPE_NEGATIVES_SPLIT, 'Each side of the other marker'),
-    (ag_core.SLOPE_NEGATIVES_AUTO, 'Each side, where both show the negatives'))
+    (ag_core.SLOPE_NEGATIVES_AUTO, 'Each side, or the gap where one side lacks the negatives'),
+    (ag_core.SLOPE_NEGATIVES_GAP, 'Along the gap between the populations'))
 
 
 def _set_landmarks(gate_def: dict, controller, species: str | None = None) -> bool:
@@ -588,12 +592,13 @@ class GatingModelState:
                 src = gp.get(f'replicate_{axis}')
                 if not isinstance(src, dict):
                     continue
-                unnamed = {k: v for k, v in src.items() if k not in ('gate', 'population')}
-                if src.get('gate'):
-                    unnamed['gate'] = out.get(src['gate'])
-                if src.get('population'):
-                    unnamed['population'] = ref(*ag_core.split_population_key(src['population'],
-                                                                               positions))
+                unnamed = deepcopy(src)
+                for part in ag_core.source_parts(unnamed):
+                    if part.get('gate'):
+                        part['gate'] = out.get(part['gate'])
+                    if part.get('population'):
+                        part['population'] = ref(*ag_core.split_population_key(
+                            part['population'], positions))
                 gp[f'replicate_{axis}'] = unnamed
             own['gate_param'] = gp
             if self.tail_fraction != ag_core.DEFAULT_TAIL_FRACTION \
@@ -718,7 +723,8 @@ class GateParamDialog(QDialog):
         Component count for the ``mixture`` algorithm.  Default ``2``.
     mixture_cut
         Which two components, ordered by mean, cross at the threshold:
-        ``outer`` (lowest and highest, default), ``lower`` or ``upper``.
+        ``outer`` (lowest and highest, default), ``lower`` or ``upper``; or
+        ``separate`` or ``naive`` (ag_core.threshold_separate, threshold_naive).
     threshold_factor
         Multiplies the calculated threshold in raw units (default ``1``).
     width_sd
@@ -746,7 +752,8 @@ class GateParamDialog(QDialog):
         every population with a density peak, for positives too rare to
         form a population of their own (see ag_core.SLOPE_NEGATIVES_RARE);
         ``split`` or ``auto``, a threshold for each side of the other
-        marker, joined (see ag_core.fit_split_threshold).
+        marker, joined (see ag_core.fit_split_threshold); or ``gap``, along
+        the gap between the populations (see ag_density_path).
     threshold_shift_x, threshold_shift_y
         Added to the calculated threshold on the display scale (AutoGating's
         backgating sets it).
@@ -995,10 +1002,13 @@ class GateParamDialog(QDialog):
             "Each side of the other marker: one threshold for the cells negative and one for the "
             "cells positive for the other channel's marker, joined by a line (FOXP3 against "
             "CD127).\n"
-            "Each side, where both show the negatives: the same, but the threshold stays straight "
-            "where the cells positive for the other marker do not show the negatives (CD19 and "
-            "CD20 on the same cells). Where most cells carry the marker, the threshold is taken "
-            "from the populations above, which have more negatives.")
+            "Each side, or the gap: the same, but the threshold follows the gap between the "
+            "populations where the cells positive for the other marker do not show the negatives "
+            "(CD4 and CD8 on different cells), and is lower beside the cells negative for both "
+            "markers. Where most cells carry the marker, the threshold is taken "
+            "from the populations above, which have more negatives.\n"
+            "Along the gap: the threshold is calculated straight and then bent along the line "
+            "where there are fewest cells (CD44 against CD62L).")
         add_row("Sloped: negatives", self.cb_slope_negatives)
         self.sb_slope_body = block_wheel(QDoubleSpinBox())
         self.sb_slope_body.setRange(0.0, 0.2)
@@ -8806,7 +8816,8 @@ class ReviewTab(QWidget):
         species.setToolTip(
             "Human: CD3, CD4, CD14, CD16 and CD56, of which CD3 and CD14 are needed. Mouse: a "
             "marker of lymphocytes (CD4, else CD3, CD19, B220 or CD8) and one of myeloid cells "
-            "(CD11b, else Gr-1, Ly6G, Ly6C or F4/80). Viability and CD45 are used where they are "
+            "(CD11b, else Gr-1, Ly6G, Ly6C or F4/80; without one, the viable cells that carry "
+            "no lymphocyte marker). Viability and CD45 are used where they are "
             "stained.")
         species.activated.connect(
             lambda _i, n=g['gate_name'], c=species: self._on_landmark_species(n, c.currentData()))
@@ -9448,7 +9459,7 @@ class ReviewTab(QWidget):
         gp = g.setdefault('gate_param', {})
         old = gp.get(f'replicate_{axis}')
         if isinstance(old, dict) and src and src.get('population') and old.get('population') == src.get('population'):
-            src['algorithm'] = old.get('algorithm', 'tail')
+            src = dict(old)
         gp[f'replicate_{axis}'] = src
         try:
             ag_core.ordered_gate_defs(self.state.gate_definitions)

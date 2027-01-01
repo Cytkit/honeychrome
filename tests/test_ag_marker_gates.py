@@ -636,7 +636,8 @@ def test_cluster_id_leaves_out_cells_of_other_tissues():
 
 def test_a_slope_tried_and_not_needed_is_no_warning(caplog):
     r = np.random.default_rng(4)
-    data = np.vstack([r.normal(.2, .04, (3000, 2)), r.normal(.7, .04, (3000, 2))])
+    # Too few cells for a threshold along the gap.
+    data = np.vstack([r.normal(.2, .04, (90, 2)), r.normal(.7, .04, (90, 2))])
 
     def messages(**params):
         caplog.clear()
@@ -648,3 +649,212 @@ def test_a_slope_tried_and_not_needed_is_no_warning(caplog):
 
     assert messages(slope_negatives='auto') == {'DEBUG'}
     assert messages(slope_negatives='split', slope_min_events=5000) == {'WARNING'}
+
+
+# -- CD44 between naive and memory T cells, calculated on the CD62L+ cells ------------
+
+def _naive_and_memory(r, naive, memory, n=4000):
+    return np.r_[r.normal(.3, .06, round(n * naive)), r.normal(.65, .05, round(n * memory))]
+
+
+def test_nearly_all_naive_cells_are_cut_at_their_upper_edge():
+    r = np.random.default_rng(1)
+    other = _naive_and_memory(r, .1, .9)
+    t = ag.threshold_naive(_naive_and_memory(r, .98, .02), other)
+    assert t == pytest.approx(.3 + 2.326 * .06, abs=.025)
+    two = np.r_[r.normal(.3, .05, 1500), r.normal(.45, .04, 2500)]   # two levels on naive cells
+    t = ag.threshold_naive(two, other)
+    assert np.mean(two > t) < .05 and np.mean(other[other > .55] < t) < .03
+
+
+def test_naive_and_central_memory_cells_are_cut_where_their_mixture_crosses():
+    r = np.random.default_rng(1)
+    x = _naive_and_memory(r, .5, .5)
+    assert ag.threshold_naive(x, _naive_and_memory(r, .05, .95)) == ag.threshold_mixture(x)
+    old = ag.threshold_naive(_naive_and_memory(r, .2, .8), _naive_and_memory(r, .05, .95))
+    assert .42 < old < .55
+
+
+def test_a_few_stray_bright_cells_are_not_taken_for_the_memory_peak():
+    r = np.random.default_rng(1)
+    other, x = _naive_and_memory(r, .1, .9), r.normal(.3, .06, 200)
+    stray = np.r_[x, r.normal(.9, .005, 4)]
+    assert ag.threshold_naive(stray, other) == pytest.approx(ag.threshold_naive(x, other), abs=.04)
+
+
+def test_without_naive_cells_all_cells_of_the_gate_are_used():
+    r = np.random.default_rng(1)
+    other, few = _naive_and_memory(r, .1, .9), r.normal(.3, .06, 40)
+    assert ag.threshold_naive(few, other) is None
+    assert ag.threshold_naive(r.normal(.65, .05, 2000), other) is None
+    assert ag.threshold_naive(np.full(200, .3), other) is None
+    t = ag.compute_threshold(few, 'mixture', {'mixture_cut': 'naive', 'other_cells': other})
+    assert t == ag.threshold_blend(np.r_[few, other])
+    gate = _gate('memory', 'CD44', 'mixture', y='CD62L', gtype='2dsep', populations={'naive': 'x-y+'},
+                 algorithm_x='mixture', mixture_cut_x='naive', within_x='+', algorithm_y='blend',
+                 fixed_threshold_y=.5)
+    data = np.column_stack([np.r_[few, other], np.r_[np.full(40, .8), np.full(len(other), .1)]])
+    calculator = ag.GateCalculator()
+    out = calculator._calc_2dsep(data, gate, {'CD44': 0, 'CD62L': 1})
+    assert out and any(ag.NO_NAIVE_CELLS in str(n) for n in calculator.notes)
+
+
+def test_cd4_and_cd8_have_their_own_cd44_threshold_and_tregs_copy_it():
+    panel = {m: m for m in ('CD45', 'CD3', 'CD19', 'CD4', 'CD8', 'Foxp3', 'CD25', 'CD44', 'CD62L')}
+    wanted = ['CD4 Tconv', 'CD4 Treg', 'Naïve CD4 Tconv', 'Memory CD4 Tconv', 'Naïve CD4 Treg',
+              'Memory CD4 Treg', 'Naïve CD8', 'Memory CD8']
+    defs = gating_plan.build_gates(gating_plan.plan_populations(wanted, panel, 'mouse'), panel,
+                                   'mouse')['gate_defs']
+    defs = [g for g in defs if 'CD44' in (g.get('gate_marker_x'), g.get('gate_marker_y'))]
+    own = [g for g in defs if ag.has_naive_cut(g)]
+    assert len(defs) == 3 and len(own) == 2
+    for g in own:
+        axis = 'x' if g['gate_marker_x'] == 'CD44' else 'y'
+        assert g['gate_param'][f'within_{axis}'] == '+'
+        assert g['gate_param'][f'algorithm_{axis}'] == 'mixture'
+        assert not backgating._movable(g, axis)
+    treg = next(g for g in defs if not ag.has_naive_cut(g))
+    source = next(g for g in own if 'CD4 Tconv' in g['gate_name'])
+    for axis in ('x', 'y'):
+        assert treg['gate_param'][f'algorithm_{axis}'] == 'replicate'
+        assert treg['gate_param'][f'replicate_{axis}'] == {'gate': source['gate_name']}
+        assert f'mixture_cut_{axis}' not in treg['gate_param']
+
+
+# -- activation markers on T cells, calculated on naive cells ------------------------
+
+EDGE = .3 + 3.09 * .05
+
+
+def test_the_upper_edge_follows_the_negative_cells():
+    r = np.random.default_rng(1)
+    naive = r.normal(.3, .05, 5000)
+    edge = ag.threshold_upper_edge(naive)
+    assert edge == pytest.approx(EDGE, abs=.015)
+    assert ag.threshold_upper_edge(np.r_[naive, r.normal(.7, .08, 300)]) == pytest.approx(EDGE, abs=.015)
+    assert ag.threshold_upper_edge(np.r_[naive, r.uniform(-.2, .3, 500)]) == pytest.approx(EDGE, abs=.015)
+    assert ag.threshold_upper_edge(naive, 1e-2) < edge
+    assert ag.threshold_upper_edge(naive, 1e-6) == edge
+    assert ag.compute_threshold(naive, 'upper_edge', {'tail_fraction': 1e-4}) == edge
+    two = ag.threshold_upper_edge(np.r_[r.normal(.3, .05, 3000), r.normal(.7, .05, 2000)])
+    assert .42 < two < .6
+    assert ag.threshold_upper_edge(np.full(200, .3)) == pytest.approx(.3)
+
+
+NAIVE_4 = 'Naïve CD4 Tconv & Memory CD4 Tconv/Naïve CD4 Tconv'
+NAIVE_8 = 'Naïve CD8 & Memory CD8/Naïve CD8'
+
+
+def _model(populations, markers, on, extra, species='mouse'):
+    panel = {m: m for m in ('CD45', 'CD3', 'CD19', 'CD4', 'CD8', 'Foxp3', 'CD25', *markers)}
+    plan = gating_plan.plan_populations(populations, panel, species)
+    paths = [e['path'] for e in plan]
+    for p in on:
+        above = next(e['path'] for e in plan if e['population'] == p)
+        paths += [f'{above} > {m}+' for m in extra]
+    defs = gating_plan.build_gates(gating_plan.plan_hierarchy(paths, panel, species), panel,
+                                   species)['gate_defs']
+    return {g['gate_name']: g for g in defs}
+
+
+def _mouse_model():
+    return _model(['CD4 Tconv', 'CD4 Treg', 'Naïve CD4 Tconv', 'Memory CD4 Tconv', 'Naïve CD8',
+                   'Memory CD8'], ['CD44', 'CD62L', 'PD-1', 'CD103', 'CD127'],
+                  ['CD4 Treg', 'CD4 Tconv', 'Memory CD4 Tconv', 'CD8 Tconv'],
+                  ['PD-1', 'CD103', 'CD127'])
+
+
+def _source(defs, gate):
+    return defs[gate]['gate_param'].get('replicate_x') or {}
+
+
+def test_the_subsets_of_a_lineage_share_the_threshold_of_its_naive_cells():
+    defs = _mouse_model()
+    for on in ('CD4 Treg', 'CD4 Tconv', 'Memory CD4 Tconv'):
+        src = _source(defs, f'PD-1+ ({on})')
+        assert (src['population'], src['algorithm']) == (NAIVE_4, 'upper_edge')
+        assert src['beside'] == {'population': NAIVE_8} and src['otherwise']['algorithm']
+        assert not backgating._movable(defs[f'PD-1+ ({on})'], 'x')
+    assert _source(defs, 'PD-1+ (CD8 Tconv)')['population'] == NAIVE_8
+    assert _source(defs, 'CD127+ (CD4 Tconv)').get('algorithm') != 'upper_edge'   # on naive cells
+    assert 'otherwise' not in _source(defs, NAIVE_4.split('/')[0])
+    plain = _model(['CD4 Tconv', 'CD4 Treg'], ['PD-1'], ['CD4 Treg', 'CD4 Tconv'], ['PD-1'])
+    assert not any('otherwise' in _source(plain, g) for g in plain)
+
+
+def test_human_panels_use_the_cd45ra_ccr7_cells():
+    defs = _model(['CD4 Tconv', 'CD4 Treg', 'CD8 Tconv', 'Naïve CD4 Tconv', 'CD4 Tconv CM',
+                   'CD4 Tconv EM', 'Naïve CD8 Tconv', 'CD8 Tconv EM'],
+                  ['CD127', 'CD45RA', 'CCR7', 'PD-1', 'CD69', 'CD28'],
+                  ['CD4 Treg', 'CD4 Tconv EM', 'CD8 Tconv'], ['PD-1', 'CD69', 'CD28'], 'human')
+    for m in ('PD-1', 'CD69'):
+        treg = _source(defs, f'{m}+ (CD4 Treg)')['population']
+        assert treg.endswith('/Naïve CD4 Tconv')
+        assert treg == _source(defs, f'{m}+ (CD4 Tconv EM)')['population']
+        assert _source(defs, f'{m}+ (CD8 Tconv)')['population'].endswith('/Naïve CD8 Tconv')
+    assert _source(defs, 'CD28+ (CD8 Tconv)').get('algorithm') != 'upper_edge'
+
+
+def test_a_tail_fraction_of_one_subset_does_not_move_the_shared_threshold():
+    g = _mouse_model()['PD-1+ (CD4 Treg)']
+    g['gate_param']['tail_fraction'] = .01
+    expression._share_naive_tail(g)
+    assert 'tail_fraction' not in g['gate_param']
+    assert g['gate_param']['replicate_x']['otherwise']['tail'] == .01
+
+
+def _naive_run(n_naive=3000, naive_8=.3):
+    """CD4 and CD8 cells, naive or memory, with a marker on the memory cells."""
+    r = np.random.default_rng(1)
+    data = np.column_stack([
+        np.r_[np.zeros(n_naive), np.ones(2000), np.full(3000, 2.), np.full(2000, 3.)],
+        np.r_[r.normal(.3, .05, n_naive), r.normal(.55, .12, 2000), r.normal(naive_8, .05, 3000),
+              r.normal(.55, .12, 2000)]])
+
+    def split(name, parent, at, below, above):
+        return _gate(name, 'cells', 'mixture', parent, {below: 'below', above: 'above'},
+                     fixed_threshold_x=at)
+
+    def marker(name, parent, source, beside):
+        return _gate(name, 'PD-1', 'replicate', parent, replicate_x={
+            'population': source, 'algorithm': 'upper_edge', 'beside': {'population': beside},
+            'otherwise': {'algorithm': 'mixture'}})
+
+    defs = [split('T', None, 1.5, 'CD4', 'CD8'), split('four', 'T/CD4', .5, 'naive', 'memory'),
+            split('eight', 'T/CD8', 2.5, 'naive8', 'memory8'),
+            marker('a', 'four/memory', 'four/naive', 'eight/naive8'),
+            marker('b', 'T/CD4', 'four/naive', 'eight/naive8'),
+            marker('c', 'T/CD8', 'eight/naive8', 'four/naive')]
+    result = ag.run_gating(defs, data, {'cells': 0, 'PD-1': 1})
+    return result, ' '.join(str(s) for s in result.status.values())
+
+
+def test_trained_subsets_have_one_threshold_from_naive_cells():
+    result, _notes = _naive_run()
+    assert _threshold(result, 'a') == pytest.approx(EDGE, abs=.02)
+    assert _threshold(result, 'a') == _threshold(result, 'b')
+    result, notes = _naive_run(naive_8=.5)          # naive CD8 cells carry the marker
+    assert _threshold(result, 'c') == _threshold(result, 'a')
+    assert 'naive8 carry it; threshold of naive' in notes
+
+
+def test_with_too_few_naive_cells_the_earlier_method_is_used():
+    result, notes = _naive_run(n_naive=60)
+    assert 'only 60 cells of naive, too few for its threshold' in notes
+    assert abs(_threshold(result, 'b') - EDGE) > .02
+    assert 'rests on only 300 cells of naive' in _naive_run(n_naive=300)[1]
+
+
+def test_the_naive_source_follows_renames_copies_and_deletions():
+    import ag_review
+    defs = list(_mouse_model().values())
+    old = NAIVE_8.split('/')[0]
+    gate = next(g for g in defs if g['gate_name'] == 'PD-1+ (CD4 Treg)')
+    assert old in ag.gate_dependencies(gate, ag.gates_by_name(defs))
+    ag_review.rename_references(defs, old, 'eight')
+    next(g for g in defs if g['gate_name'] == old)['gate_name'] = 'eight'
+    src = gate['gate_param']['replicate_x']
+    assert src['beside']['population'] == 'eight/Naïve CD8'
+    assert 'PD-1+ (CD4 Treg)' not in ag_review._clear_sources(defs, {'eight'})
+    assert 'beside' not in src and src['population'] == NAIVE_4
+    assert 'PD-1+ (CD4 Treg)' in ag_review._clear_sources(defs, {NAIVE_4.split('/')[0]})
