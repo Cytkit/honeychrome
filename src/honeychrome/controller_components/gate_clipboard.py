@@ -104,6 +104,22 @@ def copy_gates(gating, names, below=False, sample_gates=None):
     return GateClipboard(copied) if copied else None
 
 
+def _numbered(name, taken):
+    """*name*, followed by the first free number if it is in use."""
+    if name not in taken:
+        return name
+    number = 2
+    while f'{name} {number}' in taken:
+        number += 1
+    return f'{name} {number}'
+
+
+def name_in_population(name, population, taken):
+    """The name for a new gate or quadrant *name* in *population*: unchanged
+    if free, otherwise with the population added."""
+    return _numbered(f'{name} ({population})' if name in taken else name, taken)
+
+
 def name_for_copy(name, copied, target, taken):
     """The name for *name*, a copied gate or one of its quadrants, in
     population *target*. It is unchanged if free. Otherwise the target is
@@ -114,14 +130,7 @@ def name_for_copy(name, copied, target, taken):
     base = name
     for ancestor in copied.ancestors:
         base = base.removesuffix(f' ({ancestor})') or base
-    if target != copied.source:
-        name = f'{base} ({target})'
-        if name not in taken:
-            return name
-    number = 2
-    while f'{name} {number}' in taken:
-        number += 1
-    return f'{name} {number}'
+    return _numbered(f'{base} ({target})' if target != copied.source else name, taken)
 
 
 def quadrant_signs(quadrant):

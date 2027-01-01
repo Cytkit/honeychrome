@@ -230,6 +230,25 @@ def test_quadrants_get_names_of_their_own_and_keep_them(app):
     assert app.count(f'{quadrant} (High)') < high
 
 
+def test_quadrants_drawn_on_the_same_channels_keep_their_own_counts(app):
+    for population in ('Low', 'High', 'High'):
+        app.widget(population).new_quadrant_gate()
+    names = app.names()
+    assert len(names) == len(set(names))
+    quadrant = f'{app.x}+ {app.y}+'
+    assert app.parent(quadrant) == 'Q1'     # the first keep the names of their channels
+    assert app.parent(f'{quadrant} (High)') == 'Q2'
+    assert app.parent(f'{quadrant} (High) 2') == 'Q3'
+    for gate, population in (('Q1', 'Low'), ('Q2', 'High'), ('Q3', 'High')):
+        quadrants = list(app.gating.get_gate(gate).quadrants)
+        assert sum(app.count(q) for q in quadrants) == app.count(population)
+
+    # and after one of them is moved
+    app.widget('High').update_quad(app.widget('High').rois[0])
+    app.bus.changedGatingHierarchy.emit(MODE, 'Q2')
+    assert sum(app.count(q) for q in app.gating.get_gate('Q1').quadrants) == app.count('Low')
+
+
 def test_gates_below_a_quadrant_follow_its_copy(app):
     app.add(app.make('quadrant', 'Q'))
     quadrant = f'{app.x}+ {app.y}-'
