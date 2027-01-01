@@ -13,7 +13,9 @@ from honeychrome.controller_components import boolean_gates
 from honeychrome.controller_components.functions import (
     define_ellipse_gate, define_polygon_gate, define_quad_gates, define_range_gate, define_rectangle_gate,
 )
-from honeychrome.controller_components.gate_clipboard import CLIPBOARD_KEY, GateCopyPaste
+from honeychrome.controller_components.gate_clipboard import (
+    CLIPBOARD_KEY, GateCopyPaste, separate_quadrant_names,
+)
 from honeychrome.controller_components.gml_functions_mod_from_flowkit import from_gml, to_gml
 from honeychrome.view_components import cytometry_plot_widget, gating_hierarchy_widget
 from honeychrome.view_components.cytometry_grid_widget import CytometryGridWidget
@@ -247,6 +249,58 @@ def test_quadrants_drawn_on_the_same_channels_keep_their_own_counts(app):
     app.widget('High').update_quad(app.widget('High').rois[0])
     app.bus.changedGatingHierarchy.emit(MODE, 'Q2')
     assert sum(app.count(q) for q in app.gating.get_gate('Q1').quadrants) == app.count('Low')
+
+
+def saved_with_shared_quadrant_names(app):
+    """The path of an experiment saved with quadrant gates of the same
+    quadrant names in 'Low' and 'High', with a version of its own of the
+    second one for a sample."""
+    for population in ('Low', 'High'):
+        app.add(app.make('quadrant', f'Q {population}'), population)
+    app.controller.custom_sample_gates['raw'] = {'Raw/a.fcs': {'Q High': app.make('quadrant', 'Q High')}}
+    app.controller.save_experiment()
+    return app.controller.experiment.experiment_path
+
+
+def test_an_experiment_saved_with_shared_quadrant_names_gets_its_counts_right(app):
+    c = app.controller
+    path = saved_with_shared_quadrant_names(app)
+    events, high, low = c.raw_event_data.copy(), app.count('High'), app.count('Low')
+    c.load_experiment(path)
+    gating = c.raw_gating
+    plain = {f'{app.x}{a} {app.y}{b}' for a in '+-' for b in '+-'}
+    assert set(gating.get_gate('Q Low').quadrants) == plain
+    assert set(gating.get_gate('Q High').quadrants) == {f'{name} (High)' for name in plain}
+    assert set(c.custom_sample_gates['raw']['Raw/a.fcs']['Q High'].quadrants) == {f'{name} (High)' for name in plain}
+
+    c.raw_event_data = events
+    c.set_mode('Raw Data')
+    c.initialise_data_for_cytometry_plots(force_recalc_histograms=True)
+    counts = {name: int(mask.sum()) for name, mask in c.data_for_cytometry_plots_raw['gate_membership'].items()}
+    assert sum(counts[name] for name in plain) == low
+    assert sum(counts[f'{name} (High)'] for name in plain) == high
+
+    # one message names the renamed gate, and only that one
+    assert len(app.warnings) == 1
+    assert '"Q High" in "High"' in app.warnings[0] and '"Q Low"' not in app.warnings[0]
+
+    # once saved with the new names there is nothing to rename
+    c.save_experiment()
+    c.load_experiment(path)
+    assert set(c.raw_gating.get_gate('Q High').quadrants) == {f'{name} (High)' for name in plain}
+    assert len(app.warnings) == 1
+
+
+def test_the_quadrant_gate_with_gates_below_it_keeps_its_names(app):
+    for population in ('Low', 'High'):
+        app.gating.add_gate(app.make('quadrant', f'Q {population}'), ('root', population))
+    quadrant = f'{app.x}+ {app.y}+'
+    app.gating.add_gate(app.make('rectangle', 'Inner'), ('root', 'High', 'Q High', quadrant))
+    renamed = separate_quadrant_names(app.gating)
+    assert [(gate, population) for gate, population, _names in renamed] == [('Q Low', 'Low')]
+    assert app.parent('Inner') == quadrant
+    assert app.parent(quadrant) == 'Q High'
+    assert separate_quadrant_names(app.gating) == []
 
 
 def test_gates_below_a_quadrant_follow_its_copy(app):

@@ -44,6 +44,7 @@ from multiprocessing import shared_memory
 import time
 
 from honeychrome.controller_components.boolean_gates import evaluation_order, is_boolean, members, with_dependents
+from honeychrome.controller_components.gate_clipboard import separate_quadrant_names
 from honeychrome.controller_components.per_sample_gating_functions import install_custom_gate, copy_gate_geometry, serialize_custom_sample_gates
 from honeychrome.experiment_model import ExperimentModel, check_fcs_matches_experiment
 from honeychrome.controller_components.functions import apply_gates_in_place, gate_lookup_tables, apply_transfer_matrix, build_transfer_matrix, generate_transformations, update_transforms, initialise_hists, calc_hists, calc_stats, initialise_stats, assign_default_transforms, define_quad_gates, define_range_gate, define_polygon_gate, define_rectangle_gate, define_ellipse_gate, add_recent_file, empty_queue_nowait, define_process_plots, get_set_or_initialise_label_offset, sample_from_fcs, build_display_label_map, ensure_af_channels, sync_af_index_transform, resolve_base_gate, gate_channels, prune_gating_to_channels, prune_plots_to_channels
@@ -229,6 +230,9 @@ class Controller(QObject):
         self.experiment_dir = self.experiment.generate_subdirs()
         self.current_mode = 'raw'
         self.initialise_ephemeral_data()
+        quadrant_warning = self.separate_quadrant_names()
+        if quadrant_warning and self.bus is not None:
+            self.bus.warningMessage.emit(quadrant_warning)
         logger.info(f'Controller: new experiment created {self.experiment_dir}')
 
     def _load_cleaned_events(self):
@@ -358,12 +362,12 @@ class Controller(QObject):
         self.initialise_ephemeral_data()
         self._load_cleaned_events()
         self._load_autospectral_variants()
-        af_warning = self.cache_all_af_profiles()
-        if af_warning:
+        messages = [m for m in (self.separate_quadrant_names(), self.cache_all_af_profiles()) if m]
+        if messages:
             if self.warning_collector is not None:
-                self.warning_collector.append(af_warning)
+                self.warning_collector.extend(messages)
             elif self.bus is not None:
-                self.bus.warningMessage.emit(af_warning)
+                self.bus.warningMessage.emit('\n\n'.join(messages))
         self.initialise_af_matrices()
 
         logger.info(f'Controller: experiment loaded {self.experiment_dir}')
@@ -855,6 +859,28 @@ class Controller(QObject):
                             sample_path, {})[gate_name] = gate
                     except Exception as e:
                         logger.warning(f'_load_custom_sample_gates: {gate_name!r} for {sample_path} ({e})')
+
+    def separate_quadrant_names(self):
+        """Give every quadrant of the opened experiment a name of its own, so
+        that each shows its own count, and recalculate the lookup tables of the
+        tabs where this changed a name. Returns what was renamed, for the user,
+        or '' when there was nothing to rename."""
+        lines = []
+        for scope, tab, gating in (('raw', 'Raw Data', self.raw_gating),
+                                   ('unmixed', 'Unmixed Data', self.unmixed_gating)):
+            renamed = separate_quadrant_names(gating, self.custom_sample_gates.get(scope))
+            if renamed:
+                self.calculate_lookup_tables(mode=scope)
+                logger.info(f'Controller: renamed {scope} quadrants {renamed}')
+            lines += [f'{tab}, "{gate}" in "{population}": now ' + ', '.join(f'"{name}"' for name in names.values())
+                      for gate, population, names in renamed]
+        if not lines:
+            return ''
+        return ('This experiment has quadrant gates on the same two channels in several populations. Their '
+                'quadrants had the same names, so they all showed the counts of one gate. These quadrants were '
+                'renamed and now show their own counts:\n\n' + '\n'.join(lines) + '\n\n'
+                'Plots, NOT and AND gates and statistics that use the old names now refer to the quadrant gate '
+                'that kept them. Please check that this is the population you want.')
 
     def _sync_custom_gate_from_strategy(self, scope, gate_name):
         """Refresh the stored per-sample custom gate for ``gate_name`` from the

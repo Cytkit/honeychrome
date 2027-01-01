@@ -144,6 +144,43 @@ def _rename_quadrants(gate, names):
     gate.quadrants = {q.id: q for q in gate.quadrants.values()}
 
 
+def separate_quadrant_names(gating, sample_gates=None):
+    """Give quadrants that share their names with those of another quadrant
+    gate names of their own, as an experiment saved with such gates shows the
+    counts of one of them for both.
+
+    One gate keeps the names: that with gates below its quadrants, else the
+    one nearest the root, else the first. Everything that refers to the
+    quadrants by name, such as plots, stays with it. The quadrants of the
+    others are named after their population, in *gating* and in *sample_gates*
+    ({sample: {gate name: gate}}).
+
+    Returns [(quadrant gate, population, {old name: new name})] of the
+    renamed ones.
+    """
+    nodes = [node for node in gating._gate_tree.descendants if node.gate_type == 'QuadrantGate']
+    nodes.sort(key=lambda node: (not any(quadrant.children for quadrant in node.children), node.depth))
+    taken = {'root'} | {name for name, _path in gating.get_gate_ids()}
+    kept, renamed = set(), []
+    for node in nodes:
+        name, population = node.name, node.parent.name
+        quadrants = list(node.gate.quadrants)
+        if not kept & set(quadrants):
+            kept.update(quadrants)
+            continue
+        new_names = {}
+        for quadrant in quadrants:
+            new_names[quadrant] = name_in_population(quadrant, population, taken)
+            taken.add(new_names[quadrant])
+            path = tuple(ancestor.name for ancestor in node.path)
+            gating.rename_gate(quadrant, new_names[quadrant], gate_path=path)
+        for gates in (sample_gates or {}).values():
+            if name in gates:
+                _rename_quadrants(gates[name], new_names)
+        renamed.append((name, population, new_names))
+    return renamed
+
+
 def swap_axes(gate):
     """Exchange the x and y axes of a two-channel gate, in place. It holds
     the same events, drawn on a plot with its axes the other way round."""
