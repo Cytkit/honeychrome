@@ -90,7 +90,8 @@ MIN_EVENTS = 200
 # panel or one goal against another are offered, within the range tested: the
 # positivity boundary (spread kappa, unstained quantile and margin) and the
 # plausibility floor move some panels' rows more and others' less, smooth
-# updates trade accuracy for time, their consensus mode keeps only the
+# updates trade accuracy for time (their number of rounds too: at least six,
+# the round from which the gates are lifted), their consensus mode keeps only the
 # corrections the rounds agree on at the cost of the rest, and the
 # shared-direction check removes co-expression at some cost in accuracy. The
 # other settings stay at their defaults: moving them was worse or made no
@@ -103,6 +104,7 @@ EXPOSED_SETTINGS = (
      0.003, 0.01, 0.001, 3),
     ('shared_direction', 'Shrink coefficients unrelated dyes share (co-expression)', 'bool', None, None, None, None),
     ('smooth_updates', 'Smooth updates (rounds averaged; slower)', 'bool', None, None, None, None),
+    ('smooth_rounds', 'Smooth updates: rounds', 'int', 6, 40, 1, None),
     ('smooth_mode', 'Smooth updates: keep',
      (('damped', 'Every round\'s result, averaged'), ('consensus', 'Only corrections the rounds agree on')),
      None, None, None, None),

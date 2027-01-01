@@ -77,6 +77,10 @@ _SETTING_HELP = {
     'smooth_updates': (
         'Correct in several rounds on different halves of the events and move only part of the way each time, so '
         'that the noise of one round is not adopted. Slower.'),
+    'smooth_rounds': (
+        'With Smooth updates: how many rounds to run. 10 is enough when the base spectra come from single-stained '
+        'controls of this experiment. Try 20 when they come from a spectral library, as they then start further '
+        'from the right answer. The time needed rises with the number of rounds.'),
     'smooth_mode': (
         'With Smooth updates: use the average of the rounds, or keep only the corrections that most rounds agree '
         'on, which is stricter.'),
