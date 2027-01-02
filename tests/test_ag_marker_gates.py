@@ -827,6 +827,7 @@ def test_cd4_and_cd8_have_their_own_cd44_threshold_and_tregs_copy_it():
 # -- activation markers on T cells, calculated on naive cells ------------------------
 
 EDGE = .3 + 3.09 * .05
+TAIL = .3 + 3.72 * .05        # robust tail at the default tail fraction
 
 
 def test_the_upper_edge_follows_the_negative_cells():
@@ -875,11 +876,12 @@ def test_the_subsets_of_a_lineage_share_the_threshold_of_its_naive_cells():
     defs = _mouse_model()
     for on in ('CD4 Treg', 'CD4 Tconv', 'Memory CD4 Tconv'):
         src = _source(defs, f'PD-1+ ({on})')
-        assert (src['population'], src['algorithm']) == (NAIVE_4, 'upper_edge')
+        assert (src['population'], src['algorithm']) == (NAIVE_4, 'robust_tail')
         assert src['beside'] == {'population': NAIVE_8} and src['otherwise']['algorithm']
+        assert src['at_least_above'] == expression.NAIVE_ABOVE
         assert not backgating._movable(defs[f'PD-1+ ({on})'], 'x')
     assert _source(defs, 'PD-1+ (CD8 Tconv)')['population'] == NAIVE_8
-    assert _source(defs, 'CD127+ (CD4 Tconv)').get('algorithm') != 'upper_edge'   # on naive cells
+    assert _source(defs, 'CD127+ (CD4 Tconv)').get('algorithm') != 'robust_tail'   # on naive cells
     assert 'otherwise' not in _source(defs, NAIVE_4.split('/')[0])
     plain = _model(['CD4 Tconv', 'CD4 Treg'], ['PD-1'], ['CD4 Treg', 'CD4 Tconv'], ['PD-1'])
     assert not any('otherwise' in _source(plain, g) for g in plain)
@@ -895,7 +897,7 @@ def test_human_panels_use_the_cd45ra_ccr7_cells():
         assert treg.endswith('/Naïve CD4 Tconv')
         assert treg == _source(defs, f'{m}+ (CD4 Tconv EM)')['population']
         assert _source(defs, f'{m}+ (CD8 Tconv)')['population'].endswith('/Naïve CD8 Tconv')
-    assert _source(defs, 'CD28+ (CD8 Tconv)').get('algorithm') != 'upper_edge'
+    assert _source(defs, 'CD28+ (CD8 Tconv)').get('algorithm') != 'robust_tail'
 
 
 def test_a_tail_fraction_of_one_subset_does_not_move_the_shared_threshold():
@@ -920,7 +922,7 @@ def _naive_run(n_naive=3000, naive_8=.3):
 
     def marker(name, parent, source, beside):
         return _gate(name, 'PD-1', 'replicate', parent, replicate_x={
-            'population': source, 'algorithm': 'upper_edge', 'beside': {'population': beside},
+            'population': source, 'algorithm': 'robust_tail', 'beside': {'population': beside},
             'otherwise': {'algorithm': 'mixture'}})
 
     defs = [split('T', None, 1.5, 'CD4', 'CD8'), split('four', 'T/CD4', .5, 'naive', 'memory'),
@@ -934,17 +936,42 @@ def _naive_run(n_naive=3000, naive_8=.3):
 
 def test_trained_subsets_have_one_threshold_from_naive_cells():
     result, _notes = _naive_run()
-    assert _threshold(result, 'a') == pytest.approx(EDGE, abs=.02)
+    assert _threshold(result, 'a') == pytest.approx(TAIL, abs=.02)
     assert _threshold(result, 'a') == _threshold(result, 'b')
     result, notes = _naive_run(naive_8=.5)          # naive CD8 cells carry the marker
     assert _threshold(result, 'c') == _threshold(result, 'a')
     assert 'naive8 carry it; threshold of naive' in notes
 
 
+def test_some_naive_cells_stay_above_the_threshold():
+    """A wide background can place the tail above all naive cells."""
+    r = np.random.default_rng(1)
+
+    def thresholds(naive):
+        data = np.column_stack([np.r_[np.zeros(len(naive)), np.ones(2000)],
+                                np.r_[naive, r.normal(.55, .1, 2000)]])
+        split = _gate('T', 'cells', 'mixture', None, {'naive': 'below', 'memory': 'above'},
+                      fixed_threshold_x=.5)
+        gates = [_gate(name, 'PD-1', 'replicate', 'T/memory', replicate_x={
+            'population': 'T/naive', 'algorithm': 'robust_tail', **limit})
+            for name, limit in (('free', {}), ('limited', {'at_least_above': .005}))]
+        out = ag.run_gating([split, *gates], data, {'cells': 0, 'PD-1': 1})
+        return _threshold(out, 'free'), _threshold(out, 'limited')
+
+    wide = r.normal(.3, .05, 3000)
+    wide = wide[abs(wide - .3) < .12]          # bounded: the tail lies above every cell
+    free, limited = thresholds(wide)
+    assert np.mean(wide > free) == 0
+    assert .005 <= np.mean(wide > limited) < .008        # the highest events are trimmed first
+    # A threshold below the limit stays as it is.
+    free, limited = thresholds(np.r_[r.normal(.3, .05, 3000), r.normal(.7, .05, 100)])
+    assert free == limited
+
+
 def test_with_too_few_naive_cells_the_earlier_method_is_used():
     result, notes = _naive_run(n_naive=60)
     assert 'only 60 cells of naive, too few for its threshold' in notes
-    assert abs(_threshold(result, 'b') - EDGE) > .02
+    assert abs(_threshold(result, 'b') - TAIL) > .02
     assert 'rests on only 300 cells of naive' in _naive_run(n_naive=300)[1]
 
 

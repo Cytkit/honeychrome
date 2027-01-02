@@ -66,6 +66,8 @@ STEADIER = {'MAIT': 'CD4 Tconv'}
 NAIVE = {'CD4': ('Na\u00efve CD4 Tconv',), 'CD8': ('Na\u00efve CD8', 'Na\u00efve CD8 Tconv')}
 ON_NAIVE = ('CD2', 'CD3', 'TCRab', 'TCRbeta', 'CD5', 'CD6', 'CD7', 'CD27', 'CD28', 'CD31', 'CD45',
             'CD45RA', 'CD45RB', 'CD62L', 'CD90', 'CD90.2', 'CD127', 'CCR7', 'Bcl-2', 'LEF1', 'TCF1')
+# At least this share of the naive cells stays above such a threshold.
+NAIVE_ABOVE = 0.005
 
 # Markers with a rule of their own, by the population that is split:
 #   marker     the marker whose threshold it sets
@@ -717,11 +719,11 @@ def _share_naive_tail(gate_def: dict) -> None:
 def naive_threshold(gate_def: dict, reason: dict, gate_defs: list[dict], channel_map: dict,
                     types: dict, table: ExpressionTable) -> tuple[dict, dict]:
     """(definition, reasons) in which the thresholds of activation markers on
-    CD4 or CD8 T cells are the upper edge of the naive cells of that lineage
-    (ag_core.threshold_upper_edge), the same for all its subsets, regulatory T
-    cells included. Naive cells hardly carry these markers, so their edge is
-    steadier than a threshold calculated on activated cells, and the subsets
-    can be compared.
+    CD4 or CD8 T cells are the robust tail of the naive cells of that lineage
+    (ag_core.threshold_robust_tail), the same for all its subsets, regulatory T
+    cells included. Naive cells are largely negative for these markers, so
+    their tail is steadier than a threshold calculated on activated cells, and
+    the subsets can be compared.
 
     Left as they are: thresholds set by hand, with a rule for the marker or on
     one side of the gate's other marker; the markers of the gate of the naive
@@ -730,8 +732,10 @@ def naive_threshold(gate_def: dict, reason: dict, gate_defs: list[dict], channel
 
     When the gates are trained, the threshold of the other lineage's naive
     cells ('beside') is used where it is clearly lower: naive CD8 T cells of
-    mice carry CD103. Where naive cells are too few, 'otherwise' holds how the
-    threshold is calculated without them (ag_core.without_naive_cells)."""
+    mice carry CD103. The threshold leaves at least NAIVE_ABOVE of the naive
+    cells above it ('at_least_above'): where their background is wide, the tail
+    can lie above all T cells. Where naive cells are too few, 'otherwise' holds
+    how the threshold is calculated without them (ag_core.without_naive_cells)."""
     lineage = t_cell_lineage(gate_def, gate_defs, types)
     gp = gate_def.get('gate_param') or {}
     if lineage is None or gate_def.get('algorithm') == ag_core.ALGORITHM_IMPORTED \
@@ -774,13 +778,14 @@ def naive_threshold(gate_def: dict, reason: dict, gate_defs: list[dict], channel
                      'components': gp.pop(f'mixture_components{s}', None),
                      'cut': gp.pop(f'mixture_cut{s}', None)}
         gp[f'replicate_{axis}'] = {
-            'population': own, 'algorithm': ag_core.ALGORITHM_UPPER_EDGE,
+            'population': own, 'algorithm': 'robust_tail',
+            'at_least_above': NAIVE_ABOVE,
             **({'beside': {'population': beside}} if beside else {}),
             'otherwise': {k: v for k, v in otherwise.items() if v is not None}}
         _set_algorithm(out, axis, ag_core.ALGORITHM_REPLICATE)
         if s:
             gp[ag_core.boundary_shape_key(gate_def, axis)] = ag_core.BOUNDARY_STRAIGHT
-        reason[axis] = f"upper edge of the naive {lineage} T cells, the same for all {lineage} T cells"
+        reason[axis] = f"robust tail of the naive {lineage} T cells, the same for all {lineage} T cells"
     _share_naive_tail(out)
     _finish_axes(out)
     return out, reason

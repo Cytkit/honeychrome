@@ -98,11 +98,14 @@ as many of those widths as the <b>tail fraction</b> asks for.</li>
 cells carry: the lower edge of the positive population, leaving the tail
 fraction of it below the threshold.</li>
 <li><b>upper_edge</b>: the upper edge of cells that are nearly all negative,
-measured on the upper side of their peak. Gates built from marker names use it
-for the activation markers of CD4 and CD8 T cells: the threshold is calculated
+measured on the upper side of their peak.</li>
+<li><b>Activation markers of CD4 and CD8 T cells</b>: in gates built from marker
+names, the threshold is the robust_tail, calculated
 once on the naive cells of the lineage and used for all its subsets, regulatory
 T cells included. Where naive cells carry the marker, as CD103 on CD8 T cells of
-mice, the threshold of the other lineage is used. With fewer than 100 naive
+mice, the threshold of the other lineage is used. At least 0.5% of the naive
+cells stay above the threshold, which could otherwise lie above all T cells where
+their background is wide. With fewer than 100 naive
 cells, as in gut alone, the threshold is calculated as it was without them: train
 such samples together with spleen or lymph nodes. Include the naive cells in the
 populations to gate.</li>

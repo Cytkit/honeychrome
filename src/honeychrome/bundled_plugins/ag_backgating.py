@@ -397,14 +397,15 @@ def backgate_checks(gate_defs: list[dict], result, data: np.ndarray, channel_ind
 
 def _movable(gate_def: dict, axis: str) -> bool:
     """Whether backgating may move a threshold: not a copied, imported or
-    manual one, nor one with a place of its own (dim | bright and naive | memory
-    cuts, second cut on lineage markers)."""
+    manual one, one taken from naive T cells, nor one with a place of its own
+    (dim | bright and naive | memory cuts, second cut on lineage markers)."""
     gp = gate_def.get('gate_param') or {}
     if axis == RATIO:
         return True
+    source = gp.get(f'replicate_{axis}') or {}
     cuts = [gp.get(f'mixture_cut_{axis}')] + ([gp.get('mixture_cut')] if axis == 'x' else [])
     return (is_threshold_gate(gate_def) and gate_def.get('algorithm') != ag_core.ALGORITHM_IMPORTED
-            and (gp.get(f'replicate_{axis}') or {}).get('algorithm') != ag_core.ALGORITHM_UPPER_EDGE
+            and source.get('algorithm') != ag_core.ALGORITHM_UPPER_EDGE and not source.get('otherwise')
             and gp.get(f'fixed_threshold_{axis}') is None and not gp.get(f'fixed_curve_{axis}')
             and not {ag_core.MIXTURE_CUT_SEPARATE, ag_core.MIXTURE_CUT_NAIVE} & set(cuts)
             and not gp.get('clean_up'))

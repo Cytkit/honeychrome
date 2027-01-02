@@ -275,11 +275,12 @@ NAIVE_BELOW = 2.0
 NAIVE_MAIN = 0.5
 NAIVE_TAIL = 0.01
 NAIVE_GROUPS = (0.4, 0.6)
-# Upper edge of naive T cells for activation markers (threshold_upper_edge, and
-# ag_expression.naive_threshold). EDGE_TAIL: smallest share of the cells beyond
-# it. Density peaks count from EDGE_PEAK of the highest; two are two groups of
-# cells where the density between them falls below EDGE_VALLEY of the lower one
-# and each side holds EDGE_GROUP of the cells. At least EDGE_MIN_EVENTS naive
+# Upper edge of cells that hardly carry a marker (threshold_upper_edge), and the
+# naive T cells for activation markers (ag_expression.naive_threshold).
+# EDGE_TAIL: smallest share of the cells beyond the edge. Density peaks count
+# from EDGE_PEAK of the highest; two are two groups of cells where the density
+# between them falls below EDGE_VALLEY of the lower one and each side holds
+# EDGE_GROUP of the cells. At least EDGE_MIN_EVENTS naive
 # cells, with a note below EDGE_FEW_EVENTS. A threshold EDGE_CARRIED above that
 # of the naive cells of the other lineage means that naive cells carry the
 # marker.
@@ -3768,7 +3769,7 @@ def without_naive_cells(gate_def: dict, result: 'GatingResult', by_name: dict,
     says where there are fewer than EDGE_MIN_EVENTS of them."""
     out = gate_def
     for axis, src in replicate_sources(gate_def).items():
-        if not src or src.get('algorithm') != ALGORITHM_UPPER_EDGE or not src.get('otherwise'):
+        if not src or not src.get('otherwise'):
             continue
         gate, population = split_population_key(src['population'], by_name)
         mask = result.population_mask(gate, population)
@@ -3799,6 +3800,13 @@ def without_naive_cells(gate_def: dict, result: 'GatingResult', by_name: dict,
         if not two or axis == 'x':
             out['algorithm'] = before['algorithm']
     return out
+
+
+def _limited(threshold: float, values: np.ndarray, src: dict) -> float:
+    """*threshold*, lowered where fewer of *values* than the replicate source's
+    'at_least_above' (a share) lie above it."""
+    share = src.get('at_least_above')
+    return threshold if share is None else min(threshold, float(np.quantile(values, 1.0 - share)))
 
 
 def fix_replicated_axes(gate_def: dict, data: np.ndarray, channel_index: dict,
@@ -3874,9 +3882,8 @@ def fix_replicated_axes(gate_def: dict, data: np.ndarray, channel_index: dict,
             calc = crop_to_region(values, params['axis_lo'], params['axis_hi'])
             if len(calc) < MIN_EVENTS:
                 calc = values
-            t = compute_threshold(calc, algo, params)
-            beside = (src.get('beside') or {}).get('population') \
-                if algo == ALGORITHM_UPPER_EDGE else None
+            t = _limited(compute_threshold(calc, algo, params), values, src)
+            beside = (src.get('beside') or {}).get('population')
             if beside:
                 here, there = split_population_key(key, result.masks), \
                     split_population_key(beside, result.masks)
@@ -3884,8 +3891,9 @@ def fix_replicated_axes(gate_def: dict, data: np.ndarray, channel_index: dict,
                 other = np.empty(0) if mask is None else trim_quantiles(
                     np.asarray(data)[mask, channel_index[channel]], q)
                 if len(other) >= EDGE_MIN_EVENTS:
-                    t_other = compute_threshold(
-                        crop_to_region(other, params['axis_lo'], params['axis_hi']), algo, params)
+                    t_other = _limited(compute_threshold(
+                        crop_to_region(other, params['axis_lo'], params['axis_hi']), algo, params),
+                        other, src)
                     if t - t_other > EDGE_CARRIED:
                         t = t_other
                         if notes is not None:
