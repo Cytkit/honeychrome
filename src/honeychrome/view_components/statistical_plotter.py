@@ -6,6 +6,7 @@ from honeychrome.controller_components.job_gate import acquire_job, guard_while_
 from honeychrome.controller_components.statistical_controller import StatisticsCalculator
 import honeychrome.settings as settings
 from honeychrome.view_components.busy_cursor import with_busy_cursor
+from honeychrome.view_components.exportable_plot_widget import write_export
 
 from PySide6.QtCore import Qt, QPoint, QRect, QSize
 
@@ -141,10 +142,17 @@ class StatisticalComparisonWidget(QWidget):
         main_layout.addStretch(100)
 
         self.sample_set_combo = QComboBox()
+        self.sample_set_combo.setToolTip('The samples to compare: a flat list of samples, or folders as groups.')
         self.plot_type_combo = QComboBox()
+        self.plot_type_combo.setToolTip('The kind of chart to draw.')
         self.gate_combo = QComboBox()
+        self.gate_combo.setToolTip('The population (gate) to compare between the samples.')
         self.statistic_combo = QComboBox()
+        self.statistic_combo.setToolTip(
+            'What to measure: the size of the population, as a percentage or a number of events, or the intensity'
+            ' of a marker in it.')
         self.channel_combo = QComboBox()
+        self.channel_combo.setToolTip('The marker whose intensity is measured.')
         self.channel_combo.setMaxVisibleItems(100)
         self.channel_combo.setStyleSheet("""
             QComboBox { 
@@ -153,6 +161,7 @@ class StatisticalComparisonWidget(QWidget):
         """)
 
         self.create_button = QPushButton("Calculate!")
+        self.create_button.setToolTip('Calculate the statistic for every chosen sample and draw the chart.')
 
         # menu_layout = QHBoxLayout(menu)
         menu_layout = FlowLayout(menu)
@@ -317,7 +326,11 @@ class StatisticalComparisonWidget(QWidget):
             return
         # add to statistics specification; only the new comparison is calculated
         self.controller.experiment.statistics.append(statistics_comparison)
-        self._start_statistics(token, only_new=True)
+        try:
+            self._start_statistics(token, only_new=True)
+        except Exception:
+            self.controller.experiment.statistics.pop()
+            raise
 
     def refresh_statistical_comparisons(self):
         token = acquire_job(self.controller, 'Simple Stats')
@@ -325,10 +338,17 @@ class StatisticalComparisonWidget(QWidget):
             self._start_statistics(token)
 
     def _start_statistics(self, token, only_new=False):
+        try:
+            calculator = StatisticsCalculator(self.bus, self.controller, only_new=only_new)
+        except Exception as e:
+            # no thread will run to release the token, so other jobs would stay blocked
+            token.release()
+            self.bus.statusMessage.emit(f'Statistics failed: {e}')
+            raise
         self._job_token = token
         self.setEnabled(False)
         self.thread = QThread()
-        self.statistics_calculator = StatisticsCalculator(self.bus, self.controller, only_new=only_new)
+        self.statistics_calculator = calculator
         self.statistics_calculator.moveToThread(self.thread)
         self.thread.started.connect(self.statistics_calculator.run)
         self.statistics_calculator.finished.connect(self.thread.quit)
@@ -391,10 +411,14 @@ class StatisticsPlotWidget(QWidget):
         self.canvas.setFixedSize(800, 600)
 
         self.delete_button = QPushButton('Delete')
+        self.delete_button.setToolTip('Remove this chart.')
         self.delete_button.clicked.connect(self.delete_plot)
         self.export_graphic_button = QPushButton('Export Graphic')
+        self.export_graphic_button.setToolTip('Save this chart as an image file.')
         self.export_graphic_button.clicked.connect(self.export_graphic)
         self.export_csv_button = QPushButton('Export CSV')
+        self.export_csv_button.setToolTip(
+            'Save the numbers behind this chart as a CSV file, which opens in a spreadsheet.')
         self.export_csv_button.clicked.connect(self.export_csv)
         buttons_layout = QVBoxLayout()
         buttons_layout.addWidget(plot_label)
@@ -418,12 +442,16 @@ class StatisticsPlotWidget(QWidget):
             self.deleteLater()
 
     def export_graphic(self):
-        self.figure.savefig(f"{self.controller.experiment_dir /self.export_filename}.{settings.graphics_export_format_retrieved}", bbox_inches="tight")
+        path = f"{self.controller.experiment_dir /self.export_filename}.{settings.graphics_export_format_retrieved}"
+        if not write_export(self, path, lambda: self.figure.savefig(path, bbox_inches="tight")):
+            return
         QMessageBox.information(self, "Exported", f"Exported {settings.graphics_export_format_retrieved} graphic file: \n{self.export_filename}.{settings.graphics_export_format_retrieved}\nto {self.controller.experiment_dir}")
 
     def export_csv(self):
         from pandas import DataFrame
-        DataFrame(self.statistics_comparison['data']).to_csv(f"{self.controller.experiment_dir /self.export_filename}.csv")
+        path = f"{self.controller.experiment_dir /self.export_filename}.csv"
+        if not write_export(self, path, lambda: DataFrame(self.statistics_comparison['data']).to_csv(path)):
+            return
         QMessageBox.information(self, "Exported", f"Exported CSV file: \n{self.export_filename}.csv\nto {self.controller.experiment_dir}")
 
 

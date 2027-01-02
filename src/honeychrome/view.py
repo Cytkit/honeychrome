@@ -51,12 +51,14 @@ from PySide6.QtCore import Signal, QObject, Slot, QTimer, Qt
 
 import honeychrome.settings as settings
 from honeychrome.view_components.busy_cursor import with_busy_cursor
+from honeychrome.view_components.context_help import ClickContext, HelpAndFeedback
 from honeychrome.view_components.event_bus import EventBus
 from honeychrome.view_components.splash_dialog import SplashScreen
 from honeychrome.view_components.main_window import MainWindow
 from honeychrome.controller_components.functions import add_recent_file
 from honeychrome.settings import experiments_folder, file_extension
 from honeychrome.view_components.new_file_dialog import NewFileDialog
+from honeychrome.controller_components.gate_clipboard import GateCopyPaste
 from honeychrome import __version__
 
 import pyqtgraph as pg
@@ -95,6 +97,8 @@ class View(QObject):
 
         # set theme
         app = QApplication.instance()
+
+        self.help_and_feedback = HelpAndFeedback(app, controller, parent=self)
 
         palette = app.palette()
         base_color = palette.color(QPalette.ColorRole.Base)
@@ -150,7 +154,13 @@ class View(QObject):
         self.bus.changedGatingHierarchy.connect(self.controller.on_gate_change)
         self.bus.axisTransformed.connect(self.controller.recalc_after_axis_transform)
         self.bus.axesReset.connect(self.controller.reset_axes_transforms)
+        self.bus.autoAxesRequested.connect(self.controller.auto_axes.request)
+        self.bus.autoAxesUndoRequested.connect(self.controller.auto_axes.undo)
+        self.bus.modeChangeRequested.connect(self.controller.auto_axes.on_mode_change)
         self.bus.updateChildGateLabelOffset.connect(self.controller.update_child_gate_label_offset)
+
+        # copy and paste of gates, from the plots and the gating hierarchies
+        self.gate_copy_paste = GateCopyPaste(self.controller, self.bus, parent=self)
 
         # per-sample custom gates (customise / revert / adopt a single gate)
         self.bus.customiseGateRequested.connect(self.controller.customise_gate)
@@ -168,6 +178,7 @@ class View(QObject):
         self.bus.popupMessage.connect(self.popup_message)
         self.bus.warningMessage.connect(self.warning_message)
         self.bus.aboutHoneychrome.connect(self.about_honeychrome)
+        self.bus.userReportRequested.connect(self.report_from_help_menu)
 
         ### changing experiment triggers autosave
         self.bus.sampleTreeUpdated.connect(lambda: self.bus.autoSaveRequested.emit())
@@ -181,6 +192,12 @@ class View(QObject):
         self.bus.updateRois.connect(lambda: self.bus.autoSaveRequested.emit())
         self.bus.spectralModelUpdated.connect(lambda: self.bus.autoSaveRequested.emit())
         self.bus.spectralProcessRefreshed.connect(lambda: self.bus.autoSaveRequested.emit())
+
+    @Slot(str)
+    def report_from_help_menu(self, kind):
+        """Open the report form for the tab on screen."""
+        page = self.current_window.tabs.currentWidget() or self.current_window
+        self.help_and_feedback.show_report(kind, ClickContext(page))
 
     @Slot()
     def about_honeychrome(self):

@@ -11,8 +11,10 @@ from flowkit import gates as Gates
 from flowkit.exceptions import GateReferenceError
 from networkx import NetworkXError
 
+from honeychrome.controller_components.boolean_gates import gates_referring_to, in_use_message, refresh_references, with_dependents
 from honeychrome.controller_components.functions import define_quad_gates, define_range_gate, define_ellipse_gate, define_rectangle_gate, define_polygon_gate, get_set_or_initialise_label_offset, rename_label_offset, gate_channels
 from honeychrome.controller_components.transform import transforms_menu_items
+from honeychrome.controller_components.gate_clipboard import COPY_PASTE_MODES, name_in_population, quadrant_signs
 from honeychrome.controller_components.per_sample_gating_functions import displayed_gate_name
 import honeychrome.settings as settings
 from honeychrome.controller_components.cytometer_whitelist import get_detector_laser_map, LASER_LABEL_COLORS
@@ -20,7 +22,8 @@ from honeychrome.controller_components.cytometer_whitelist import get_detector_l
 import warnings
 
 from honeychrome.view_components.cytometry_plot_components import InteractiveLabel, NoPanViewBox, ZoomAxis, TransparentGraphicsLayoutWidget
-from honeychrome.view_components.regions_of_interest import RangeROI, EllipseROI, RectangleROI, QuadROI, PolygonROI, PolygonROIConstructor
+from honeychrome.view_components.regions_of_interest import RangeROI, EllipseROI, RectangleROI, QuadROI, PolygonROI, PolygonROIConstructor, \
+    add_paste_action
 import logging
 logger = logging.getLogger(__name__)
 
@@ -120,6 +123,13 @@ class CytometryPlotWidget(QFrame):
             self.bus.refreshCustomRois.connect(self.refresh_custom_rois)
             self.bus.gateRenamed.connect(self.on_gate_renamed)
 
+        self.setWhatsThis(
+            'A plot of the selected sample. Click an axis title to change the channel, and the plot title to change '
+            'the population shown (the source gate). Right-click an axis for a linear, log or logicle scale; drag an '
+            'axis to change its range. Double-click the plot to open it in its own window. Click the plot to select '
+            'it, then use the toolbar to draw a gate.'
+            + (' Double-click a logicle axis to set the width around zero automatically.' if mode == 'unmixed' else ''))
+
         # Create main layout
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
@@ -161,6 +171,8 @@ class CytometryPlotWidget(QFrame):
         # connect applyZoom method
         self.axis_bottom.zoom_timer.timeout.connect(lambda: self.apply_zoom('x'))
         self.axis_left.zoom_timer.timeout.connect(lambda: self.apply_zoom('y'))
+        self.axis_bottom.doubleClicked.connect(lambda: self.auto_scale_axis('x'))
+        self.axis_left.doubleClicked.connect(lambda: self.auto_scale_axis('y'))
 
         # connect right click menu
         self.vb.raiseContextMenu = self.right_click_menu
@@ -430,6 +442,8 @@ class CytometryPlotWidget(QFrame):
         else:
             warnings.warn(f'Plot not defined: {self.plot}')
 
+        self._configure_auto_scaling()
+
         if len(self.plot['child_gates']):
             self.label_x.leftClickMenuItems = []
             self.label_y.leftClickMenuItems = []
@@ -453,8 +467,9 @@ class CytometryPlotWidget(QFrame):
             # place (a renamed gate) only if it is drawn on this plot's channels
             new_gate_paths = self.gating.find_matching_gate_paths(new_gate_name) if new_gate_name not in ('', 'root') else []
             plot_channels = {self.plot.get('channel_x'), self.plot.get('channel_y')} - {None}
-            new_gate_fits = bool(new_gate_paths) and set(
-                gate_channels(self.gating._get_gate_node(new_gate_name, new_gate_paths[0]).gate)) <= plot_channels
+            new_gate_channels = set(gate_channels(
+                self.gating._get_gate_node(new_gate_name, new_gate_paths[0]).gate)) if new_gate_paths else set()
+            new_gate_fits = bool(new_gate_channels) and new_gate_channels <= plot_channels
             for old_child_gate in deepcopy(self.plot['child_gates']):
                 if len(self.gating.find_matching_gate_paths(old_child_gate)) == 0:
                     self.plot['child_gates'].remove(old_child_gate)
@@ -467,9 +482,9 @@ class CytometryPlotWidget(QFrame):
     def configure_title(self):
         # set title and items for source gate menu
         # this should include all gates (but not QuadrantGates)
-        # but exclude the child gates and their descendants
+        # but exclude the child gates and the gates that depend on them
         gate_ids = [g for g in self.gating.get_gate_ids() if self.gating._get_gate_node(g[0], g[1]).gate_type != 'QuadrantGate']
-        descendant_set = [g[0] for g in gate_ids if len(set(self.plot['child_gates']) & set(list(g[1]) + [g[0]]))]
+        descendant_set = set(with_dependents(self.gating, self.plot['child_gates']))
         gate_names = ['root'] + [g[0] for g in gate_ids if g[0] not in descendant_set]
         self.plot_title.leftClickMenuItems = gate_names
         self.plot_title.leftClickMenuFunction = self.set_source_gate
@@ -482,6 +497,27 @@ class CytometryPlotWidget(QFrame):
         self.plot_title.setText(displayed_gate_name(self.plot['source_gate'], self.gating, self.data_for_cytometry_plots))
         self.plot_title.leftItemSelected = gate_names.index(self.plot['source_gate'])
 
+
+    def _auto_scale_channel(self, axis_name):
+        """The channel that "Auto" acts on for the 'x' or 'y' axis: a logicle
+        channel of an unmixed plot. None for any other axis."""
+        if self.mode != 'unmixed' or self.bus is None or self.plot['type'] not in ('hist1d', 'hist2d'):
+            return None
+        channel = self.plot.get('channel_x' if axis_name == 'x' else 'channel_y')
+        return channel if channel is not None and self.transformations[channel].id == 1 else None
+
+    def _configure_auto_scaling(self):
+        for axis_name, axis, label in (('x', self.axis_bottom, self.label_x), ('y', self.axis_left, self.label_y)):
+            available = self._auto_scale_channel(axis_name) is not None
+            axis.setToolTip('Drag to adjust, double-click for auto' if available else '')
+            label.rightClickExtraActions = [
+                ('Auto', lambda name=axis_name: self.auto_scale_axis(name))] if available else []
+
+    def auto_scale_axis(self, axis_name):
+        """Set the width around zero of one axis from the fully stained samples."""
+        channel = self._auto_scale_channel(axis_name)
+        if channel is not None:
+            self.bus.autoAxesRequested.emit([channel])
 
     def set_axis_transform(self, n, parent):
         if self.plot['type'] == 'ribbon':
@@ -508,9 +544,9 @@ class CytometryPlotWidget(QFrame):
         child_nodes = [self.gating._get_gate_node(gate_name) for gate_name in self.plot['child_gates']]
 
         # a gate drawn on this plot cannot become its own ancestor
-        if any(node is new_parent_node or node in new_parent_node.ancestors for node in child_nodes):
+        if new_source_gate in with_dependents(self.gating, self.plot['child_gates']):
             if self.bus is not None:
-                self.bus.statusMessage.emit(f'Cannot use "{new_source_gate}" as the source gate: it is inside a gate drawn on this plot.')
+                self.bus.statusMessage.emit(f'Cannot use "{new_source_gate}" as the source gate: it depends on a gate drawn on this plot.')
             return
 
         self.plot['source_gate'] = new_source_gate
@@ -520,8 +556,7 @@ class CytometryPlotWidget(QFrame):
         for node in child_nodes:
             node.parent = new_parent_node
         # FlowKit tracks gate paths in a separate graph; re-parenting via anytree bypasses it
-        self.gating._rebuild_dag()
-        self.gating.clear_cache()
+        refresh_references(self.gating)
 
         self.bus.changedGatingHierarchy.emit(self.mode, 'root')
 
@@ -540,11 +575,33 @@ class CytometryPlotWidget(QFrame):
         """Override the default context menu."""
         menu = QMenu()
         menu.addAction("Fit Axes to Data", self.fit_axes_to_data)
+        if self.mode == 'unmixed' and self.bus is not None:
+            menu.addAction("Auto-transform All Channels", lambda: self.bus.autoAxesRequested.emit([]))
+            undo = menu.addAction("Undo Auto-transform", self.bus.autoAxesUndoRequested.emit)
+            undo.setEnabled(any(tr.width_before_auto is not None for tr in self.transformations.values()))
         menu.addAction("Reset Axes", self.reset_axes_transforms)
         menu.addAction("Delete Child Gates", self.remove_gate_and_roi) # remove all child gates
+        if self.bus is not None and self.mode in COPY_PASTE_MODES:
+            menu.addSeparator()
+            copy_gates = menu.addAction("Copy all gates on this plot, with the gates below them", self.copy_gates)
+            copy_gates.setEnabled(bool(self.plot['child_gates']))
+            paste_gates = add_paste_action(menu, self.bus, self.mode, self.data_for_cytometry_plots,
+                                           self.plot['source_gate'], self.n_in_plot_sequence)
+            paste_gates.triggered.connect(self.select_plot_on_parent_grid)
+            menu.addSeparator()
         menu.addAction("Export Image", self.export_image)
         menu.addAction("Copy to Clipboard", lambda : copy_widget_to_clipboard(self))
         menu.exec(ev.screenPos().toPoint())
+
+    def copy_gates(self):
+        """Copy every gate drawn on this plot, with the gates below them."""
+        self.bus.copyGatesRequested.emit(self.mode, list(self.plot['child_gates']), True)
+
+    def paste_gates(self):
+        """Paste the copied gates into the population this plot shows."""
+        self.bus.pasteGatesRequested.emit(self.mode, self.plot['source_gate'], self.n_in_plot_sequence)
+        # a plot added for the pasted gates is selected when it appears
+        self.select_plot_on_parent_grid()
 
     def export_image(self):
         base_directory = Path.home() / settings.experiments_folder
@@ -769,15 +826,26 @@ class CytometryPlotWidget(QFrame):
                            f'gate "{gate_name}" not found in gating strategy')
             return None
 
+    def _announce_gate_edit(self, gate_name):
+        """Recalculate for an edited gate once the mouse event that moved it has
+        ended. The recalculation keeps handling window events, and a second mouse
+        event must not start inside the first."""
+        if self.bus is not None:
+            QTimer.singleShot(0, lambda: self.bus.changedGatingHierarchy.emit(self.mode, gate_name))
+
     def _is_gate_custom(self, gate_name):
         sample_id = (self.data_for_cytometry_plots or {}).get('sample_id')
         is_custom = bool(self.gating.is_custom_gate(sample_id, gate_name))
         return is_custom
 
     def initiate_polygon_roi(self):
+        if self.plot['type'] != 'hist2d':
+            return
         polygon_roi_constructor = PolygonROIConstructor(self)
 
     def create_polygon_gate(self, vertices):
+        if self.plot['type'] != 'hist2d':
+            return
         # set name
         name_increment = 1
         while f'P{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -814,11 +882,12 @@ class CytometryPlotWidget(QFrame):
             return
         gate.vertices = vertices
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.label.gate_name)
+        self._announce_gate_edit(roi.label.gate_name)
         # print([gate, gate.vertices])
 
     def new_rectangle_gate(self):
+        if self.plot['type'] != 'hist2d':
+            return
         # set name
         name_increment = 1
         while f'R{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -859,11 +928,12 @@ class CytometryPlotWidget(QFrame):
             return
         gate.dimensions = [dim_x, dim_y]
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.label.gate_name)
+        self._announce_gate_edit(roi.label.gate_name)
         # print([gate, gate.dimensions, gate.dimensions[0].min, gate.dimensions[0].max, gate.dimensions[1].min, gate.dimensions[1].max])
 
     def new_ellipse_gate(self):
+        if self.plot['type'] != 'hist2d':
+            return
         # set name
         name_increment = 1
         while f'E{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -910,11 +980,12 @@ class CytometryPlotWidget(QFrame):
         gate.covariance_matrix = covariance_matrix
         gate.distance_square = distance_square
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.label.gate_name)
+        self._announce_gate_edit(roi.label.gate_name)
         # print([gate, gate.coordinates, gate.covariance_matrix, gate.distance_square])
 
     def new_range_gate(self):
+        if self.plot['type'] != 'hist1d':
+            return
         # set name
         name_increment = 1
         while f'Range{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -954,11 +1025,12 @@ class CytometryPlotWidget(QFrame):
             return
         gate.dimensions = [dim_x]
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.label.gate_name)
+        self._announce_gate_edit(roi.label.gate_name)
         # print([gate, gate.dimensions, gate.dimensions[0].min, gate.dimensions[0].max])
 
     def new_quadrant_gate(self):
+        if self.plot['type'] != 'hist2d':
+            return
         # set name
         name_increment = 1
         while f'Q{name_increment}' in [g[0] for g in self.gating.get_gate_ids()]:
@@ -976,6 +1048,10 @@ class CytometryPlotWidget(QFrame):
 
         # define and add gate to gating
         quad_divs, quadrants = define_quad_gates(x, y, self.plot['channel_x'], self.plot['channel_y'], self.transformations)
+        # counts are kept by name, so quadrants on channels that already have a quadrant gate need their own
+        taken = {g[0] for g in self.gating.get_gate_ids()}
+        for quadrant in quadrants:
+            quadrant.id = name_in_population(quadrant.id, self.plot['source_gate'], taken)
         gate = Gates.QuadrantGate(gate_name, dividers=quad_divs, quadrants=quadrants)
         self.gating.add_gate(gate, gate_path=self.get_gate_path())
         self.plot['child_gates'].append(gate_name)
@@ -991,11 +1067,14 @@ class CytometryPlotWidget(QFrame):
         gate = self._effective_gate(roi.gate_name)
         if gate is None:
             return
+        # the quadrants keep their names, which a pasted gate has of its own
+        names = {quadrant_signs(q): q.id for q in gate.quadrants.values()}
+        for quadrant in quadrants:
+            quadrant.id = names.get(quadrant_signs(quadrant), quadrant.id)
         gate.quadrants = {q.id: q for q in quadrants}
         gate.dimensions = quad_divs
 
-        if self.bus is not None:
-            self.bus.changedGatingHierarchy.emit(self.mode, roi.gate_name)
+        self._announce_gate_edit(roi.gate_name)
         # print([q[1]._divider_ranges for q in gate.quadrants.items()])
 
     def remove_gate_and_roi(self):
@@ -1011,7 +1090,13 @@ class CytometryPlotWidget(QFrame):
             else:
                 rois = [self.sender()]
 
+        # a gate that a NOT or AND gate refers to stays
+        in_use = [roi for roi in rois if gates_referring_to(self.gating, roi.label.gate_name)]
+        message = in_use_message(self.gating, [roi.label.gate_name for roi in in_use])
+
         for roi in rois:
+            if roi in in_use:
+                continue
             gate_name = roi.label.gate_name
             try:
                 parent_name = self.gating.get_parent_gate_id(gate_name)
@@ -1022,6 +1107,7 @@ class CytometryPlotWidget(QFrame):
 
                 try:
                     self.gating.remove_gate(gate_name, keep_children=True)
+                    refresh_references(self.gating)
                     roi.request_remove(delete_gate=False) # just to delete the roi elements, don't clobber deletion of the gate
                     self.rois.remove(roi)
                     self.plot['child_gates'].remove(gate_name)
@@ -1040,6 +1126,9 @@ class CytometryPlotWidget(QFrame):
                 print(f'Already deleted: {e}')
             except ValueError as e:
                 print(f'Already deleted: {e}')
+
+        if message and self.bus is not None:
+            self.bus.warningMessage.emit(message)
 
     def apply_zoom(self, axis_name):
         if axis_name == 'x':

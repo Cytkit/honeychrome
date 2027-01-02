@@ -43,6 +43,8 @@ from copy import deepcopy
 from multiprocessing import shared_memory
 import time
 
+from honeychrome.controller_components.boolean_gates import evaluation_order, is_boolean, members, with_dependents
+from honeychrome.controller_components.gate_clipboard import separate_quadrant_names
 from honeychrome.controller_components.per_sample_gating_functions import install_custom_gate, copy_gate_geometry, serialize_custom_sample_gates
 from honeychrome.experiment_model import ExperimentModel, check_fcs_matches_experiment
 from honeychrome.controller_components.functions import apply_gates_in_place, gate_lookup_tables, apply_transfer_matrix, build_transfer_matrix, generate_transformations, update_transforms, initialise_hists, calc_hists, calc_stats, initialise_stats, assign_default_transforms, define_quad_gates, define_range_gate, define_polygon_gate, define_rectangle_gate, define_ellipse_gate, add_recent_file, empty_queue_nowait, define_process_plots, get_set_or_initialise_label_offset, sample_from_fcs, build_display_label_map, ensure_af_channels, sync_af_index_transform, resolve_base_gate, gate_channels, prune_gating_to_channels, prune_plots_to_channels
@@ -66,6 +68,7 @@ from honeychrome.controller_components.autospectral_functions import (
      )
 from honeychrome.settings import af_index_channel
 from honeychrome.controller_components import af_posterior, experiment_paths, unmix_method
+from honeychrome.controller_components.auto_axes import AutoAxes
 from honeychrome.controller_components.job_gate import JobGate
 from honeychrome.controller_components.sample_loader import AFState
 
@@ -117,6 +120,8 @@ class Controller(QObject):
         self.live_sample_path = None
         # one heavy job at a time across the application
         self.job_gate = JobGate(self)
+        # automatic logicle widths for the unmixed plots, on request
+        self.auto_axes = AutoAxes(self)
         # one sample load at a time; a request made during a load waits here
         self._sample_load_lock = threading.Lock()
         self._pending_sample_path = None
@@ -129,6 +134,7 @@ class Controller(QObject):
         self._method_thread = None
         self._method_worker = None
         self._method_job_pending = None
+        self._save_failure_shown = False
         self.methodUnmixRequested.connect(self._start_method_job, Qt.QueuedConnection)
         # AF profiles whose envelope is built from their source sample (envelope_builder)
         self._envelope_thread = None
@@ -224,6 +230,9 @@ class Controller(QObject):
         self.experiment_dir = self.experiment.generate_subdirs()
         self.current_mode = 'raw'
         self.initialise_ephemeral_data()
+        quadrant_warning = self.separate_quadrant_names()
+        if quadrant_warning and self.bus is not None:
+            self.bus.warningMessage.emit(quadrant_warning)
         logger.info(f'Controller: new experiment created {self.experiment_dir}')
 
     def _load_cleaned_events(self):
@@ -353,12 +362,12 @@ class Controller(QObject):
         self.initialise_ephemeral_data()
         self._load_cleaned_events()
         self._load_autospectral_variants()
-        af_warning = self.cache_all_af_profiles()
-        if af_warning:
+        messages = [m for m in (self.separate_quadrant_names(), self.cache_all_af_profiles()) if m]
+        if messages:
             if self.warning_collector is not None:
-                self.warning_collector.append(af_warning)
+                self.warning_collector.extend(messages)
             elif self.bus is not None:
-                self.bus.warningMessage.emit(af_warning)
+                self.bus.warningMessage.emit('\n\n'.join(messages))
         self.initialise_af_matrices()
 
         logger.info(f'Controller: experiment loaded {self.experiment_dir}')
@@ -523,13 +532,17 @@ class Controller(QObject):
             try:
                 self._save_cleaned_events()
                 self._save_autospectral_variants()
-                self.experiment.save()
+                saved = self.experiment.save()
             except OSError as e:
                 logger.warning(f'Controller: could not save experiment {self.experiment_dir} ({e})')
                 if self.bus:
                     self.bus.statusMessage.emit(f'Autosave failed: {e.strerror or e}. '
                                                 f'Check that the drive holding this experiment is connected.')
                 return
+            if not saved:
+                self._report_failed_save()
+                return
+            self._save_failure_shown = False
             logger.info(f'Controller: experiment saved {self.experiment_dir}')
             if self.bus:
                 QTimer.singleShot(100, lambda: self.bus.statusMessage.emit(f'Autosaved: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}'))
@@ -540,13 +553,33 @@ class Controller(QObject):
             experiment_path = Path(experiment_path).with_suffix('.kit')
             experiment_template.experiment_path = str(experiment_path)
             experiment_template.samples = samples_default.copy()
-            experiment_template.save()
+            if not experiment_template.save():
+                if self.bus:
+                    self.bus.warningMessage.emit(f'The template could not be saved to {experiment_path}. '
+                                                 f'Check that you have permission to change files in that folder.')
+                return
             add_recent_file(experiment_path)
             logger.info(f'Controller: experiment template saved {experiment_path}')
             if self.bus:
                 self.bus.popupMessage.emit(f'Experiment saved as a template: {experiment_path}'
                                            f'\n\n'
                                            f'(The new file has a copy of this experiment\'s settings, spectral process and cytometry; no samples.)')
+
+    def _report_failed_save(self):
+        """Tell the user the experiment file could not be written: a dialog the
+        first time, then the status bar until a save succeeds again."""
+        if self.bus is None:
+            return
+        self.bus.statusMessage.emit('Autosave failed: the experiment file could not be written.')
+        if not self._save_failure_shown:
+            self._save_failure_shown = True
+            self.bus.warningMessage.emit(
+                f'Your latest changes could not be saved to {self.experiment.experiment_path}.\n\n'
+                f'The file may be open in another program, or you may not have permission to change files in '
+                f'that folder (common on shared network drives). A copy of the experiment with your changes was '
+                f'left beside it, with a name ending in .tmp.\n\n'
+                f'Honeychrome will keep trying each time it saves. If this continues, move the experiment to a '
+                f'folder you can change.')
 
     @with_busy_cursor
     @Slot(str, str)
@@ -573,10 +606,7 @@ class Controller(QObject):
             # but recalculate everything if using dotplots coloured by gate
             gate_ids = self.data_for_cytometry_plots['gating'].get_gate_ids()
             if settings.hist2dtype_retrieved == '2D Histogram':
-                gates_to_recalculate = [top_gate]
-                for gate_id in gate_ids:
-                    if any([top_gate in ancestor for ancestor in gate_id[1]]):
-                        gates_to_recalculate.append(gate_id[0])
+                gates_to_recalculate = with_dependents(self.data_for_cytometry_plots['gating'], [top_gate])
 
             else:
                 gates_to_recalculate = [g[0] for g in gate_ids]
@@ -709,6 +739,8 @@ class Controller(QObject):
         except Exception as e:
             logger.warning(f'customise_gate: {gate_name!r} not found ({e})')
             return
+        if is_boolean(template_gate):
+            return  # it follows the gates it refers to, which can be customised
         custom = deepcopy(template_gate)
         self.custom_sample_gates.setdefault(scope, {}).setdefault(sample_id, {})[gate_name] = custom
         install_custom_gate(gating, gate_name, custom, sample_id)
@@ -827,6 +859,28 @@ class Controller(QObject):
                             sample_path, {})[gate_name] = gate
                     except Exception as e:
                         logger.warning(f'_load_custom_sample_gates: {gate_name!r} for {sample_path} ({e})')
+
+    def separate_quadrant_names(self):
+        """Give every quadrant of the opened experiment a name of its own, so
+        that each shows its own count, and recalculate the lookup tables of the
+        tabs where this changed a name. Returns what was renamed, for the user,
+        or '' when there was nothing to rename."""
+        lines = []
+        for scope, tab, gating in (('raw', 'Raw Data', self.raw_gating),
+                                   ('unmixed', 'Unmixed Data', self.unmixed_gating)):
+            renamed = separate_quadrant_names(gating, self.custom_sample_gates.get(scope))
+            if renamed:
+                self.calculate_lookup_tables(mode=scope)
+                logger.info(f'Controller: renamed {scope} quadrants {renamed}')
+            lines += [f'{tab}, "{gate}" in "{population}": now ' + ', '.join(f'"{name}"' for name in names.values())
+                      for gate, population, names in renamed]
+        if not lines:
+            return ''
+        return ('This experiment has quadrant gates on the same two channels in several populations. Their '
+                'quadrants had the same names, so they all showed the counts of one gate. These quadrants were '
+                'renamed and now show their own counts:\n\n' + '\n'.join(lines) + '\n\n'
+                'Plots, NOT and AND gates and statistics that use the old names now refer to the quadrant gate '
+                'that kept them. Please check that this is the population you want.')
 
     def _sync_custom_gate_from_strategy(self, scope, gate_name):
         """Refresh the stored per-sample custom gate for ``gate_name`` from the
@@ -1643,6 +1697,8 @@ class Controller(QObject):
         else:
             self.current_sample_path = str(sample_rel_path)
 
+            (self.experiment_dir / sample_rel_path).parent.mkdir(parents=True, exist_ok=True)
+
             # define empty sample and save
             self.current_sample = Sample(np.array([]), sample_id=sample_name, channel_labels=self.experiment.settings['raw']['event_channels_pnn'])
             self.current_sample.metadata['tubename'] = sample_name
@@ -2100,11 +2156,18 @@ class Controller(QObject):
 
         return data, n_new_events
 
-    @with_busy_cursor
     @Slot(str)
     def set_mode(self, tab_name):
+        """Make a tab current and calculate its plots if they are missing.
+
+        The tab is set here, in the calling thread, and the calculation is given
+        that tab's own data. The busy cursor still lets clicks through, so another
+        tab can be opened before the calculation ends: the last one opened stays
+        current, and the calculation finishes for the tab it was started for.
+        """
         # select set of plots: raw, process or unmixed
         logger.info(f"Controller: set mode to {tab_name}")
+        outer_switch = self.mode_switch_in_progress
         self.mode_switch_in_progress = True
         try:
             if tab_name == 'Raw Data':
@@ -2127,22 +2190,29 @@ class Controller(QObject):
                 self.data_for_cytometry_plots = None
                 return
 
-            self.initialise_data_for_cytometry_plots()
+            self._calculate_mode_data(self.data_for_cytometry_plots, self.current_mode)
         finally:
-            self.mode_switch_in_progress = False
+            self.mode_switch_in_progress = outer_switch
+
+    @with_busy_cursor
+    def _calculate_mode_data(self, data, mode):
+        self.initialise_data_for_cytometry_plots(data=data, mode=mode)
 
     def clear_data_for_cytometry_plots(self):
         for data in [self.data_for_cytometry_plots_raw, self.data_for_cytometry_plots_process, self.data_for_cytometry_plots_unmixed]:
             data['histograms'] = []
             data['statistics'] = {}
 
-    def initialise_data_for_cytometry_plots(self, force_recalc_histograms=False):
+    def initialise_data_for_cytometry_plots(self, force_recalc_histograms=False, data=None, mode=None):
         # called on tab change (set mode), load sample, reset axes transforms all, refresh spectral process, initalise nxn grid
         # calc all hists and stats if they do not already exist or force not set
         # force only necessary for reset axes transforms all and refresh spectral process
 
-        # one reference for the whole call (see calc_hists_and_stats)
-        data = self.data_for_cytometry_plots
+        # the current tab's data unless another is given, and one reference for the
+        # whole call (see calc_hists_and_stats)
+        if data is None:
+            data = self.data_for_cytometry_plots
+            mode = self.current_mode
         if data:
             # make sure data for cytometry plots is pointing at correct data
             bead_samples = set(self.experiment.samples.get('bead_samples', []))
@@ -2166,7 +2236,7 @@ class Controller(QObject):
                                 transformation.set_transform(limits=[0, upper_limit])
 
                 # Refresh every gate whose geometry can vary by sample.
-                self.apply_custom_sample_gates()
+                self.apply_custom_sample_gates(scope=mode)
 
                 data['statistics'] = initialise_stats(data['gating'])
                 data['histograms'] = initialise_hists(data['plots'], data)
@@ -2174,12 +2244,12 @@ class Controller(QObject):
                 # initialise plots
                 if self.bus and data['plots']:
                     self.bus.statusMessage.emit(f'Calculating {len(data['plots'])} histograms...')
-                self.calc_hists_and_stats(status_message_signal=(self.bus.statusMessage if self.bus else None))
+                self.calc_hists_and_stats(status_message_signal=(self.bus.statusMessage if self.bus else None), data=data, mode=mode)
 
                 # refresh custom-gate highlighting on current tabs for this sample
-                self.refresh_custom_gates_on_current_tab_for_current_sample()
+                self.refresh_custom_gates_on_current_tab_for_current_sample(scope=mode)
 
-                logger.info(f'Controller: prepared hists and stats, mode: {self.current_mode}')
+                logger.info(f'Controller: prepared hists and stats, mode: {mode}')
 
 
                 if self.bus:
@@ -2258,12 +2328,7 @@ class Controller(QObject):
             else:  # 'ribbon' # only recalculate if we are actually adjusting the ribbon transform
                 if channel == 'ribbon':
                     indices_plots_to_recalculate.append(n)
-        gates_to_recalculate = list(set(child_gates))
-
-        gate_ids = self.data_for_cytometry_plots['gating'].get_gate_ids()
-        for gate_id in gate_ids:
-            if any([ancestor in child_gates for ancestor in gate_id[1]]):
-                gates_to_recalculate.append(gate_id[0])
+        gates_to_recalculate = with_dependents(self.data_for_cytometry_plots['gating'], child_gates)
 
         plots_to_recalculate = [self.data_for_cytometry_plots['plots'][n] for n in indices_plots_to_recalculate]
         hists = initialise_hists(plots_to_recalculate, self.data_for_cytometry_plots)
@@ -2373,32 +2438,42 @@ class Controller(QObject):
                 self.bus.statusMessage.emit(f'Live acquisition rate {live_events_per_second} events/s')
             time.sleep(live_data_process_repeat_time)
 
-    def calc_hists_and_stats(self, gates_to_calculate=None, indices_plots_to_calculate=None, status_message_signal=None):
+    def calc_hists_and_stats(self, gates_to_calculate=None, indices_plots_to_calculate=None, status_message_signal=None,
+                             data=None, mode=None):
         # guard first against this being reached by wrong path
         # take one reference: a tab switch on the main thread (set_mode -> None for plugin tabs)
         # can rebind self.data_for_cytometry_plots while this runs on a busy-cursor worker thread
-        data = self.data_for_cytometry_plots
+        # a caller that started for one tab gives that tab's data and mode
+        if data is None:
+            data = self.data_for_cytometry_plots
+            mode = self.current_mode
         if data is None:
             return
-        if data['event_data'] is not None:
+        histograms = data['histograms']
+        # one reference to the events too: live acquisition replaces them while this runs
+        events = data['event_data']
+        if events is not None:
             # apply gates to event data
             # if gates_to_calculate is none, then initialise gates_membership dict, otherwise reference it from data_for_cytometry_plots
+            gate_membership = data.get('gate_membership') or {}
+            if len(gate_membership.get('root', ())) != len(events):
+                gates_to_calculate = None  # the stored masks belong to other events
             recalc_all = gates_to_calculate is None
             if recalc_all:
                 gating = data['gating']
                 if gating is None:
                     return
 
-                gate_membership = {'root': np.ones(len(data['event_data']), dtype=np.bool_)}
+                gate_membership = {'root': np.ones(len(events), dtype=np.bool_)}
                 data.update({'gate_membership': gate_membership})
-                # data['gate_membership']['root'] = np.ones(len(data['event_data']), dtype=np.bool_)
                 gates_to_calculate = [g[0] for g in data['gating'].get_gate_ids()]
-            apply_gates_in_place(data, gates_to_calculate=gates_to_calculate)
+            snapshot = {**data, 'event_data': events, 'gate_membership': gate_membership}
+            apply_gates_in_place(snapshot, gates_to_calculate=gates_to_calculate)
             if recalc_all or gates_to_calculate:
-                statistics = calc_stats(data)
+                statistics = calc_stats(snapshot)
                 data['statistics'] = statistics
 
-            hists = calc_hists(data,
+            hists = calc_hists(snapshot,
                                indices_plots_to_calculate=indices_plots_to_calculate,
                                status_message_signal=status_message_signal,
                                density_cutoff=settings.density_cutoff_retrieved,
@@ -2411,15 +2486,15 @@ class Controller(QObject):
             # Zip stops at the shorter sequence, preventing an IndexError.
             # calc_hists returns None for plots whose source gate could not be evaluated
             for n, hist in zip(indices_plots_to_calculate, hists):
-                if hist is None or n >= len(data['histograms']):
+                if hist is None or n >= len(histograms):
                     continue
-                if data['histograms'][n].shape == hist.shape:
-                    data['histograms'][n] += hist
+                if histograms[n].shape == hist.shape:
+                    histograms[n] += hist
                 else:
                     logger.warning(f'Controller: calc_hists_and_stats: histogram shape mismatch for plot {n} — discarding stale result')
 
             if self.bus is not None:
-                self.bus.histsStatsRecalculated.emit(self.current_mode, indices_plots_to_calculate)
+                self.bus.histsStatsRecalculated.emit(mode, indices_plots_to_calculate)
                 logger.info(f'Controller: signal emitted histStatsRecalculated for plots={indices_plots_to_calculate}')
 
     def create_or_update_gate(self, gate_name=None, gate_type=None, gate_path=None, gate_data=None, channel_x=None, channel_y=None):
@@ -2606,10 +2681,16 @@ class Controller(QObject):
                 for label in self.experiment.settings['unmixed']['event_channels_pnn']:
                     unmixed_gating.transformations[label] = unmixed_transformations[label].xform
 
-                gate_ids = self.raw_gating.get_gate_ids()
+                gate_ids = evaluation_order(self.raw_gating)
                 for gate_id in gate_ids:
                     if self.raw_gating._get_gate_node(gate_id[0], gate_id[1]).gate_type != 'Quadrant':  # bit of a hack. Can't find a better way of excluding Quadrant
                         gate = self.raw_gating.get_gate(gate_id[0])
+                        if is_boolean(gate):
+                            # a NOT or AND gate comes along when every gate it depends on did
+                            if all(unmixed_gating.find_matching_gate_paths(name) for name in
+                                   [*(member for member, _ in members(gate)), *gate_id[1][1:]]):
+                                unmixed_gating.add_gate(gate, gate_path=gate_id[1])
+                            continue
                         dimension_ids = gate.get_dimension_ids()
                         if all([dim in self.data_for_cytometry_plots_raw['pnn'] for dim in dimension_ids]):
                             if not any([self.data_for_cytometry_plots_raw['pnn'].index(dim) in self.data_for_cytometry_plots_raw['fluoro_indices'] for dim in dimension_ids]) and gate.gate_name not in ['Pos Unstained', 'Neg Unstained']:

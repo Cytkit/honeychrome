@@ -6,7 +6,7 @@
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "Cytkit"
 #define MyAppURL "https://cytkit.com"
-#define MyAppURLSupport "https://github.com/salmansamson/honeychrome"
+#define MyAppURLSupport "https://github.com/Cytkit/honeychrome"
 #define MyAppExeName "honeychrome.exe"
 #define MyAppAssocName MyAppName + " Experiment"
 #define MyAppAssocExt ".kit"

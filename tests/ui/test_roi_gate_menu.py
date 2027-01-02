@@ -5,6 +5,8 @@ hierarchy tree offers to appear when right-clicking the gate drawn on the plot.
 These tests exercise the shared helper directly, with a stand-in for the ROI's
 DraggableRoiLabel, so no plot or sample has to be built.
 """
+from types import SimpleNamespace
+
 import pytest
 from PySide6.QtWidgets import QMenu
 
@@ -26,12 +28,20 @@ class _FakeBus:
         self.revertGateRequested = self._Signal()
         self.adoptGateRequested = self._Signal()
         self.applyGateToGroupRequested = self._Signal()
+        self.copyGatesRequested = self._Signal()
+        self.pasteGatesRequested = self._Signal()
 
 
 class _FakeGating:
     def __init__(self, custom=(), raises=False):
         self._custom = set(custom)
         self._raises = raises
+
+    def find_matching_gate_paths(self, gate_name):
+        return []
+
+    def get_gate_ids(self):
+        return []
 
     def is_custom_gate(self, sample_id, gate_name):
         if self._raises:
@@ -49,6 +59,8 @@ class _FakeLabel:
         self.gating = _FakeGating(custom, raises)
         self.bus = _FakeBus() if bus else None
         self.sample_id = sample_id
+        plot = SimpleNamespace(data_for_cytometry_plots={'gating': self.gating})
+        self.parent_roi = SimpleNamespace(vb=SimpleNamespace(parent=lambda: plot))
 
     @property
     def current_sample_id(self):
@@ -77,10 +89,14 @@ def _labels(menu):
     return [a.text() for a in menu.actions() if not a.isSeparator()]
 
 
+COPY_PASTE = ["Copy 'Lymphocytes'", "Paste gates into 'Lymphocytes'"]
+BOOLEAN = ["New NOT Gate from 'Lymphocytes'", "New AND Gate from 'Lymphocytes'"]
+
+
 def test_template_gate_offers_customise(qtbot):
     label = _FakeLabel()
     menu = _menu_with(label)
-    assert _labels(menu) == ['Delete Gate', "Customise 'Lymphocytes' for this sample"]
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
 
 
 def test_customised_gate_offers_revert_and_adopt(qtbot):
@@ -88,6 +104,7 @@ def test_customised_gate_offers_revert_and_adopt(qtbot):
     menu = _menu_with(label)
     assert _labels(menu) == [
         'Delete Gate',
+        *COPY_PASTE, *BOOLEAN,
         "Revert 'Lymphocytes' to template",
         "Adopt 'Lymphocytes' custom gate as template",
         "Apply 'Lymphocytes' custom gate to this sample's group",
@@ -122,12 +139,13 @@ def test_menu_is_rebuilt_on_every_right_click(qtbot):
     """Customising a gate must flip the menu without leaving stale entries."""
     label = _FakeLabel()
     menu = _menu_with(label)
-    assert _labels(menu) == ['Delete Gate', "Customise 'Lymphocytes' for this sample"]
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
 
     label.gating = _FakeGating(custom=['Lymphocytes'])
     exec_gate_menu(menu, label, None)
     assert _labels(menu) == [
         'Delete Gate',
+        *COPY_PASTE, *BOOLEAN,
         "Revert 'Lymphocytes' to template",
         "Adopt 'Lymphocytes' custom gate as template",
         "Apply 'Lymphocytes' custom gate to this sample's group",
@@ -135,15 +153,17 @@ def test_menu_is_rebuilt_on_every_right_click(qtbot):
 
     label.gating = _FakeGating()
     exec_gate_menu(menu, label, None)
-    assert _labels(menu) == ['Delete Gate', "Customise 'Lymphocytes' for this sample"]
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
 
 
 def test_customise_is_greyed_out_with_no_sample_loaded(qtbot):
     """Visible but disabled: hiding it makes the feature look missing (which is
     exactly what happened when the selected tube was empty)."""
     menu = _menu_with(_FakeLabel(sample_id=None))
-    assert _labels(menu) == ['Delete Gate', "Customise 'Lymphocytes' for this sample"]
-    assert not menu.actions()[-1].isEnabled()
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
+    enabled = {a.text(): a.isEnabled() for a in menu.actions()}
+    assert not enabled["Customise 'Lymphocytes' for this sample"]
+    assert all(enabled[text] for text in BOOLEAN)
 
 
 def test_customise_is_enabled_once_a_sample_is_loaded(qtbot):
@@ -155,7 +175,7 @@ def test_customise_is_offered_when_the_gate_state_cannot_be_read(qtbot):
     """A gate missing from the strategy still offers the action rather than
     silently dropping it."""
     menu = _menu_with(_FakeLabel(raises=True))
-    assert _labels(menu) == ['Delete Gate', "Customise 'Lymphocytes' for this sample"]
+    assert _labels(menu) == ['Delete Gate', *COPY_PASTE, *BOOLEAN, "Customise 'Lymphocytes' for this sample"]
 
 
 @pytest.mark.parametrize('label', [
@@ -194,7 +214,7 @@ class _FakePlotWidget(QFrame):
     def __init__(self, gating, sample_id='A1.fcs'):
         super().__init__()
         self.bus = EventBus()
-        self.data_for_cytometry_plots = {'sample_id': sample_id, 'statistics': {}}
+        self.data_for_cytometry_plots = {'sample_id': sample_id, 'statistics': {}, 'gating': gating}
         self.gating = gating
         self.graphics_widget = pg.GraphicsLayoutWidget()
         self.vb = pg.ViewBox()
@@ -296,6 +316,6 @@ def test_real_roi_reads_the_sample_live_not_the_dict_captured_at_construction(qt
                     gate_path=('root',), sample_id='B2.fcs')
 
     # a whole new dict, as happens on a mode switch
-    widget.data_for_cytometry_plots = {'sample_id': 'B2.fcs', 'statistics': {}}
+    widget.data_for_cytometry_plots = {'sample_id': 'B2.fcs', 'statistics': {}, 'gating': gating}
     roi.mouseClickEvent(_RightClick())
     assert "Revert 'R1' to template" in _labels(roi.menu)

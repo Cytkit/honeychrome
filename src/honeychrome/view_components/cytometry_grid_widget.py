@@ -1,10 +1,11 @@
 from PySide6.QtWidgets import QApplication, QWidget, QGridLayout, QLabel, QVBoxLayout, QScrollArea, QFrame, QMessageBox, \
     QDialog, QPushButton
-from PySide6.QtGui import QColor, QPalette, QResizeEvent
+from PySide6.QtGui import QColor, QKeySequence, QPalette, QResizeEvent, QShortcut
 from PySide6.QtCore import Qt, QTimer, Slot
 import sys
 
 import honeychrome.settings as settings
+from honeychrome.controller_components.gate_clipboard import COPY_PASTE_MODES
 from honeychrome.view_components.cytometry_plot_widget import CytometryPlotWidget
 from honeychrome.view_components.cytometry_toolbar_popout import CytometryToolbarPopout
 from honeychrome.view_components.new_plot_widget import NewPlotWidget
@@ -44,8 +45,15 @@ class CytometryGridWidget(QScrollArea):
 
         if self.bus is not None:
             self.bus.showNewPlot.connect(self.add_new_plot)
+            self.bus.plotChangeRequested.connect(self.on_plot_changed)
+        if self.bus is not None and self.mode in COPY_PASTE_MODES:
+            for keys, action in ((QKeySequence.StandardKey.Copy, lambda: self.selected_plot.copy_gates()),
+                                 (QKeySequence.StandardKey.Paste, lambda: self.selected_plot.paste_gates())):
+                shortcut = QShortcut(keys, self, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                shortcut.activated.connect(lambda act=action: act() if self.selected_plot is not None else None)
 
         self.selected_plot = None
+        self.popout_toolbar = None
 
     def set_toolbar(self, toolbar):
         self.toolbar = toolbar
@@ -60,6 +68,20 @@ class CytometryGridWidget(QScrollArea):
             widget.setLineWidth(1)
             self.selected_plot = widget
             self.toolbar.update_button_state(self.selected_plot.plot['type'])
+
+    @Slot(str, int)
+    def on_plot_changed(self, mode, n_in_plot_sequence):
+        """Offer the gate tools that fit the selected plot after its type changed."""
+        if mode == self.mode and self.selected_plot is not None:
+            for toolbar in (self.toolbar, self.popout_toolbar):
+                if toolbar is not None:
+                    toolbar.update_button_state(self.selected_plot.plot['type'])
+
+    def clear_selection(self):
+        """Forget the selected plot, whose widget is being deleted."""
+        self.selected_plot = None
+        if self.toolbar is not None:
+            self.toolbar.update_button_state(None)
 
     def deselect_plot(self):
         if self.selected_plot is not None:
@@ -89,13 +111,18 @@ class CytometryGridWidget(QScrollArea):
 
         # Add close button
         close_btn = QPushButton("Pop back in")
+        close_btn.setToolTip('Close this window and put the plot back among the others.')
         close_btn.clicked.connect(dialog.accept)
         layout.addWidget(close_btn)
 
         dialog.setLayout(layout)
 
         # Show dialog and wait for it to close
-        dialog.exec()
+        self.popout_toolbar = cytometry_toolbar_popout
+        try:
+            dialog.exec()
+        finally:
+            self.popout_toolbar = None
 
         # re initialise grid when closed
         plot_widget._mouse_events_enabled = True
@@ -203,7 +230,7 @@ class CytometryGridWidget(QScrollArea):
         hists.pop(n)
         widgets.pop(n)
         self.selected_plot.deleteLater()
-        self.selected_plot = None
+        self.clear_selection()
         self.debounce_timer.start(300)
         if self.bus:
             self.bus.autoSaveRequested.emit()
@@ -222,7 +249,7 @@ class CytometryGridWidget(QScrollArea):
         # Process events to help cleanup (optional)
         # QApplication.processEvents()
 
-        self.selected_plot = None
+        self.clear_selection()
         self.clear_layout(self.layout)
 
         # Create new widgets efficiently

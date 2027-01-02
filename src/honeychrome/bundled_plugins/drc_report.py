@@ -548,8 +548,10 @@ class ReportTab(QWidget):
 
             btn_row = QHBoxLayout()
             all_btn = QPushButton("All")
+            all_btn.setToolTip('Tick every item in this section.')
             all_btn.setFixedWidth(50)
             none_btn = QPushButton("None")
+            none_btn.setToolTip('Untick every item in this section.')
             none_btn.setFixedWidth(50)
             btn_row.addWidget(all_btn)
             btn_row.addWidget(none_btn)
@@ -557,6 +559,7 @@ class ReportTab(QWidget):
             box_layout.addLayout(btn_row)
 
             list_widget = QListWidget()
+            list_widget.setWhatsThis('Tick the figures and tables to put in the report.')
             list_widget.setSelectionMode(QAbstractItemView.NoSelection)
             box_layout.addWidget(list_widget)
 
@@ -569,6 +572,7 @@ class ReportTab(QWidget):
         content_layout.addStretch()
 
         self.refresh_btn = QPushButton("⟳  Refresh Items")
+        self.refresh_btn.setToolTip('Update the lists with the figures and tables made since they were last filled.')
         self.refresh_btn.clicked.connect(self.refresh)
         outer.addWidget(self.refresh_btn)
 
@@ -578,6 +582,8 @@ class ReportTab(QWidget):
         outer.addWidget(self.output_label)
 
         self.generate_btn = QPushButton("Generate Report")
+        self.generate_btn.setToolTip(
+            'Write the ticked items to a report folder: figures, tables and the settings used.')
         self.generate_btn.setFixedHeight(34)
         self.generate_btn.clicked.connect(self.generate_report)
         outer.addWidget(self.generate_btn)

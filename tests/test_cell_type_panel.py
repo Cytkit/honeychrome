@@ -96,7 +96,30 @@ def test_the_database_reads_with_unique_names_per_species():
         rows = list(csv.DictReader(fh))
     keys = [(r['cell_type'], r['species']) for r in rows]
     assert len(keys) == len(set(keys))
-    assert all(r['positive_markers'] or r['negative_markers'] for r in rows)
+    assert all(r['positive_markers'] or r['negative_markers'] or r['gate_markers'] for r in rows)
+
+
+def test_gate_parents_are_gated_populations_of_the_same_species():
+    import csv
+    with open(ctp.DATABASE_PATH, newline='', encoding='utf-8') as fh:
+        gated = {(r['cell_type'], r['species']): r for r in csv.DictReader(fh) if r['gate_markers']}
+    names = {name for name, _species in gated}
+    for (name, species), row in gated.items():
+        seen = [name]
+        while row['gate_parent']:
+            assert (row['gate_parent'], species) in gated, f"{name}: no gate for {row['gate_parent']}"
+            assert row['gate_parent'] not in seen, f'{name} is above itself'
+            seen.append(row['gate_parent'])
+            row = gated[(row['gate_parent'], species)]
+        reference = ';'.join(filter(None, (gated[(name, species)][c] for c in ('gate_negative', 'gate_positive'))))
+        assert all(entry.split(':')[1] in names for entry in filter(None, reference.split(';')))
+
+
+def test_rows_used_only_for_gating_are_not_scored():
+    drc_cluster_id = pytest.importorskip('drc_cluster_id')
+    scored = {entry['cell_type'] for entry in drc_cluster_id.load_cell_type_database()}
+    assert 'T cell' in scored
+    assert not scored & {'Cells', 'Single cells', 'Viable cells', 'Leukocyte', 'Non-T non-B'}
 
 
 def test_cluster_id_suggests_the_group_when_the_panel_cannot_separate_its_members():

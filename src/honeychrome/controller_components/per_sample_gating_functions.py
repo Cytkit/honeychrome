@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import numpy as np
 
+from honeychrome.controller_components import boolean_gates
 from honeychrome.controller_components.functions import apply_gates_in_place, gate_lookup_tables
 from honeychrome.controller_components.gml_functions_mod_from_flowkit import gate_to_gml
 import logging
@@ -114,6 +115,8 @@ def _transform_params(tr) -> list:
 def _gate_channels(gate) -> list:
     if gate.gate_type == 'QuadrantGate':
         return [d.dimension_ref for d in gate.dimensions]
+    if boolean_gates.is_boolean(gate):
+        return []
     return gate.get_dimension_ids()
 
 
@@ -205,29 +208,24 @@ class SampleGating:
 
     @staticmethod
     def _nodes(gating) -> list:
-        """(name, template gate) for every gate with its own lookup table(s)."""
+        """(name, template gate) for every gate drawn on channels, which have
+        their own lookup table(s)."""
         out = []
         for gid, gpath in gating.get_gate_ids():
             if gating._get_gate_node(gid, gpath).gate_type == 'Quadrant':
                 continue
-            out.append((gid, gating.get_gate(gid)))
+            gate = gating.get_gate(gid)
+            if not boolean_gates.is_boolean(gate):
+                out.append((gid, gate))
         return out
 
     def gate_names(self) -> list:
         return [gid for gid, _path in self.gating.get_gate_ids()]
 
     def _with_ancestors(self, gate_names) -> list:
-        """*gate_names* and every gate above them, in hierarchy order. Names
-        not in the hierarchy are dropped."""
-        wanted = set()
-        for name in gate_names:
-            if name == 'root':
-                continue
-            paths = self.gating.find_matching_gate_paths(name)
-            if paths:
-                wanted.update(g for g in paths[0] if g != 'root')
-                wanted.add(name)
-        return [gid for gid in self.gate_names() if gid in wanted]
+        """*gate_names*, every gate above them and the gates that NOT and AND
+        gates among them refer to. Names not in the hierarchy are dropped."""
+        return boolean_gates.with_requirements(self.gating, gate_names)
 
     def signature(self, sample_keys=None) -> str:
         """Identifies the gating of *sample_keys* (every sample when None):

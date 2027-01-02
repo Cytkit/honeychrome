@@ -25,6 +25,9 @@ class NewPlotWidget(QWidget):
         # --- Widgets ---
         self.x_label = QLabel("X axis:")
         self.x_combo = QComboBox()
+        self.x_combo.setToolTip(
+            'Channel on the x axis. All Fluorescence makes a ribbon plot, with the histograms of every channel '
+            'side by side.')
         self.x_combo.addItem("")  # placeholder for "no selection"
         self.x_combo.addItems(self.x_channels)
         self.x_combo.setMaxVisibleItems(100)
@@ -36,6 +39,7 @@ class NewPlotWidget(QWidget):
 
         self.y_label = QLabel("Y axis:")
         self.y_combo = QComboBox()
+        self.y_combo.setToolTip('Channel on the y axis. Count makes a 1D histogram.')
         self.y_combo.addItem("")  # placeholder for "no selection"
         self.y_combo.addItems(self.y_channels)
         self.y_combo.setMaxVisibleItems(100)
@@ -47,6 +51,7 @@ class NewPlotWidget(QWidget):
         self.y_combo.setEnabled(False)
 
         self.create_button = QPushButton("Create Plot")
+        self.create_button.setToolTip('Add the plot. Choose both axes first.')
         self.create_button.setEnabled(False)
 
         # --- Layout ---

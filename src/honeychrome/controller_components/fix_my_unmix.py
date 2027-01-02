@@ -100,7 +100,7 @@ Phase one
     hypernegative weight, the proportion check and the co-expression gate;
     with ``fitted_boundaries`` (on) the per-event positive and negative
     boundaries as well.
-    With ``tandem_majority`` (a share; 0 is off) a tandem's coefficient
+    With ``tandem_majority`` (a share, 0.75; 0 is off) a tandem's coefficient
     into its parent is read from the tandem's own cells alone. A tandem
     that has broken down emits its parent's light in proportion to its
     own, and the single-stain control cannot show by how much the sample's
@@ -126,6 +126,15 @@ Phase one
     row in; and ``smooth_fix`` adopts the tandem's parent-fraction row
     whole in the round that accepts it, the line being read from most of
     the tandem's cells and not from a noisy re-measurement.
+    ``tandem_majority_below`` (a slope, 0.003; 0 is off) keeps a settled tandem
+    open to one more correction: a later line that runs below zero in the
+    parent by at least this slope is taken. Cells cannot hold less than
+    none of the parent, so such a line says that the control still has
+    more breakdown than the sample's cells. It shows on the brightest
+    cells, where a fraction of a percent of the tandem's light is many
+    times the noise. With ``tandem_majority_whole`` (on) the rows of tandems
+    whose line was taken are not shrunk toward their control
+    (``row_shrink_trust``), the control being what the line corrects.
     With ``proportion_check`` a measured lean loses its trust when the
     source's cells do not share it: an error moves every cell by the same
     proportion of its brightness, so with the lean taken out the cells lie
@@ -507,6 +516,23 @@ class FixSettings:
     fold is scored by the out-of-span part measured on the other folds,
     with the back-solved row and the replication weight of all the events.
 
+    ``gate_ramp`` is 2 (0: off). Without it phase two refuses a row that
+    misses a gate by any margin and moves a row that passes them all the
+    whole way to its candidate. With it (a number above 1) four of the
+    gates scale the row's step. The fit (``max_resid``), the offset
+    (``max_intercept``) and the share of the change outside the
+    plausibility box (``plausibility_reject``) each give the whole step at
+    their cut, none at ``gate_ramp`` times it, where the row is refused as
+    before, and an S-curve in the logarithm between. The leakage gate gives
+    the whole step where the row's leakage falls to ``1 + leakage_margin``
+    of what it was, none where it does not fall, and an S-curve between.
+    The row moves the product of the four shares of the way to its
+    candidate (the re-measured row, or the combined or back-solved row
+    adopted in its place). The candidates tried after a refusal (the
+    back-solved rescue, the parent fraction of a tandem) are judged as
+    without it, and the leakage of a part step is not measured again.
+    Settings that lift a gate (``relax_settings``) lift its ramp with it.
+
     ``row_event_trust`` and ``source_event_trust`` are 0 (off). Each is the
     ``k`` of a trust ``n / (n + k)`` in a number of events ``n``: the
     control spectrum counts as ``k`` events of evidence, and the events
@@ -527,6 +553,23 @@ class FixSettings:
     before either trust, ``(n - floor) / (n - floor + k)``: no trust at the
     floor and a rise from there, in the place of a step up at the least
     number of events a row or a source is corrected with.
+
+    ``row_shrink_trust`` is 16 (0: off). With it the damped rounds of
+    ``smooth_fix`` hold a row at its start spectrum plus a trust times the
+    correction the rounds have averaged, the trust being read from the
+    rounds themselves. Every round that moves a row measures it on its own
+    draw of the events, so the rows those rounds returned show how far one
+    measurement lies from another, and from that how uncertain their mean
+    is (its standard error, summed in squares over the detectors). The
+    trust is ``size / (size + row_shrink_trust * error)``, ``size`` being
+    the squared length of the averaged correction and ``error`` the squared
+    standard error: near 1 for a correction many times larger than its
+    uncertainty, one half for a correction as large as it, and near 0 for
+    one the rounds do not agree on. A row moved by fewer than two rounds
+    has no such measure and is left whole. With ``row_event_trust`` as
+    well the two trusts multiply. The rounds of one run share events and
+    each starts from the last, so their standard error understates how far
+    two runs differ; the multiple makes up for that.
 
     ``mode_polish`` is off. The negativity boundary of each fluorophore
     (``negative_bound``) and the lines of phase one are placed at a
@@ -670,9 +713,11 @@ class FixSettings:
     tandem_candidate: bool = True           # a tandem row: the parent-fraction row when the others fail
     tandem_min_coefficient: float = 0.01    # ... with a tandem -> parent coefficient of at least this
     tandem_parent_free: bool = True         # phase one: a tandem's coefficient into its parent is outside the plausibility bounds
-    tandem_majority: float = 0.0            # 0: off; else a tandem's coefficient into its parent is the line this share of its cells lie on
+    tandem_majority: float = 0.75           # 0: off; else a tandem's coefficient into its parent is the line this share of its cells lie on
     tandem_majority_width: float = 0.05     # ... with their parent over tandem ratio no wider than this about the line (its SD)
     tandem_majority_clear: float = 2.0      # ... and the line at least this many of those SDs from zero
+    tandem_majority_below: float = 0.003    # 0: off; else a taken tandem's later line below zero by this slope is taken too
+    tandem_majority_whole: bool = True      # a tandem whose line was taken is not shrunk toward its control
     tandem_majority_parent_first: bool = False  # a tandem whose line was taken: the parent-fraction row before the others
     step: float = 1.0
     intercept: bool = True
@@ -697,6 +742,7 @@ class FixSettings:
     restricted_folds: int = 5               # 'restricted': parts the row's events are split into; each is scored by a fit on the rest
     restricted_min_z: float = 3.0           # 'restricted': fall of the held-out residual a candidate needs, in its standard errors
     residual_ramp: bool = False             # residual gate not 'restricted': that fall scales the row's step, 0 to restricted_min_z
+    gate_ramp: float = 2.0                  # 0: off; else the fit, offset, out-of-box and leakage gates scale a row's step: whole at the cut, none at this x the cut
     use_kernel: bool = True                 # compiled pair slopes when built
     pair_kernel: bool = True                # each source's pair slopes in the compiled kernel, events read in place
     check_kernel: bool = True               # the candidates' proportion check and hypernegative weight in the compiled kernel
@@ -713,6 +759,7 @@ class FixSettings:
     source_event_trust: float = 0.0         # 0: off; else k of the same trust as a source's weight in phase one
     row_event_count: str = 'own'            # the n of row_event_trust: 'own' events of phase two, or 'clear' positives
     event_trust_floor: float = 0.0          # events taken off n before either trust: none at the floor, rising from it
+    row_shrink_trust: float = 16.0          # 0: off; else rows shrink to the start by the rounds' disagreement times this
     eligibility_ramp: bool = True           # a pair's coverage, rise and span tests are ramps about their cuts
     eligibility_low: float = 0.5            # eligibility_ramp: no trust at this multiple of a cut
     eligibility_high: float = 2.0           # eligibility_ramp: full trust from this multiple
@@ -2429,16 +2476,18 @@ def _thresholds(unstained_comp: np.ndarray, s: FixSettings) -> tuple[np.ndarray,
     return upper, lower
 
 
-def _reject_reason(st: dict, threshold: float, s: FixSettings) -> str | None:
-    """First acceptance gate a candidate fails, cheapest and most decisive first."""
+def _reject_reason(st: dict, threshold: float, s: FixSettings, reach: float = 1.0) -> str | None:
+    """First acceptance gate a candidate fails, cheapest and most decisive first. ``reach``: the multiple of
+    their cuts above which the fit and the offset refuse the row (more than 1 where they scale its step up to
+    that multiple, ``gate_ramp``)."""
     if st['x_span'] <= s.min_span * abs(threshold):
         return 'span'
     et = st['explained_total']
     if not np.isfinite(et) or et < s.min_explained or et > s.max_explained:
         return 'explained'
-    if st['resid_rel'] > s.max_resid:
+    if st['resid_rel'] > reach * s.max_resid:
         return 'fit'
-    if st['intercept_rel'] > s.max_intercept:
+    if st['intercept_rel'] > reach * s.max_intercept:
         return 'offset'
     if np.isfinite(st['bg_align']) and st['bg_align'] < s.min_bg_align:
         return 'background.confound'
@@ -2483,9 +2532,10 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('The tandem coefficient floor must be >= 0.')
     if not s.coexpression_min_amount > 0:
         raise ValueError('The co-expression gate reads parts above a size greater than 0.')
-    if not 0 <= s.tandem_majority <= 1 or not s.tandem_majority_width > 0 or s.tandem_majority_clear < 0:
-        raise ValueError('The tandem majority share must be within 0 to 1, its width above 0 and its '
-                         'distance from zero not negative.')
+    if not 0 <= s.tandem_majority <= 1 or not s.tandem_majority_width > 0 or s.tandem_majority_clear < 0 \
+            or s.tandem_majority_below < 0:
+        raise ValueError('The tandem majority share must be within 0 to 1, its width above 0, and its '
+                         'distance from zero and smallest slope below zero not negative.')
     if not (0.0 <= s.phase_two_present_frac <= 1.0 and 0.0 <= s.phase_two_present_corr <= 1.0
             and s.phase_two_present_mean >= 0.0 and 0.0 <= s.rescue_min_weight <= 1.0):
         raise ValueError('The present-dye shares and the rescue weight must lie between 0 and 1.')
@@ -2528,12 +2578,16 @@ def _check_settings(s: FixSettings) -> None:
         raise ValueError('The unstained quantiles must lie between 0.5 and 1.')
     if s.row_event_trust < 0 or s.source_event_trust < 0:
         raise ValueError('An event trust is 0 (off) or a positive number of events.')
+    if s.row_shrink_trust < 0:
+        raise ValueError('The row shrink trust is 0 (off) or a positive multiple of the squared standard error.')
     if s.row_event_count not in ('own', 'clear') or s.event_trust_floor < 0:
         raise ValueError("row_event_count is 'own' or 'clear', and the event trust floor is 0 or more events.")
     if not set(s.plausibility_ramp_parts) <= {'projection', 'trial', 'step'}:
         raise ValueError("plausibility_ramp_parts may hold 'projection', 'trial' and 'step'.")
     if s.plausibility_ramp != 0 and not s.plausibility_ramp > 1.0:
         raise ValueError('plausibility_ramp must be 0 (off) or above 1.')
+    if s.gate_ramp != 0 and not s.gate_ramp > 1.0:
+        raise ValueError('gate_ramp must be 0 (off) or above 1.')
     if not s.glasso_tol > 0:
         raise ValueError('glasso_tol must be positive.')
     if s.plausibility_ratio < 0 or s.plausibility_floor < 0 or not 0.0 < s.plausibility_reject <= 1.0:
@@ -2553,6 +2607,25 @@ def event_trust(n, k: float, floor: float = 0.0) -> np.ndarray:
     """Trust ``m / (m + k)`` in ``n`` events, ``m`` being the events above ``floor`` (no trust at or below it)."""
     above = np.maximum(np.asarray(n, dtype=float) - floor, 0.0)
     return above / (above + k)
+
+
+def shrink_trust(change: np.ndarray, row_sum: np.ndarray, row_squares: np.ndarray, n: np.ndarray,
+                 scale: float = 1.0) -> np.ndarray:
+    """
+    Trust in each row's averaged correction from how well the rounds that
+    made it agree: ``size / (size + scale * error)``, ``size`` the squared
+    length of ``change`` (F, D) and ``error`` the squared standard error of
+    the mean of the ``n`` (F,) rows the rounds returned, whose sum is
+    ``row_sum`` (F, D) and whose summed squared lengths are ``row_squares``
+    (F,). 1 for a row with fewer than two rounds or with no change.
+    """
+    n = np.asarray(n, dtype=float)
+    mean = row_sum / np.maximum(n, 1.0)[:, None]
+    varied = np.maximum(row_squares - n * (mean ** 2).sum(axis=1), 0.0)
+    error = varied / np.maximum(n * (n - 1.0), 1.0)
+    size = (np.asarray(change, dtype=float) ** 2).sum(axis=1)
+    trust = size / np.maximum(size + scale * error, _EPS)
+    return np.where((n >= 2) & (size > 0), trust, 1.0)
 
 
 def source_evidence(u: np.ndarray, u0: np.ndarray, thresholds: np.ndarray, spread: np.ndarray | None,
@@ -3017,6 +3090,9 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     clear = s.line_min_slope <= abs(majority[1]) <= s.max_coefficient \
                         and (fnames[src] in majority_taken
                              or abs(majority[1]) >= s.tandem_majority_clear * majority[2])
+                    if not clear and s.tandem_majority_below > 0 and fnames[src] in majority_taken:
+                        # the parent is still over-subtracted: the tandem's cells lie below zero in it
+                        clear = -s.max_coefficient <= majority[1] <= -s.tandem_majority_below
                 else:
                     clear = False
                 if clear:
@@ -3355,15 +3431,25 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     s.n_levels, s.min_bin_events, s.min_negative_events, background_raw, det_names)
                 if cand is None:
                     reject = 'no.fit'
+            graded = s.gate_ramp > 1.0
+            gate_parts = {}                                 # gate: the share of the row's step it allows (gate_ramp)
             if reject is None:
-                reject = _reject_reason(cand['stats'], thresholds_final[f], s)
+                reject = _reject_reason(cand['stats'], thresholds_final[f], s, s.gate_ramp if graded else 1.0)
+            if reject is None and graded:
+                # a fit or an offset past its cut and short of gate_ramp times it leaves the row a part of its step
+                for gate, value, cut in (('fit', cand['stats']['resid_rel'], s.max_resid),
+                                         ('offset', cand['stats']['intercept_rel'], s.max_intercept)):
+                    gate_parts[gate] = 1.0 - cut_ramp(value, cut, 1.0, s.gate_ramp)
+                    if reject is None and not gate_parts[gate] > 0.0:
+                        reject = gate
             # a row with too few events for the joint fit was re-measured with every other row held at
             # its current spectrum, which books their errors against it
             not_joint = cand is not None and s.multivariate and n_fluor > 1 and not cand['stats']['joint']
             if reject is None and not_joint and s.phase_two_fallback == 'reject':
                 reject = 'not.joint'
             leak_before = leak_after = cond_after = resid_change = like = implausible = np.nan
-            restricted_change = restricted_z = residual_step = np.nan
+            restricted_change = restricted_z = residual_step = gate_share = np.nan
+            gate_text = ''
             taken_out = []
             gate_read = []                                  # (dye, amount of the change along it, share of cells on the line)
             tandem_reason = ''
@@ -3452,13 +3538,17 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     return np.nan, np.nan
                 return float(change.sum() / was.sum()), float(change.mean() / (spread / np.sqrt(change.size)))
 
-            def judge(target, box=True, row_for=None, f=f, idx=idx, design=design, cond_curr=cond_curr,
-                      leak_rows=leak_rows):
+            def judge(target, box=True, row_for=None, graded=False, f=f, idx=idx, design=design,
+                      cond_curr=cond_curr, leak_rows=leak_rows):
                 """The row gates on a candidate row for f: the plausibility box and the AF gate (``box``),
                 conditioning, leakage and the residual gate (``row_for``: the candidate fitted on a part of
-                the row's events, for the restricted gate; default the candidate as it is). Returns (reject,
-                trial, like, implausible, cond_after, leak_before, leak_after, resid_change)."""
-                nonlocal restricted_change, restricted_z, residual_step
+                the row's events, for the restricted gate; default the candidate as it is). With ``graded``
+                the box and the leakage gate, with the fit and the offset of ``gate_parts``, scale the row's
+                step in the place of refusing it (``gate_ramp``). Returns (reject, trial, like, implausible,
+                cond_after, leak_before, leak_after, resid_change)."""
+                nonlocal restricted_change, restricted_z, residual_step, gate_share, gate_text
+                gate_share, gate_text = np.nan, ''
+                shares = dict(gate_parts) if graded else {}
                 reject = None
                 trial = None
                 like = implausible = cond_after = leak_before = leak_after = resid_change = np.nan
@@ -3500,7 +3590,11 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                     trial[f], implausible = clip_to_plausible(trial[f], reference[f], allow[f], s.plausibility_reset,
                                                               box_ramp)
                     if implausible > s.plausibility_reject and not box_ramp > 1.0:
-                        reject = 'implausible'
+                        if graded:
+                            shares['implausible'] = 1.0 - cut_ramp(implausible, s.plausibility_reject, 1.0,
+                                                                   s.gate_ramp)
+                        if not shares.get('implausible', 0.0) > 0.0:
+                            reject = 'implausible'
                 like = af_likeness(trial[f] - spectra_new[f], bg.af_spectra)
                 if reject is None and box and s.af_gate and like > s.af_gate_max:
                     reject = 'af.like'
@@ -3532,10 +3626,24 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                         part = spectra_new[f] + residual_step * (trial[f] - spectra_new[f])
                         trial[f] = part / part.max()
                         cond_after = condition_number(np.vstack([bg.basis, trial]))
+                leak_refused = bool(np.isfinite(leak_before) and np.isfinite(leak_after)
+                                    and leak_after >= (1.0 + s.leakage_margin) * leak_before)
+                if graded:
+                    if leak_refused and leak_after < leak_before:
+                        # leakage that falls, by less than the margin asks for
+                        shares['leakage'] = 1.0 - float(smoothstep(leak_after, (1.0 + s.leakage_margin) * leak_before,
+                                                                   leak_before))
+                        leak_refused = False
+                    gate_share = float(np.prod(list(shares.values())))
+                    gate_text = ' | '.join(f'{gate} {share:.3f}' for gate, share in shares.items() if share < 1.0)
+                    if gate_share < 1.0:
+                        # the row goes the share of the way to the candidate that its gates allow
+                        part = spectra_new[f] + gate_share * (trial[f] - spectra_new[f])
+                        trial[f] = part / part.max()
+                        cond_after = condition_number(np.vstack([bg.basis, trial]))
                 if cond_after > s.max_condition_increase * cond_curr:
                     reject = 'conditioning'
-                elif np.isfinite(leak_before) and np.isfinite(leak_after) and \
-                        leak_after >= (1.0 + s.leakage_margin) * leak_before:
+                elif leak_refused:
                     reject = 'leakage'
                 elif ramp and residual_step <= 0.0:
                     reject = 'residual'
@@ -3638,7 +3746,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
                 else:
                     row_for = remeasured_on
                 reject, trial, like, implausible, cond_after, leak_before, leak_after, resid_change = judge(
-                    target, row_for=row_for)
+                    target, row_for=row_for, graded=graded)
             # the back-solved row as a second candidate when the re-measured one failed a gate that says
             # nothing against the row itself and phase one's evidence for the row is strong
             if (reject is not None and s.phase_two_rescue == 'backsolved' and reject in s.rescue_reasons
@@ -3678,7 +3786,7 @@ def fix_my_unmix(spectra: np.ndarray, fluor_names: list, unstained: dict, staine
             entry.update(af_likeness=like, implausible_frac=implausible, leak_before=leak_before, leak_after=leak_after,
                          condition_after=cond_after, resid_change=resid_change,
                          restricted_change=restricted_change, restricted_z=restricted_z,
-                         residual_step=residual_step,
+                         residual_step=residual_step, gate_share=gate_share, gate_shares=gate_text,
                          outside_weight=outside_weight, outside_size=outside_size,
                          coexpressed=' | '.join(fnames[g] for g in taken_out),
                          coexpression_read=' | '.join(f'{fnames[g]} {amount:+.4f} {share:.3f}'
@@ -3799,15 +3907,18 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
     consensus = s.smooth_mode == 'consensus'
     round_rows, round_accepted = [], []
     unbounded = set()                       # rows adopted as a parent-fraction row, which the bounds do not apply to
-    majority_taken = set()                  # tandems whose majority line a round has taken
+    majority_taken = kwargs.get('majority_taken', set())    # tandems whose majority line a round has taken
     steps_taken = np.zeros(start.shape[0], dtype=int)
-    # row_event_trust: `current` is the correction the rounds have averaged, and `given` (what a round starts
-    # from, and the result) holds each row at its start plus its trust times that correction
-    trusting = s.row_event_trust > 0 and not consensus
+    # row_event_trust, row_shrink_trust: `current` is the correction the rounds have averaged, and `given` (what
+    # a round starts from, and the result) holds each row at its start plus its trust times that correction
+    trusting = (s.row_event_trust > 0 or s.row_shrink_trust > 0) and not consensus
     given = current
     events_seen = np.zeros(start.shape[0])
     whole_rows = set()
-    row_trust = np.ones(start.shape[0])
+    by_events = np.ones(start.shape[0])
+    by_rounds = np.ones(start.shape[0])
+    returned_sum = np.zeros_like(start)
+    returned_squares = np.zeros(start.shape[0])
     for r in range(int(rounds)):
         say(f'Round {r + 1} of {rounds}')
         keep = np.arange(n_stained) if n_keep >= n_stained else np.sort(rng.choice(n_stained, n_keep, replace=False))
@@ -3848,15 +3959,25 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
                         current[f] = clip_to_plausible(current[f], reference[f], allow[f], s.plausibility_reset,
                                                        box_ramp)[0]
             if trusting:
-                clear = {e['source']: e['clear_events'] for e in result.source_log}
-                for e in result.signature_log:
-                    if step[e['index']]:
-                        own = e.get('n_events') if s.row_event_count == 'own' else None
-                        events_seen[e['index']] += own if own is not None and np.isfinite(own) \
-                            else clear.get(e['fluorophore'], 0)
                 whole_rows.update(whole)
-                seen = events_seen / np.maximum(steps_taken, 1)
-                row_trust = np.where(steps_taken > 0, event_trust(seen, s.row_event_trust, s.event_trust_floor), 1.0)
+                if s.row_event_trust > 0:
+                    clear = {e['source']: e['clear_events'] for e in result.source_log}
+                    for e in result.signature_log:
+                        if step[e['index']]:
+                            own = e.get('n_events') if s.row_event_count == 'own' else None
+                            events_seen[e['index']] += own if own is not None and np.isfinite(own) \
+                                else clear.get(e['fluorophore'], 0)
+                    seen = events_seen / np.maximum(steps_taken, 1)
+                    by_events = np.where(steps_taken > 0,
+                                         event_trust(seen, s.row_event_trust, s.event_trust_floor), 1.0)
+                if s.row_shrink_trust > 0:
+                    returned_sum[step] += result.spectra[step]
+                    returned_squares[step] += (result.spectra[step] ** 2).sum(axis=1)
+                    by_rounds = shrink_trust(current - start, returned_sum, returned_squares, steps_taken,
+                                             s.row_shrink_trust)
+                row_trust = by_events * by_rounds
+                if s.tandem_majority_whole:
+                    whole_rows.update(f for f, name in enumerate(result.fluor_names) if name in majority_taken)
                 row_trust[sorted(whole_rows)] = 1.0     # a row taken whole from a tandem's majority line stays whole
                 given = _normalise_rows(start + row_trust[:, None] * (current - start))
         log.append({'round': r + 1, 'n_events': int(len(keep)), 'stop_reason': result.settings['stop_reason'],
@@ -3887,7 +4008,11 @@ def smooth_fix(spectra: np.ndarray, fluor_names: list, project, n_stained: int, 
     for entry in result.signature_log:
         f = entry['index']
         if trusting:
-            entry['event_trust'] = float(row_trust[f]) if steps_taken[f] else np.nan
+            whole_row = f in whole_rows
+            if s.row_event_trust > 0:
+                entry['event_trust'] = (1.0 if whole_row else float(by_events[f])) if steps_taken[f] else np.nan
+            if s.row_shrink_trust > 0:
+                entry['shrink_trust'] = (1.0 if whole_row else float(by_rounds[f])) if steps_taken[f] else np.nan
         k = sum(result.fluor_names[f] in r['accepted'] for r in log)
         entry['rounds_accepted'] = k
         if f in agreement:

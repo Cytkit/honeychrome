@@ -72,9 +72,15 @@ class EventBus(QObject):
     changedGatingHierarchy = Signal(str, str)
     axisTransformed = Signal(str)
     axesReset = Signal(list)
+    autoAxesRequested = Signal(list)   # set the logicle width of these unmixed channels from the events ([]: all)
+    autoAxesUndoRequested = Signal()
     histsStatsRecalculated = Signal(str, list)
     updateRois = Signal(str, int)
+    copyGatesRequested = Signal(str, list, bool)   # (mode, gate names, whether to copy the gates below them too)
+    pasteGatesRequested = Signal(str, str, int)    # (mode, population to paste into, plot pasted on or -1)
     refreshCustomRois = Signal(str)
+
+    booleanGateRequested = Signal(str, str, str)   # (mode, gate_name, 'not' or 'and') - ask for a NOT or AND gate that starts from gate_name
 
     ### per-sample custom gates (one shared template, per-sample gate overrides)
     # UI -> controller: customise / revert / adopt / apply to the sample's group a gate for the current sample (scope, gate_name)
@@ -99,4 +105,5 @@ class EventBus(QObject):
     requestUpdateProcessHists = Signal()
     spilloverSelectedCellChanged = Signal(str, str)
     rawGateRenamed = Signal(str, str)   # (old_name, new_name) — propagate raw gate rename to spectral model
+    userReportRequested = Signal(str)   # open the report form: user_report.PROBLEM or CHANGE_REQUEST
     gateRenamed = Signal(str, str, str)   # (mode, old_name, new_name) — any gate rename, from a plot label or the hierarchy tree

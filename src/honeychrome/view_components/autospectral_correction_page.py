@@ -51,12 +51,40 @@ from honeychrome.view_components.autospectral_tab import (
 from honeychrome.view_components.help_texts import autospectral_correction_help_text
 from honeychrome.view_components.help_toggle_widget import HelpToggleWidget, WheelBlocker
 from honeychrome.view_components.profiles_viewer import BottomAxisVerticalTickLabels, TransparentPlotWidget
+from honeychrome.view_components.help_notes import set_column_help
 
 logger = logging.getLogger(__name__)
 
 COMPARISON_EVENTS = 30_000
 SHOW_ADVANCED_SETTING = 'autospectral_correction_show_advanced'
 TABLE_HEADERS = ['Active', 'Fluorophore', 'Change (deg)', 'Phase one (deg)', 'Phase two', 'Events']
+_SETTING_HELP = {
+    'spread_kappa': (
+        'How far beyond the spread of the negative cells a cell must be, in standard deviations, before it counts '
+        'as positive. Lower: more cells are used and dimmer errors are found, with more risk of correcting noise.'),
+    'unstained_threshold': (
+        'A cell counts as positive for a fluorophore above this share of the unstained cells. 0.99 means brighter '
+        'than 99% of them.'),
+    'unstained_margin': (
+        'How much brighter than the unstained limit a cell must be to count as clearly positive. Higher is '
+        'stricter.'),
+    'plausibility_floor': (
+        'The most a detector may change: by its starting value (so it can at most double), or by this share of the '
+        'peak, whichever is greater. This stops a dye picking up signal where it had none.'),
+    'shared_direction': (
+        'When several unrelated dyes seem to spill into the same dye, the cause is more often a marker found on all'
+        ' those cells. Ticked: such corrections are made smaller.'),
+    'smooth_updates': (
+        'Correct in several rounds on different halves of the events and move only part of the way each time, so '
+        'that the noise of one round is not adopted. Slower.'),
+    'smooth_rounds': (
+        'With Smooth updates: how many rounds to run. 10 is enough when the base spectra come from single-stained '
+        'controls of this experiment. Try 20 when they come from a spectral library, as they then start further '
+        'from the right answer. The time needed rises with the number of rounds.'),
+    'smooth_mode': (
+        'With Smooth updates: use the average of the rounds, or keep only the corrections that most rounds agree '
+        'on, which is stricter.'),
+}
 COL_BASE = (80, 200, 80)          # green: controls (base) spectrum
 COL_CORRECTED = (160, 50, 220)    # purple: corrected spectrum
 LABEL_DENSITY_TARGET = 80
@@ -261,6 +289,8 @@ class SpectralCorrectionPage(QWidget):
                           ('single_stain', 'Include single-stained controls'),
                           ('beads', 'Include bead samples')):
             chk = QCheckBox(text)
+            chk.setToolTip('List these samples below too, so that they can be ticked. They are left out by default '
+                           'because the corrections are measured on fully stained samples.')
             chk.toggled.connect(self._on_include_toggled)
             include_row.addWidget(chk)
             self._include_checks[key] = chk
@@ -288,6 +318,7 @@ class SpectralCorrectionPage(QWidget):
         row.addWidget(self._select_folder_btn)
         layout.addLayout(row)
         self._sample_list = QListWidget()
+        self._sample_list.setToolTip('Tick the fully stained samples the corrections are measured on.')
         self._sample_list.setSelectionMode(QAbstractItemView.NoSelection)
         self._sample_list.setMinimumHeight(120)
         self._sample_list.setMaximumHeight(220)
@@ -311,6 +342,13 @@ class SpectralCorrectionPage(QWidget):
         layout.addWidget(QLabel('Unstained sample of each group (positivity thresholds):'))
         self._group_table = QTableWidget(0, 3)
         self._group_table.setHorizontalHeaderLabels(['Group', 'Samples', 'Unstained'])
+        set_column_help(self._group_table, {
+            'Group': 'The raw subfolder, or all ticked samples together.',
+            'Samples': 'Number of ticked samples in the group.',
+            'Unstained': (
+                'The unstained sample used to tell positive cells from negative ones in this group. Match '
+                'Unstained fills it in.'),
+        })
         self._group_table.verticalHeader().setVisible(False)
         self._group_table.setSelectionMode(QAbstractItemView.NoSelection)
         self._group_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -333,6 +371,9 @@ class SpectralCorrectionPage(QWidget):
         self._events_spin.valueChanged.connect(self._on_setup_changed)
         form.addRow('Events per group:', self._events_spin)
         self._seed_spin = _spin(QSpinBox())
+        self._seed_spin.setToolTip(
+            'Number that decides which events are drawn at random. The same seed gives the same events and the '
+            'same result.')
         self._seed_spin.setRange(0, 1_000_000)
         self._seed_spin.setValue(sc.DEFAULT_SEED)
         self._seed_spin.valueChanged.connect(self._on_setup_changed)
@@ -357,6 +398,9 @@ class SpectralCorrectionPage(QWidget):
         self._match_btn.clicked.connect(lambda: self._run_match(then_fix=False))
         row.addWidget(self._match_btn)
         self._fix_btn = QPushButton('Fix Unmix')
+        self._fix_btn.setToolTip(
+            'Look for errors in the spectra using the ticked samples, and correct the spectra that pass every '
+            'check. Always starts from the spectra of the controls.')
         self._fix_btn.clicked.connect(self._on_fix_clicked)
         row.addWidget(self._fix_btn)
         row.addStretch()
@@ -391,6 +435,7 @@ class SpectralCorrectionPage(QWidget):
 
     def _build_advanced_settings(self, parent_layout):
         self._adv_toggle = QCheckBox('Show Advanced Settings')
+        self._adv_toggle.setToolTip('Show settings that rarely need changing. They are saved with the experiment.')
         saved = self._qsettings.value(SHOW_ADVANCED_SETTING, 'false') == 'true'
         self._adv_toggle.setChecked(saved)
         parent_layout.addWidget(self._adv_toggle)
@@ -426,10 +471,12 @@ class SpectralCorrectionPage(QWidget):
                 w.setSingleStep(float(step))
                 w.setValue(float(value))
                 w.valueChanged.connect(self._on_setup_changed)
+            w.setToolTip(_SETTING_HELP[key])
             form.addRow(label + ':', w)
             self._param_widgets[key] = w
         adv_layout.addLayout(form)
         reset = QPushButton('Restore Defaults')
+        reset.setToolTip('Put the advanced settings back to their original values.')
         reset.clicked.connect(self._on_restore_defaults)
         adv_layout.addWidget(reset, alignment=Qt.AlignLeft)
         self._adv_content.setVisible(saved)
@@ -445,6 +492,7 @@ class SpectralCorrectionPage(QWidget):
         row = QHBoxLayout()
         row.addWidget(QLabel('Group:'))
         self._result_group_combo = _spin(QComboBox())
+        self._result_group_combo.setToolTip('The group whose results are shown below.')
         self._result_group_combo.currentIndexChanged.connect(self._show_results)
         row.addWidget(self._result_group_combo, stretch=1)
         layout.addLayout(row)
@@ -457,6 +505,15 @@ class SpectralCorrectionPage(QWidget):
         self._table = QTableWidget(0, len(TABLE_HEADERS))
         guard_while_busy(self.controller, self._table)   # Active ticks
         self._table.setHorizontalHeaderLabels(TABLE_HEADERS)
+        set_column_help(self._table, {
+            'Active': 'Untick to keep the spectrum from the control for this fluorophore.',
+            'Fluorophore': 'The fluorophore whose spectrum was examined.',
+            'Change (deg)': 'How much the spectrum was changed, as an angle. 0 is no change.',
+            'Phase one (deg)': 'How much change the spillover seen between the fluorophores suggested, as an angle.',
+            'Phase two': (
+                'Whether the spectrum measured again on the stained cells passed every check, or why it did not.'),
+            'Events': 'Number of cells the spectrum was measured on.',
+        })
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionMode(QAbstractItemView.NoSelection)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -467,6 +524,7 @@ class SpectralCorrectionPage(QWidget):
         layout.addWidget(self._table)
 
         self._heatmap_toggle = QCheckBox('Show spectral change heatmap')
+        self._heatmap_toggle.setToolTip('Show how much each detector of each corrected spectrum changed.')
         layout.addWidget(self._heatmap_toggle)
         self._heatmap_holder = QWidget()
         self._heatmap_layout = QVBoxLayout(self._heatmap_holder)
@@ -479,6 +537,7 @@ class SpectralCorrectionPage(QWidget):
         row = QHBoxLayout()
         row.addWidget(QLabel('Fluorophore:'))
         self._trace_combo = _spin(QComboBox())
+        self._trace_combo.setToolTip('The fluorophore whose spectrum is drawn before and after the correction.')
         self._trace_combo.setMinimumWidth(200)
         self._trace_combo.currentIndexChanged.connect(self._draw_traces)
         row.addWidget(self._trace_combo)
@@ -493,6 +552,8 @@ class SpectralCorrectionPage(QWidget):
         layout.addLayout(row)
         self._trace_axis = BottomAxisVerticalTickLabels(angle=45)
         self._trace_plot = TransparentPlotWidget(axisItems={'bottom': self._trace_axis})
+        self._trace_plot.setWhatsThis(
+            'The spectrum of the chosen fluorophore from its control, and after the correction.')
         self._trace_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._trace_plot.setMinimumHeight(220)
         self._trace_plot.getViewBox().setMenuEnabled(False)
@@ -509,6 +570,8 @@ class SpectralCorrectionPage(QWidget):
 
         row = QHBoxLayout()
         self._cmp_run_btn = QPushButton('Update Plots')
+        self._cmp_run_btn.setToolTip(
+            'Unmix the current sample with the original and with the corrected spectra and draw both.')
         self._cmp_run_btn.clicked.connect(self._run_comparison)
         row.addWidget(self._cmp_run_btn)
         row.addWidget(QLabel('Events:'))

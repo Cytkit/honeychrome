@@ -6,6 +6,7 @@ from flowkit import GatingStrategy
 
 
 import honeychrome.settings as settings
+from honeychrome.controller_components import boolean_gates
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,11 @@ def _gate_events_via_lookup(
 
     for gate_id in gate_ids:
         gate = gating_strategy.get_gate(gate_id)
+        if boolean_gates.is_boolean(gate):
+            mask &= boolean_gates.membership(
+                gate, {name: _gate_events_via_lookup(all_events, pnn, name, gating_strategy)
+                       for name, _ in boolean_gates.members(gate)})
+            continue
         channels = gate.get_dimension_ids()
 
         xforms = {ch: gating_strategy.transformations[ch] for ch in channels

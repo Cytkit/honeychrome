@@ -41,6 +41,7 @@ class SideTabWidget(QWidget):
         self._nav.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         self._nav.setStyleSheet("QListWidget::item { padding: 8px 14px 8px 8px; }")
 
+        self._nav.setWhatsThis('The pages of this tab. Click one to open it.')
         self._stack = QStackedWidget()
 
         divider = QFrame()
@@ -87,6 +88,10 @@ class SideTabWidget(QWidget):
         item = self._nav.item(index)
         if item is not None:
             item.setText(text)
+
+    def tabText(self, index: int) -> str:
+        item = self._nav.item(index)
+        return item.text() if item is not None else ''
 
     def currentIndex(self) -> int:
         return self._stack.currentIndex()

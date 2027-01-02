@@ -25,6 +25,7 @@ class Transform:
         self.scale_bins = settings.hist_bins_retrieved
         self.limits = [0, 1]
         self.id = None
+        self.width_before_auto = None   # (step, logicle_w) replaced by automatic scaling (see auto_axes)
 
     def set_transform(self, id=None, limits=None):
         if limits is not None:

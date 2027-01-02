@@ -66,6 +66,9 @@ class BatchExportSamplesModal(QDialog):
         layout.addLayout(radio_layout)
 
         self.subsample_checkbox = QCheckBox("Subsample before exporting")
+        self.subsample_checkbox.setToolTip(
+            'Export a random selection of the events of each sample, to make smaller files. The number of events '
+            'is set in App Configuration.')
         layout.addWidget(self.subsample_checkbox)
 
         # --- Buttons ---

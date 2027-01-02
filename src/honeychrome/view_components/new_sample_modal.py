@@ -45,6 +45,8 @@ class NewSampleModal(QDialog):
 
         layout.addWidget(QLabel("Sample Name:"))
         self.input_field = QLineEdit()
+        self.input_field.setToolTip(
+            'Name of the new sample. Letters, numbers, spaces, dots, hyphens and underscores can be used.')
         self.input_field.setPlaceholderText("Enter filename...")
         self.input_field.setValidator(self.filename_validator)
         layout.addWidget(self.input_field)
@@ -52,6 +54,7 @@ class NewSampleModal(QDialog):
         layout.addLayout(radio_layout)
 
         self.batch_entry = QCheckBox("Stay open to enter multiple files")
+        self.batch_entry.setToolTip('Keep this window open after Submit, to add several samples one after another.')
         layout.addWidget(self.batch_entry)
 
         # --- Buttons ---

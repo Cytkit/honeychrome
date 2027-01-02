@@ -6,8 +6,9 @@ from typing import List, Any, Dict
 from PySide6 import QtCore
 from PySide6.QtCore import Qt, QModelIndex, QTimer, QThread, Slot, QObject, QEvent, QSize, Signal, QSettings
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import (QApplication, QFrame, QVBoxLayout, QHBoxLayout, QTableView, QPushButton, QStyledItemDelegate, QComboBox, QLineEdit, QMessageBox, QHeaderView, QLabel, QWidget, QCheckBox, QMenu, QInputDialog)
+from PySide6.QtWidgets import (QApplication, QFrame, QVBoxLayout, QHBoxLayout, QTableView, QPushButton, QStyledItemDelegate, QComboBox, QLineEdit, QMessageBox, QHeaderView, QLabel, QWidget, QCheckBox, QMenu, QInputDialog, QFileDialog)
 
+from honeychrome.controller_components.boolean_gates import is_boolean, replace_gate
 from honeychrome.controller_components.functions import raw_gates_list, resolve_base_gate, build_display_label_map
 from honeychrome.controller_components.job_gate import acquire_job
 from honeychrome.controller_components.spectral_controller import (
@@ -23,6 +24,7 @@ from honeychrome.controller_components.spectral_functions import sanitise_contro
 from honeychrome.controller_components.unstained_selection import default_cell_unstained, is_unstained_name
 from honeychrome.controller_components.particle_type import is_bead_sample, set_bead_sample, match_bead_unstained, control_tube_path
 from honeychrome.view_components.icon_loader import icon
+from honeychrome.view_components.marker_import_dialog import import_markers
 from honeychrome.settings import spectral_model_column_labels, heading_style, INTERNAL_NEGATIVE_SENTINEL
 import honeychrome.settings as settings
 from honeychrome.view_components.busy_cursor import with_busy_cursor
@@ -177,6 +179,26 @@ class ListTableModel(QtCore.QAbstractTableModel):
         return None
 
     _COLUMN_TOOLTIPS = {
+        'label': 'Name of the fluorophore, as used for the unmixed channel. Type to change it.',
+        'antigen': 'The marker this fluorophore is on, shown with the label on plots. Type to change it.',
+        'control_type': (
+            'Single Stained Spectral Control: the spectrum comes from a sample of this experiment.\n'
+            'Single Stained Spectral Control from Library: the spectrum comes from the reference library.\n'
+            'Channel Assignment: the label is given to one detector channel, with no spectrum.'
+        ),
+        'particle_type': 'Whether the control sample is cells or beads.',
+        'gate_channel': (
+            'The detector where this fluorophore is brightest. The positive and negative events are chosen on it.'
+        ),
+        'sample_name': 'The single stained sample the spectrum is taken from.',
+        'gate_label': 'The gate that holds the stained (positive) events of the control. Adjust it in the Raw Data tab.',
+        'neg_gate_label': (
+            'The gate that holds the background (negative) events of the control. Adjust it in the Raw Data tab.'
+        ),
+        'use_cleaned': (
+            'Ticked: the spectrum from Clean Controls is used.\n'
+            'Not ticked: the spectrum from the gates is used. Available once the control has been cleaned.'
+        ),
         'universal_negative_name': (
             'The unstained sample used as the negative reference for this control.\n'
             'To add a sample here: right-click any sample in the Sample panel\n'
@@ -374,6 +396,7 @@ class SpectralControlsEditor(QFrame):
         self.model.dataEditedSignal.connect(self._on_update_control)
 
         self.filter_edit = QLineEdit()
+        self.filter_edit.setToolTip('Show only the rows that contain this text.')
         self.filter_edit.setPlaceholderText("Filter table...")
         self.filter_edit.textChanged.connect(self.proxy.setFilterFixedString)
 
@@ -382,10 +405,16 @@ class SpectralControlsEditor(QFrame):
         self.auto_generate_button.setToolTip('Loop through all single stained control samples (cells and beads, prioritising cells); \nautomatically each control with positive/negative gates in the relevant channel. \nAny previous controls will be cleared.')
 
         self.negatives_combo = QComboBox()
+        self.negatives_combo.setToolTip(
+            'Where the negative (background) signal of each control comes from: an unstained sample, or the '
+            'dimmest events of the control itself.')
         self.negatives_combo.addItems(['Using unstained negative', 'Using internal negatives'])
         self.negatives_combo.installEventFilter(WheelBlocker(self.negatives_combo))
         self.negatives_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.fluorescence_channel_filter_combo = QComboBox()
+        self.fluorescence_channel_filter_combo.setToolTip(
+            'Detector channels used for the spectra and the unmixing. Area channels only is usual. All '
+            'fluorescence channels also uses the others in the files, such as height.')
         self.fluorescence_channel_filter_combo.addItems(['Using area channels only', 'Using all fluorescence channels'])
         self.fluorescence_channel_filter_combo.installEventFilter(WheelBlocker(self.fluorescence_channel_filter_combo))
         self.fluorescence_channel_filter_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -434,12 +463,17 @@ class SpectralControlsEditor(QFrame):
         bulk_neg_layout.addWidget(QLabel("Set negative for all:"))
 
         self.bulk_particle_type_combo = QComboBox()
+        self.bulk_particle_type_combo.setToolTip(
+            'Whether to set the negative of the cell controls or of the bead controls.')
         self.bulk_particle_type_combo.addItems(["Cells", "Beads"])
         self.bulk_particle_type_combo.installEventFilter(WheelBlocker(self.bulk_particle_type_combo))
         self.bulk_particle_type_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         bulk_neg_layout.addWidget(self.bulk_particle_type_combo)
 
         self.bulk_negative_combo = QComboBox()
+        self.bulk_negative_combo.setToolTip(
+            'The unstained sample to use as the negative of all these controls. Right-click a sample in the '
+            'sample panel and choose "Mark as Unstained" to list it here.')
         self.bulk_negative_combo.installEventFilter(WheelBlocker(self.bulk_negative_combo))
         self.bulk_negative_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         # A cell unstained picked here is auto-generate's preference; with the Auto
@@ -463,9 +497,17 @@ class SpectralControlsEditor(QFrame):
         self.bulk_particle_type_combo.currentTextChanged.connect(self._refresh_bulk_negative_combo)
 
         self.add_row_btn = QPushButton(icon('plus'), "Add Control")
+        self.add_row_btn.setToolTip('Add an empty row, to define a control by hand.')
+        self.import_markers_btn = QPushButton(icon('file-import'), "Import Markers")
+        self.import_markers_btn.setToolTip(
+            'Fill in the markers from a CSV or Excel (.xlsx) file that lists the fluorophores and their markers.\n'
+            'The matches are shown for review first. Spectra, gates and unmixing are not changed.')
         self.select_all_btn = QPushButton("Select All")
+        self.select_all_btn.setToolTip('Select every row, so that the matrices and NxN plots below show every label.')
         self.select_none_btn = QPushButton("Select None")
+        self.select_none_btn.setToolTip('Clear the selection.')
         self.delete_btn = QPushButton("Delete Selected")
+        self.delete_btn.setToolTip('Remove the selected controls from the spectral model. The sample files are kept.')
 
         self.auto_generate_button.clicked.connect(self.auto_generate)
         self._negative_type_timer = QTimer()
@@ -480,12 +522,14 @@ class SpectralControlsEditor(QFrame):
         )
         self.force_recalc_btn.clicked.connect(self._on_force_recalc)
         self.add_row_btn.clicked.connect(self.add_row)
+        self.import_markers_btn.clicked.connect(self.import_markers)
         self.select_all_btn.clicked.connect(self.view.selectAll)
         self.select_none_btn.clicked.connect(self.view.clearSelection)
         self.delete_btn.clicked.connect(self.delete_selected_rows)
 
         btn_layout = QHBoxLayout()
         btn_layout.addWidget(self.add_row_btn)
+        btn_layout.addWidget(self.import_markers_btn)
         btn_layout.addWidget(self.select_all_btn)
         btn_layout.addWidget(self.select_none_btn)
         btn_layout.addWidget(self.delete_btn)
@@ -1117,6 +1161,47 @@ class SpectralControlsEditor(QFrame):
 
         # self._on_spectral_control_added()
 
+    def import_markers(self):
+        """Fill the antigen column from a spreadsheet of fluorophores and markers,
+        after the user has reviewed the matches."""
+        if self._update_timer.isActive():   # finish an edit still waiting, such as a renamed label
+            self._update_timer.stop()
+            self._do_update_control()
+        current = {control['label']: control.get('antigen') or '' for control in self.model._data
+                   if control.get('label')}
+        if not current:
+            QMessageBox.information(self, 'Import Markers',
+                                    'There are no controls to give a marker to yet. Use "Auto generate spectral '
+                                    'controls" or "Add Control" first, then import the markers.')
+            return
+        path, _ = QFileDialog.getOpenFileName(self, 'Import Markers', str(self.controller.experiment_dir or ''),
+                                              'Spreadsheets (*.csv *.tsv *.txt *.xlsx *.xlsm)')
+        if not path:
+            return
+        markers = import_markers(self, path, current)
+        if not markers:
+            return
+        column = COLUMNS.index('antigen')
+        for control in self.model._data:
+            if control.get('label') in markers:
+                control['antigen'] = markers[control['label']]
+        self.model.dataChanged.emit(self.model.index(0, column), self.model.index(self.model.rowCount() - 1, column),
+                                    [Qt.DisplayRole, Qt.EditRole])
+        self._refresh_marker_labels()
+        self._show_selected_profiles()
+        self.bus.statusMessage.emit(f'Filled in the markers of {len(markers)} controls from {Path(path).name}.')
+
+    def _refresh_marker_labels(self):
+        """Show changed antigens on the plots and save them. Channel names, gates,
+        transforms and unmixed data do not depend on the antigen, so the shared
+        label map is updated in place."""
+        pnn_labels = self.controller.data_for_cytometry_plots_unmixed.get('pnn_labels')
+        if pnn_labels:
+            pnn_labels.update(build_display_label_map(
+                list(pnn_labels), self.controller.experiment.process.get('spectral_model')))
+            self.bus.channelLabelsChanged.emit()
+        self.bus.autoSaveRequested.emit()
+
     def delete_selected_rows(self):
         sel = self.view.selectionModel().selectedRows()
         if not sel:
@@ -1343,14 +1428,8 @@ class SpectralControlsEditor(QFrame):
         current_labels = {c['label'] for c in self.model._data}
         rename_pending = any(k not in current_labels for k in self.profile_updater.profiles)
         if changed_col == 'antigen' and not rename_pending:
-            # The antigen only changes display labels; channel names, gates, transforms
-            # and unmixed data are unchanged, so the shared label map is updated in place.
             # A label rename still waiting in the edit timer takes the full path below.
-            pnn_labels = self.controller.data_for_cytometry_plots_unmixed.get('pnn_labels')
-            if pnn_labels:
-                pnn_labels.update(build_display_label_map(
-                    list(pnn_labels), self.controller.experiment.process.get('spectral_model')))
-                self.bus.channelLabelsChanged.emit()
+            self._refresh_marker_labels()
             self.bus.showSelectedProfiles.emit([self.model._data[index]['label']])
             return
         if changed_col in ('label', 'antigen'):
@@ -1436,7 +1515,8 @@ class SpectralControlsEditor(QFrame):
             existing_gate_paths = self.controller.raw_gating.find_matching_gate_paths(pos_gate_label)
             if existing_gate_paths:
                 existing_gate = self.controller.raw_gating.get_gate(pos_gate_label)
-                current_gate_channel = existing_gate.dimensions[0].id
+                # a NOT or AND gate chosen as the positive population has no channel to move
+                current_gate_channel = control['gate_channel'] if is_boolean(existing_gate) else existing_gate.dimensions[0].id
             else:
                 current_gate_channel = None
             if control['gate_channel'] != current_gate_channel:
@@ -1705,19 +1785,14 @@ class SpectralControlsEditor(QFrame):
             pos_min, pos_max = float(fl_top[0]),    float(fl_top[1])
             neg_min, neg_max = float(fl_bottom[0]), float(fl_bottom[1])
 
-        # Remove old gates and recreate on the new channel
-        for gate_lbl in (pos_gate_label, neg_gate_label):
-            if raw_gating.find_matching_gate_paths(gate_lbl):
-                raw_gating.remove_gate(gate_lbl)
-
         pos_gate = gates.RectangleGate(pos_gate_label,
                         dimensions=[Dimension(channel_x, range_min=pos_min, range_max=pos_max,
                                             transformation_ref=channel_x)])
         neg_gate = gates.RectangleGate(neg_gate_label,
                         dimensions=[Dimension(channel_x, range_min=neg_min, range_max=neg_max,
                                             transformation_ref=channel_x)])
-        raw_gating.add_gate(pos_gate, gate_path=base_path)
-        raw_gating.add_gate(neg_gate, gate_path=base_path)
+        replace_gate(raw_gating, pos_gate, base_path)
+        replace_gate(raw_gating, neg_gate, base_path)
 
         # Update raw plots: remove gate refs from any old-channel plot, add to new-channel plot
         raw_plots = self.controller.experiment.cytometry.get('raw_plots', [])

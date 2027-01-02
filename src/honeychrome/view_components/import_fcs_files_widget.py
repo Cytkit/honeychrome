@@ -45,6 +45,8 @@ class ImportFCSFilesWidget(QDialog):
             part_oneA_label.setWordWrap(True)
 
             part_oneA_button = QPushButton(icon('folder-search'), "Open Raw Subfolder")
+            part_oneA_button.setToolTip(
+                "Open the experiment's Raw folder in your file browser, to copy FCS files into it.")
             part_oneA_button.clicked.connect(self.open_samples_folder)
             part_oneA_button_layout = QHBoxLayout()
 
@@ -56,6 +58,7 @@ class ImportFCSFilesWidget(QDialog):
             part_oneB_label.setWordWrap(True)
 
             part_oneB_button = QPushButton(icon('settings'), "Open Experiment Settings")
+            part_oneB_button.setToolTip('Open the settings where the folders with your FCS files are chosen.')
             part_oneB_button.clicked.connect(self.open_experiment_settings)
             part_oneB_button_layout = QHBoxLayout()
 

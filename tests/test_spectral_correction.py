@@ -159,6 +159,9 @@ def test_setup_round_trip_and_fix_settings():
     assert s.spread_kappa == 2.0 and s.unstained_margin == 1.5 and s.max_iter == sc.fm.FixSettings().max_iter
     assert s.convergence_quantile == 1.0 and s.n_threads >= 1
     assert s.smooth_mode == 'consensus' and sc.fm.FixSettings().smooth_mode == 'damped'
+    for stored, used in ((20, 20), (1, 6), (500, 40)):
+        assert sc.fix_settings(sc.CorrectionSetup(fix={'smooth_rounds': stored})).smooth_rounds == used
+    assert sc.fix_settings(sc.CorrectionSetup()).smooth_rounds == 10
     assert s.fixed_fluorophores == ()
     assert sc.load_setup({}) == sc.CorrectionSetup() and sc.CorrectionSetup().n_events == 400_000
     setup.fixed = ['F1', 'F2']

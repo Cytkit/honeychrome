@@ -224,17 +224,45 @@ def test_removed_gates_are_reported():
     assert 'PE-Cy5' in controller.warning_collector[0] and 'Bright sub' in controller.warning_collector[0]
 
 
-def test_falls_back_to_raw_copy_when_gating_cannot_be_pruned():
-    """A Boolean gate referencing a gate that has to go blocks the removal, so
-    the previous behaviour (scatter gates copied from raw) applies."""
+def _not_gate(name, reference, path):
+    return gates.BooleanGate(name, 'not', [{'ref': reference, 'path': path, 'complement': False}])
+
+
+def test_not_gate_goes_with_the_gate_it_refers_to():
     controller = _controller(['FITC', 'PE', 'PE-Cy5', 'APC'])
     _gate_user_strategy(controller)
-    controller.unmixed_gating.add_gate(
-        gates.BooleanGate('Not bright', 'not', [{'ref': 'Bright', 'path': ('root', 'Cells'), 'complement': False}]),
-        gate_path=('root', 'Cells'))
+    for name, reference in (('Not bright', 'Bright'), ('Not CD4', 'CD4')):
+        controller.unmixed_gating.add_gate(_not_gate(name, reference, ('root', 'Cells')), gate_path=('root', 'Cells'))
+    before = _gate_names(controller)
+    _set_model(controller, ['FITC', 'PE', 'APC'])
+    controller.refresh_spectral_process()
+    assert before - _gate_names(controller) == {'Bright', 'Bright sub', 'Not bright'}
+
+
+def test_falls_back_to_raw_copy_when_gating_cannot_be_pruned(monkeypatch):
+    def fail(*_args):
+        raise ValueError('cannot be pruned')
+
+    controller = _controller(['FITC', 'PE', 'PE-Cy5', 'APC'])
+    _gate_user_strategy(controller)
+    monkeypatch.setattr('honeychrome.controller.prune_gating_to_channels', fail)
     _set_model(controller, ['FITC', 'PE', 'APC'])
     controller.refresh_spectral_process()
     assert _gate_names(controller) == {'Cells'}
+
+
+def test_first_unmixed_gating_copies_not_gates_of_scatter_gates():
+    """A NOT gate comes along from raw when the gate it refers to does."""
+    controller = _controller(['FITC', 'PE'])
+    controller.raw_gating.add_gate(_rect('B1+', 'B1-A'), gate_path=('root',))
+    for name, reference in (('Not cells', 'Cells'), ('Not B1+', 'B1+')):
+        controller.raw_gating.add_gate(_not_gate(name, reference, ('root',)), gate_path=('root',))
+    controller.raw_gating.add_gate(_rect('Small', 'FSC-A'), gate_path=('root', 'Not cells'))
+    controller.experiment.cytometry['gating'] = None
+    controller.unmixed_gating = None
+    _set_model(controller, ['FITC', 'PE', 'APC'])
+    controller.refresh_spectral_process()
+    assert _gate_names(controller) == {'Cells', 'Not cells', 'Small'}
 
 
 def _control(label, path, antigen=''):

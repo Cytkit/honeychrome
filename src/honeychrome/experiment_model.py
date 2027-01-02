@@ -58,7 +58,15 @@ def check_for_windows_junction(path):
         return True
     return False
 
-def safe_save(content, filename):
+def safe_save(content, filename) -> bool:
+    """Write *content* to *filename* through a temporary file beside it, so an
+    interrupted save never leaves a damaged file. Where the finished file cannot
+    be moved into place (some network folders allow writing to a file but not
+    replacing it), the existing file is written to directly.
+
+    Returns whether *filename* now holds *content*. When it does not, the
+    temporary file is kept, as it is the only copy of the new content.
+    """
     # unique per save, so overlapping saves cannot consume each other's temp file
     temp_name = f'{filename}.{uuid.uuid4().hex[:8]}.tmp'
 
@@ -72,15 +80,32 @@ def safe_save(content, filename):
     for attempt in range(5):
         try:
             os.replace(temp_name, filename)
-            return
+            return True
         except PermissionError as e:
+            error = e
             if attempt < 4:
                 time.sleep(0.1 * (attempt + 1))
-            else:
-                logger.error(f'Failed to replace {filename}. Saved as {temp_name}. {e}')
         except Exception as e:
-            logger.error(f'Failed to replace {filename}. Saved as {temp_name}. {e}')
-            return
+            error = e
+            break
+
+    if not isinstance(error, PermissionError):
+        logger.warning(f'Failed to replace {filename} ({error}). Saved as {temp_name}.')
+        return False
+    try:
+        with open(filename, 'w') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        logger.warning(f'Failed to replace {filename} ({error}) or to write to it ({e}). Saved as {temp_name}.')
+        return False
+    logger.info(f'Wrote directly to {filename}, which could not be replaced ({error})')
+    try:
+        os.remove(temp_name)
+    except OSError:
+        pass
+    return True
 
 def check_fcs_matches_experiment(sample_full_path, experiment_pnn_raw, magnitude_ceiling):
     sample_metadata = FlowData(sample_full_path, only_text=True, use_header_offsets=True)
@@ -227,7 +252,8 @@ class ExperimentModel:
         self.legacy_plugin_state = True
         return True
 
-    def save(self):
+    def save(self) -> bool:
+        """Write the .kit; False when the file could not be written (see safe_save)."""
         if self.experiment_path is None:
             raise ValueError("No file path set for saving")
         file_data = {
@@ -243,7 +269,7 @@ class ExperimentModel:
         json_string = json.dumps(file_data, indent=2)
         # json_string = json_string.replace('\\n', '\n') # to pretty print the gml sections... unfortunately not compatible with json standard
 
-        safe_save(json_string, self.experiment_path)
+        return safe_save(json_string, self.experiment_path)
 
     def generate_subdirs(self):
         experiment_pl = Path(self.experiment_path)

@@ -19,6 +19,7 @@ from honeychrome.controller_components.unmixed_exporter import (
 from honeychrome.view_components.batch_export_samples_modal import BatchExportSamplesModal
 from honeychrome.view_components.icon_loader import icon as load_icon, icon
 from honeychrome.view_components.new_sample_modal import NewSampleModal
+from honeychrome.view_components.help_notes import set_column_help
 
 import logging
 logger = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ class SampleRenameDialog(QDialog):
         layout = QVBoxLayout(self)
 
         self.line_edit = QLineEdit(self)
+        self.line_edit.setToolTip('The new name of the sample file.')
         self.line_edit.setText(text)
         self.line_edit.selectAll()   # auto-select text
         self.line_edit.setFocus()    # auto-focus
@@ -346,10 +348,19 @@ class SampleWidget(QWidget):
 
         # create tree view and select first sample
         self.tree_view = QTreeView()
+        self.tree_view.setWhatsThis(
+            'The samples of the experiment, by folder. Click a sample to show it. The droplet icons mark beads '
+            '(green), unstained cells (blue), unstained beads (split) and samples with no events yet (empty). '
+            'Right-click a sample to rename, move or delete it, or to mark it as unstained or as beads.')
         self.tree_view.setSelectionBehavior(QTreeView.SelectRows)
         self.tree_view.setSelectionMode(QTreeView.SingleSelection)
         self.model = DictTreeModel(self.controller.experiment.samples)
         self.tree_view.setModel(self.model)
+        set_column_help(self.tree_view, {
+            'Sample Name': 'The sample file or its folder. Folders can serve as groups in statistical comparisons.',
+            'Events': 'Number of events in the file.',
+            'FCS Path': 'Where the FCS file is, inside the experiment folder.',
+        })
 
         # Connect selection changed signal
         self.tree_view.selectionModel().selectionChanged.connect(self.open_item)
@@ -358,6 +369,7 @@ class SampleWidget(QWidget):
         self.tree_view.collapsed.connect(self._on_folder_collapsed)
         self.tree_view.expanded.connect(self._on_folder_expanded)
         # Enable context menu
+        self.tree_view.setAccessibleName('Sample browser')
         self.tree_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree_view.customContextMenuRequested.connect(self.show_context_menu)
 

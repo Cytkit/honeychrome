@@ -9,6 +9,7 @@ from queue import Empty
 from time import perf_counter, sleep
 from functools import wraps
 from pathlib import Path
+from honeychrome.controller_components import boolean_gates
 from honeychrome.controller_components.transform import Transform
 from honeychrome.settings import linear_a, logicle_w, logicle_m, logicle_a, log_m
 from honeychrome.settings import (
@@ -1052,6 +1053,8 @@ def assign_default_transforms(settings, channels=None, n_af_spectra=None):
                             'logicle_a': logicle_a, 'log_m': log_m, 'id': 1, 'limits': [0, 1]}
 
     for label in channels:
+        if label == 'ribbon':       # the scale of the All Fluorescence plots, not a channel
+            continue
         if label in af_channels:
             transforms[label] = af_channel_transform(label, settings['magnitude_ceiling'], n_af_spectra)
             continue
@@ -1285,7 +1288,8 @@ def gate_lookup_tables(gate, gate_name: str, transformations: dict) -> dict:
     of the bin centres of ``transform.scale`` (row-major over x then y for
     two channels), which ``apply_gates_in_place`` indexes with each event's
     bin. The table depends only on the gate geometry and the transforms, not
-    on any events, so it can be applied to any data in the same channels.
+    on any events, so it can be applied to any data in the same channels. A
+    NOT or AND gate has no boundary and so no table.
 
     ``gate`` is the effective gate to rasterise (a sample's custom gate or
     the template); ``transformations`` maps channel names to Honeychrome
@@ -1293,6 +1297,8 @@ def gate_lookup_tables(gate, gate_name: str, transformations: dict) -> dict:
     """
     import honeychrome.settings as hc_settings
 
+    if boolean_gates.is_boolean(gate):
+        return {}
     channels = gate.get_dimension_ids()
     temp_gating_strategy = GatingStrategy()
 
@@ -1342,7 +1348,7 @@ def gate_lookup_tables(gate, gate_name: str, transformations: dict) -> dict:
 
 def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
     # calculate only gates in gates_to_calculate
-    # gates_to_calculate should be in order of ancestry (parent to child)
+    # each gate is calculated after its parent and after the gates that a NOT or AND gate refers to
 
     events = data_for_cytometry_plots['event_data']
     pnn = data_for_cytometry_plots['pnn']
@@ -1353,7 +1359,7 @@ def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
 
     # loop through gates, produce gate_membership mask for each
     # ignore quadrants but loop through them in parent quadrantgate
-    gate_ids = gating.get_gate_ids()
+    gate_ids = boolean_gates.evaluation_order(gating)
     for gate_id in gate_ids:
         if gate_id[0] in gates_to_calculate:
             if gating._get_gate_node(gate_id[0], gate_id[1]).gate_type != 'Quadrant': # bit of a hack. Can't find a better way of excluding Quadrant
@@ -1361,6 +1367,15 @@ def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
                 parent_id = gating.get_parent_gate_id(gate_id[0])
                 if parent_id is None:
                     parent_id = ('root',)
+
+                if boolean_gates.is_boolean(gate):
+                    mask = boolean_gates.membership(gate, gate_membership)
+                    if mask is None or parent_id[0] not in gate_membership:
+                        logger.warning(f'apply_gates_in_place: a gate that "{gate_id[0]}" depends on was not calculated - skipped')
+                        gate_membership.pop(gate_id[0], None)
+                    else:
+                        gate_membership[gate_id[0]] = mask & gate_membership[parent_id[0]]
+                    continue
 
                 channels = gate.get_dimension_ids()
                 # guard against skipped parents, missing channels and stale masks
@@ -1377,6 +1392,12 @@ def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
                     if gate.gate_type == 'QuadrantGate':
                         for name in gate.quadrants:
                             gate_membership.pop(name, None)
+                    continue
+
+                # the table is absent while a gate change is still rebuilding the tables
+                if gate.gate_type != 'QuadrantGate' and gate_id[0] not in lookup_tables:
+                    logger.warning(f'apply_gates_in_place: gate "{gate_id[0]}" has no lookup table yet - skipped')
+                    gate_membership.pop(gate_id[0], None)
                     continue
 
                 if len(channels) == 1:
@@ -1431,9 +1452,6 @@ def apply_gates_in_place(data_for_cytometry_plots, gates_to_calculate=None):
                         mask = table[idx]
                         gate_membership[name] = mask * gate_membership[parent_id[0]]
                 else:
-                    if gate_id[0] not in lookup_tables:
-                        gate_membership.pop(gate_id[0], None)
-                        continue
                     table = lookup_tables[gate_id[0]]
                     idx = indices_data_digitized_flattened
                     if idx.size and (idx.max() >= len(table) or idx.min() < 0):
@@ -1621,7 +1639,7 @@ def calc_stats(data_for_cytometry_plots, initialise=True):
                 # print(gate_id, parent_id)
 
                 # if gate has dimensions, calculate MFI and rCV for each channel
-                if hasattr(gate_node.gate, 'dimensions'):
+                if getattr(gate_node.gate, 'dimensions', None):
                     channels = [dim.id for dim in gate_node.gate.dimensions]
                     intensity = {}
                     rCV = {}
@@ -1769,7 +1787,7 @@ def gate_channels(gate):
 
 def prune_gating_to_channels(gating, channels):
     """Remove from ``gating`` every gate drawn on a channel not in ``channels``,
-    together with its descendants. Returns the names of all removed gates."""
+    together with its descendants and the NOT and AND gates that refer to them. Returns the names of all removed gates."""
     available = set(channels)
     removed = []
     for gate_name, gate_path in gating.get_gate_ids():
@@ -1778,10 +1796,7 @@ def prune_gating_to_channels(gating, channels):
         gate = gating._get_gate_node(gate_name, gate_path).gate
         if isinstance(gate, gates.Quadrant) or set(gate_channels(gate)) <= available:
             continue
-        branch = gate_path + (gate_name,)
-        removed.append(gate_name)
-        removed += [name for name, path in gating.get_gate_ids() if path[:len(branch)] == branch]
-        gating.remove_gate(gate_name, gate_path=gate_path)
+        removed += boolean_gates.remove_with_dependents(gating, gate_name)
     return removed
 
 def prune_plots_to_channels(plots, channels, gate_names):

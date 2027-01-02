@@ -191,6 +191,7 @@ from honeychrome.view_components.differential_plots import (
     wrap_label,
     wrap_to_width,
 )
+from honeychrome.view_components.help_notes import set_column_help
 import honeychrome.settings as hc_settings
 
 # ---------------------------------------------------------------------------
@@ -1346,6 +1347,7 @@ class RunDetailDialog(QDialog):
         layout = QVBoxLayout(self)
 
         text = QTextEdit()
+        text.setWhatsThis('All settings this run was made with, and the samples, gates and markers it used.')
         text.setReadOnly(True)
         text.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
         text.setPlainText(self._format_config_text())
@@ -1353,10 +1355,12 @@ class RunDetailDialog(QDialog):
 
         btn_row = QHBoxLayout()
         save_csv_btn = QPushButton("Save config as CSV")
+        save_csv_btn.setToolTip('Save these settings as a CSV file, which opens in a spreadsheet.')
         save_csv_btn.clicked.connect(self._save_csv)
         btn_row.addWidget(save_csv_btn)
         btn_row.addStretch()
         close_btn = QPushButton("Close")
+        close_btn.setToolTip('Close the window.')
         close_btn.clicked.connect(self.accept)
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
@@ -1462,6 +1466,16 @@ class RunManagementTable(CopyableTableWidget):
         self.state = state
 
         self.setHorizontalHeaderLabels(self._HEADERS)
+        set_column_help(self, {
+            'Label': 'Name of the run. Double-click to change it.',
+            'Kind': 'Whether the run is a map of the cells (DR) or a clustering.',
+            'Algorithm': 'The method that was used.',
+            'Gate(s)': 'The gated populations the cells came from. Hover to see them all.',
+            'Samples': 'The samples used to make the run. Hover to see them all.',
+            'Events': 'Number of cells used.',
+            'Channels': 'The markers used. Hover to see them all.',
+            'Timestamp': 'When the run was made.',
+        })
         self.verticalHeader().setVisible(False)
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -1704,6 +1718,21 @@ class RunManagementTable(CopyableTableWidget):
         return True
 
 
+_ALGORITHM_HELP = {
+    'UMAP': 'A map that keeps similar cells together and gives a fair picture of how the groups relate. A good first '
+            'choice.',
+    'tSNE': 'A map that separates groups of cells clearly. Slower than UMAP, and the distance between groups means '
+            'little.',
+    'PaCMAP': 'A map that balances the detail within groups and the arrangement of the groups.',
+    'FlowSOM': 'Sorts the cells onto a grid of nodes, then merges the nodes into the number of clusters you choose. '
+               'Fast, and a good first choice.',
+    'Leiden': 'Links each cell to its most similar cells and finds closely linked groups. A higher resolution gives '
+              'more clusters.',
+    'HDBSCAN': 'Finds dense islands of cells on a DR map. Cells between the islands are left out of the clusters and '
+               'shown in grey.',
+}
+
+
 class ConfigTab(QWidget):
     """
     Tab — Analysis Configuration
@@ -1784,6 +1813,9 @@ class ConfigTab(QWidget):
         events_row = QHBoxLayout()
         events_row.addWidget(QLabel("Training events per sample:"))
         self.events_spinbox = QSpinBox()
+        self.events_spinbox.setToolTip(
+            'Number of cells taken from each training sample. More cells show rare populations better but take '
+            'longer. A sample with fewer cells gives all it has.')
         self.events_spinbox.setRange(1_000, 500_000)
         self.events_spinbox.setSingleStep(1_000)
         self.events_spinbox.setValue(self.state.n_training_events)
@@ -1796,8 +1828,14 @@ class ConfigTab(QWidget):
 
         # Sample types offered as training samples (off by default)
         self.include_unstained_chk = QCheckBox("Include unstained samples")
+        self.include_unstained_chk.setToolTip(
+            'List unstained samples among the training samples. They are left out by default.')
         self.include_single_stain_chk = QCheckBox("Include single-stained controls")
+        self.include_single_stain_chk.setToolTip(
+            'List single-stained controls among the training samples. They are left out by default.')
         self.include_beads_chk = QCheckBox("Include bead samples")
+        self.include_beads_chk.setToolTip(
+            'List bead samples among the training samples. They are left out by default.')
         include_row = QHBoxLayout()
         for chk in (self.include_unstained_chk, self.include_single_stain_chk,
                     self.include_beads_chk):
@@ -1832,6 +1870,7 @@ class ConfigTab(QWidget):
         self._dr_algo_group = QButtonGroup(self)
         for algo in ('UMAP', 'tSNE', 'PaCMAP'):
             rb = QRadioButton(algo)
+            rb.setToolTip(_ALGORITHM_HELP[algo])
             if algo == 'UMAP':
                 rb.setChecked(True)
             self._dr_algo_group.addButton(rb)
@@ -1987,6 +2026,8 @@ class ConfigTab(QWidget):
         # ---- Run button + status ----
         dr_run_row = QHBoxLayout()
         self.dr_run_btn = QPushButton("▶  Train DR Model")
+        self.dr_run_btn.setToolTip(
+            'Make a map of the cells from the ticked gates, markers and samples, with the settings above.')
         self.dr_run_btn.setFixedHeight(30)
         self.dr_run_btn.clicked.connect(self._on_run_dr_clicked)
         dr_run_row.addWidget(self.dr_run_btn)
@@ -2051,6 +2092,7 @@ class ConfigTab(QWidget):
         self._cl_algo_group = QButtonGroup(self)
         for algo in ('FlowSOM', 'Leiden', 'HDBSCAN'):
             rb = QRadioButton(algo)
+            rb.setToolTip(_ALGORITHM_HELP[algo])
             if algo == 'FlowSOM':
                 rb.setChecked(True)
             self._cl_algo_group.addButton(rb)
@@ -2235,6 +2277,9 @@ class ConfigTab(QWidget):
         # ---- Run button + status ----
         cl_run_row = QHBoxLayout()
         self.cl_run_btn = QPushButton("▶  Run Clustering")
+        self.cl_run_btn.setToolTip(
+            'Group similar cells into clusters, from the ticked gates, markers and samples, with the settings '
+            'above.')
         self.cl_run_btn.setFixedHeight(30)
         self.cl_run_btn.clicked.connect(self._on_run_clustering_clicked)
         cl_run_row.addWidget(self.cl_run_btn)
@@ -2713,6 +2758,9 @@ class ConfigTab(QWidget):
                 if ch in _always_exclude:
                     continue
                 cb = QCheckBox(labels.get(ch, ch))
+                cb.setToolTip(
+                    'Tick to use this marker for the map and the clusters. Use markers that tell cell types '
+                    'apart.')
                 # Pre-check only channels with an antibody assigned. A
                 # channel with no antigen (scatter, Time, AF, an unused
                 # detector) is excluded by construction rather than by
@@ -3137,6 +3185,12 @@ class _ResultsDrawWorker(QThread):
 STATS_TEST_DEFAULTS = {'freq': True, 'counts': False, 'mfi': True}
 
 
+_SAMPLE_COLUMN_HELP = {
+    'Sample': 'The samples. Single-stained and unstained controls are not listed.',
+    'Group': 'The group the sample is in.',
+}
+
+
 class GroupsStatsTab(QWidget):
     """
     Tab 2 — Groups, Factors & Statistics
@@ -3254,6 +3308,13 @@ class GroupsStatsTab(QWidget):
         self.groups_table.setHorizontalHeaderLabels(
             ['Group Name', 'Match Pattern (regex)', 'Colour']
         )
+        set_column_help(self.groups_table, {
+            'Group Name': 'Name of the group.',
+            'Match Pattern (regex)': (
+                'Text that the names of the samples in this group contain, used to assign the samples. It can be '
+                'a regular expression.'),
+            'Colour': 'Colour of the group in the figures. Double-click to change it.',
+        })
         self.groups_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.groups_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.groups_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -3271,9 +3332,11 @@ class GroupsStatsTab(QWidget):
 
         groups_btn_row = QHBoxLayout()
         self.add_group_btn = QPushButton("Add Group")
+        self.add_group_btn.setToolTip('Add a group to compare.')
         self.add_group_btn.clicked.connect(self._add_group)
         groups_btn_row.addWidget(self.add_group_btn)
         self.remove_group_btn = QPushButton("Remove Selected Group")
+        self.remove_group_btn.setToolTip('Remove the selected group. Its samples become ungrouped.')
         self.remove_group_btn.clicked.connect(self._remove_selected_group)
         groups_btn_row.addWidget(self.remove_group_btn)
         for text, step, tip in (("▲", -1, "Move the selected group up."),
@@ -3313,6 +3376,9 @@ class GroupsStatsTab(QWidget):
         )
         self.import_csv_btn.clicked.connect(self._import_csv)
         self.export_csv_btn = QPushButton("Export CSV")
+        self.export_csv_btn.setToolTip(
+            'Save the samples with their groups and covariates as a CSV file. It can be edited in a spreadsheet '
+            'and imported again.')
         self.export_csv_btn.clicked.connect(self._export_csv)
         self.add_column_btn = QPushButton("+ Add Column")
         self.add_column_btn.setToolTip(
@@ -3380,6 +3446,7 @@ class GroupsStatsTab(QWidget):
         self.table.setHorizontalHeader(self._table_header)
         self._table_header.check_toggled.connect(self._on_covariate_numeric_toggled)
         self.table.setHorizontalHeaderLabels(['Sample', 'Group'])
+        set_column_help(self.table, _SAMPLE_COLUMN_HELP)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.setTextElideMode(Qt.ElideMiddle)
@@ -3432,6 +3499,7 @@ class GroupsStatsTab(QWidget):
         test_groups_layout.addWidget(self.test_groups_hint)
 
         self.test_groups_list = QListWidget()
+        self.test_groups_list.setWhatsThis('Tick the groups to compare.')
         self.test_groups_list.setFixedHeight(90)
         self.test_groups_list.setSelectionMode(QAbstractItemView.NoSelection)
         self.test_groups_list.itemChanged.connect(self._on_test_group_checked_changed)
@@ -3440,7 +3508,10 @@ class GroupsStatsTab(QWidget):
         contrast_row = QHBoxLayout()
         self.contrast_mode_group = QButtonGroup(self)
         self.radio_reference = QRadioButton("Reference group")
+        self.radio_reference.setToolTip(
+            'Compare every group with one reference group, such as the healthy or untreated group.')
         self.radio_pairwise = QRadioButton("All pairwise")
+        self.radio_pairwise.setToolTip('Compare every pair of groups.')
         self.radio_reference.setChecked(True)
         self.contrast_mode_group.addButton(self.radio_reference)
         self.contrast_mode_group.addButton(self.radio_pairwise)
@@ -3450,6 +3521,7 @@ class GroupsStatsTab(QWidget):
         contrast_row.addSpacing(12)
         contrast_row.addWidget(QLabel("Reference:"))
         self.reference_group_combo = block_wheel(QComboBox())
+        self.reference_group_combo.setToolTip('The group the others are compared with.')
         self.reference_group_combo.setMinimumWidth(140)
         self.reference_group_combo.currentTextChanged.connect(self._on_reference_group_changed)
         contrast_row.addWidget(self.reference_group_combo)
@@ -3903,6 +3975,7 @@ class GroupsStatsTab(QWidget):
         run_row.addStretch()
 
         self.export_results_btn = QPushButton("Export Results CSV")
+        self.export_results_btn.setToolTip('Save the results of the tests as a CSV file.')
         self.export_results_btn.setEnabled(False)
         self.export_results_btn.clicked.connect(self._export_results_csv)
         run_row.addWidget(self.export_results_btn)
@@ -3955,10 +4028,14 @@ class GroupsStatsTab(QWidget):
         pca_source_row = QHBoxLayout()
         pca_source_row.addWidget(QLabel("Build from:"))
         self.pca_chk_freq = QCheckBox("Frequencies")
+        self.pca_chk_freq.setToolTip("Use each cluster's share of the cells of a sample.")
         self.pca_chk_freq.setChecked(self.state.pca_use_freq)
         self.pca_chk_counts = QCheckBox("Counts")
+        self.pca_chk_counts.setToolTip('Use the number of cells in each cluster.')
         self.pca_chk_counts.setChecked(self.state.pca_use_counts)
         self.pca_chk_mfi = QCheckBox("MFIs")
+        self.pca_chk_mfi.setToolTip(
+            'Use the median brightness of each marker in each cluster. This adds many more features.')
         self.pca_chk_mfi.setChecked(self.state.pca_use_mfi)
         pca_source_row.addWidget(self.pca_chk_freq)
         pca_source_row.addWidget(self.pca_chk_counts)
@@ -3966,11 +4043,15 @@ class GroupsStatsTab(QWidget):
         pca_source_row.addSpacing(20)
 
         self.pca_chk_loadings = QCheckBox("Show loadings")
+        self.pca_chk_loadings.setToolTip(
+            'Draw an arrow for each feature that pulls the samples apart. It points towards the samples in which '
+            'the feature is high.')
         self.pca_chk_loadings.setChecked(self.state.pca_show_loadings)
         pca_source_row.addWidget(self.pca_chk_loadings)
 
         pca_source_row.addWidget(QLabel("Top N"))
         self.pca_n_loadings_spin = block_wheel(QSpinBox())
+        self.pca_n_loadings_spin.setToolTip('Number of arrows to draw, strongest first.')
         self.pca_n_loadings_spin.setRange(1, 50)
         self.pca_n_loadings_spin.setValue(self.state.pca_n_loadings)
         self.pca_n_loadings_spin.setFixedWidth(60)
@@ -4000,6 +4081,7 @@ class GroupsStatsTab(QWidget):
         pca_appearance_row = QHBoxLayout()
         pca_appearance_row.addWidget(QLabel("Point size"))
         self.pca_point_size_spin = block_wheel(QSpinBox())
+        self.pca_point_size_spin.setToolTip('Size of the points.')
         self.pca_point_size_spin.setRange(5, 500)
         self.pca_point_size_spin.setValue(int(self.state.pca_point_size))
         self.pca_point_size_spin.setFixedWidth(60)
@@ -4007,6 +4089,7 @@ class GroupsStatsTab(QWidget):
 
         pca_appearance_row.addWidget(QLabel("Arrow width"))
         self.pca_arrow_lw_spin = block_wheel(QDoubleSpinBox())
+        self.pca_arrow_lw_spin.setToolTip('Thickness of the arrows.')
         self.pca_arrow_lw_spin.setRange(0.1, 10.0)
         self.pca_arrow_lw_spin.setSingleStep(0.1)
         self.pca_arrow_lw_spin.setDecimals(1)
@@ -4016,6 +4099,7 @@ class GroupsStatsTab(QWidget):
 
         pca_appearance_row.addWidget(QLabel("Arrow colour"))
         self.pca_arrow_color_btn = QPushButton()
+        self.pca_arrow_color_btn.setToolTip('Colour of the arrows. Click to change it.')
         self.pca_arrow_color_btn.setFixedWidth(50)
         self.pca_arrow_color_btn.clicked.connect(self._pick_pca_arrow_color)
         pca_appearance_row.addWidget(self.pca_arrow_color_btn)
@@ -4023,12 +4107,14 @@ class GroupsStatsTab(QWidget):
 
         pca_appearance_row.addWidget(QLabel("Axis font size"))
         self.pca_axis_fontsize_spin = block_wheel(QSpinBox())
+        self.pca_axis_fontsize_spin.setToolTip('Size of the text on the axes, in points.')
         self.pca_axis_fontsize_spin.setRange(6, 24)
         self.pca_axis_fontsize_spin.setValue(self.state.pca_axis_fontsize)
         self.pca_axis_fontsize_spin.setFixedWidth(50)
         pca_appearance_row.addWidget(self.pca_axis_fontsize_spin)
 
         self.pca_chk_grid = QCheckBox("Grid lines")
+        self.pca_chk_grid.setToolTip('Draw grid lines on the plot.')
         self.pca_chk_grid.setChecked(self.state.pca_show_grid)
         pca_appearance_row.addWidget(self.pca_chk_grid)
         pca_appearance_row.addStretch()
@@ -4086,11 +4172,13 @@ class GroupsStatsTab(QWidget):
         pred_row = QHBoxLayout()
         pred_row.addWidget(QLabel("Comparison:"))
         self.pred_comparison_combo = block_wheel(QComboBox())
+        self.pred_comparison_combo.setToolTip('The two groups to tell apart.')
         self.pred_comparison_combo.setMinimumWidth(200)
         pred_row.addWidget(self.pred_comparison_combo)
         pred_row.addSpacing(12)
         pred_row.addWidget(QLabel("Features:"))
         self.pred_chk_freq = QCheckBox("Frequencies")
+        self.pred_chk_freq.setToolTip("Use each cluster's share of the cells of a sample.")
         self.pred_chk_freq.setChecked(True)
         self.pred_chk_mfi = QCheckBox("MFIs")
         self.pred_chk_mfi.setToolTip(
@@ -4102,8 +4190,11 @@ class GroupsStatsTab(QWidget):
         pred_row.addSpacing(12)
         pred_row.addWidget(QLabel("Models:"))
         self.pred_chk_lasso = QCheckBox("Lasso logistic")
+        self.pred_chk_lasso.setToolTip('A model that picks a few features and adds them up. Easy to interpret.')
         self.pred_chk_lasso.setChecked(True)
         self.pred_chk_forest = QCheckBox("Random forest")
+        self.pred_chk_forest.setToolTip(
+            'Many decision trees that vote. They can use combinations of features that the lasso misses.')
         self.pred_chk_forest.setChecked(True)
         pred_row.addWidget(self.pred_chk_lasso)
         pred_row.addWidget(self.pred_chk_forest)
@@ -4173,8 +4264,11 @@ class GroupsStatsTab(QWidget):
         age_row.addWidget(self.age_group_combo)
         age_row.addSpacing(12)
         self.age_chk_freq = QCheckBox("Frequencies")
+        self.age_chk_freq.setToolTip("Use each cluster's share of the cells of a sample.")
         self.age_chk_freq.setChecked(True)
         self.age_chk_mfi = QCheckBox("MFIs")
+        self.age_chk_mfi.setToolTip(
+            'Use the median brightness of each marker in each cluster. This adds many more features.')
         self.age_chk_others = QCheckBox("Predict the other groups")
         self.age_chk_others.setToolTip(
             "After fitting on the chosen group, predict every sample of the other groups, "
@@ -4185,6 +4279,9 @@ class GroupsStatsTab(QWidget):
         age_row.addSpacing(12)
         age_row.addWidget(QLabel("Repeats"))
         self.age_repeats_spin = block_wheel(QSpinBox())
+        self.age_repeats_spin.setToolTip(
+            'How many times the samples are divided again at random into parts to fit and parts to check. More '
+            'repeats give a steadier result but take longer.')
         self.age_repeats_spin.setRange(1, 50)
         self.age_repeats_spin.setValue(5)
         self.age_repeats_spin.setFixedWidth(55)
@@ -4203,6 +4300,8 @@ class GroupsStatsTab(QWidget):
         age_layout.addLayout(age_row)
         age_btn_row = QHBoxLayout()
         self.age_run_btn = QPushButton("▶  Run Immune Age Model")
+        self.age_run_btn.setToolTip(
+            'Find out how well the clusters of a sample predict the trend variable, such as age.')
         self.age_run_btn.setEnabled(False)
         self.age_run_btn.clicked.connect(self._run_age_model)
         age_btn_row.addWidget(self.age_run_btn)
@@ -4961,6 +5060,7 @@ class GroupsStatsTab(QWidget):
         )
         self.table.setColumnCount(2 + len(covariate_cols))
         self.table.setHorizontalHeaderLabels(['Sample', 'Group'] + covariate_cols)
+        set_column_help(self.table, _SAMPLE_COLUMN_HELP)
         # Every column is Interactive so it can be dragged to any width, and
         # the table scrolls sideways when the columns are wider than the
         # view. Initial widths come from font metrics rather than from the
@@ -5003,6 +5103,7 @@ class GroupsStatsTab(QWidget):
             rel = _to_rel(sample_path)
             for c, col_name in enumerate(covariate_cols):
                 edit = QLineEdit()
+                edit.setToolTip('The value of this covariate for this sample, such as its donor, age or batch.')
                 if self.state.covariates is not None and rel in self.state.covariates.index:
                     edit.setText(str(self.state.covariates.loc[rel, col_name]))
                 edit.editingFinished.connect(
@@ -5678,6 +5779,9 @@ class GroupsStatsTab(QWidget):
                 role = 'state'
                 self.state.marker_roles[ch] = role
             cb = QCheckBox(labels.get(ch, ch))
+            cb.setToolTip(
+                'Ticked: test whether the brightness of this marker differs between the groups. Not ticked: leave'
+                ' it out, as for markers that define the clusters.')
             # hecked now means "included" ('state'), not
             # "type"/excluded, so ticked boxes visually match what's
             # actually tested.
@@ -8993,9 +9097,11 @@ class WorkspaceTab(QWidget):
         tb1.setContentsMargins(8, 4, 8, 2)
         tb1.setSpacing(6)
         self.add_plot_btn = QPushButton("＋ Add Plot")
+        self.add_plot_btn.setToolTip('Add a DR plot to the page.')
         self.add_plot_btn.clicked.connect(lambda _checked=False: self.add_plot())
         tb1.addWidget(self.add_plot_btn)
         self.add_text_btn = QPushButton("＋ Text")
+        self.add_text_btn.setToolTip('Add a text box to the page.')
         self.add_text_btn.clicked.connect(lambda _checked=False: self.add_text('text'))
         tb1.addWidget(self.add_text_btn)
         self.add_letter_btn = QPushButton("＋ Panel Letter")
@@ -9017,11 +9123,13 @@ class WorkspaceTab(QWidget):
 
         tb1.addSpacing(12)
         self.undo_btn = QPushButton("↶ Undo")
+        self.undo_btn.setToolTip('Undo the last change to the pages.')
         self.undo_btn.clicked.connect(self.undo_stack.undo)
         self.undo_stack.canUndoChanged.connect(self.undo_btn.setEnabled)
         self.undo_btn.setEnabled(False)
         tb1.addWidget(self.undo_btn)
         self.redo_btn = QPushButton("↷ Redo")
+        self.redo_btn.setToolTip('Do again what was undone.')
         self.redo_btn.clicked.connect(self.undo_stack.redo)
         self.undo_stack.canRedoChanged.connect(self.redo_btn.setEnabled)
         self.redo_btn.setEnabled(False)
@@ -9029,6 +9137,7 @@ class WorkspaceTab(QWidget):
 
         tb1.addSpacing(12)
         self.arrange_btn = QToolButton()
+        self.arrange_btn.setToolTip('Line up, space out, group or order the selected items.')
         self.arrange_btn.setText("Arrange ▾")
         self.arrange_btn.setPopupMode(QToolButton.InstantPopup)
         arrange = QMenu(self.arrange_btn)
@@ -9095,6 +9204,7 @@ class WorkspaceTab(QWidget):
         actual.clicked.connect(lambda: self.view.set_zoom(1.0))
         tb_layout.addWidget(actual)
         fit = QPushButton("Fit Page")
+        fit.setToolTip('Zoom so that the whole page is in view.')
         fit.clicked.connect(lambda: self.view.fit_page(self.scene.current_page))
         tb_layout.addWidget(fit)
 
@@ -9117,6 +9227,7 @@ class WorkspaceTab(QWidget):
         _style_combo_popup(self.grid_combo)
         tb_layout.addWidget(self.grid_combo)
         self.show_grid_check = QCheckBox("Show grid")
+        self.show_grid_check.setToolTip('Show the grid that items snap to. It is not exported.')
         self.show_grid_check.setChecked(self.state.workspace_show_grid)
         self.show_grid_check.toggled.connect(self._on_grid_changed)
         tb_layout.addWidget(self.show_grid_check)
@@ -9202,19 +9313,24 @@ class WorkspaceTab(QWidget):
         form = QFormLayout(panel)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         self.page_spin = QSpinBox()
+        self.page_spin.setToolTip('The page being edited.')
         self.page_spin.setMinimum(1)
         self.page_spin.valueChanged.connect(lambda v: self._on_current_page_changed(v - 1))
         form.addRow("Page:", self.page_spin)
         self.page_preset_combo = QComboBox()
+        self.page_preset_combo.setToolTip('A standard page or journal column size.')
         self.page_preset_combo.addItems(list(drc_workspace_canvas.PAGE_PRESETS))
         _style_combo_popup(self.page_preset_combo)
         form.addRow("Size:", self.page_preset_combo)
         self.page_orient_combo = QComboBox()
+        self.page_orient_combo.setToolTip('Turn the page upright or sideways.')
         self.page_orient_combo.addItems(['Portrait', 'Landscape'])
         _style_combo_popup(self.page_orient_combo)
         form.addRow("Orientation:", self.page_orient_combo)
         self.page_w_spin = QDoubleSpinBox()
+        self.page_w_spin.setToolTip('Width of the page in mm.')
         self.page_h_spin = QDoubleSpinBox()
+        self.page_h_spin.setToolTip('Height of the page in mm.')
         for spin in (self.page_w_spin, self.page_h_spin):
             spin.setRange(PAGE_MIN_MM, PAGE_MAX_MM)
             spin.setDecimals(1)
@@ -9469,13 +9585,18 @@ class WorkspaceTab(QWidget):
         form = QFormLayout(panel)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         self.text_edit = QPlainTextEdit()
+        self.text_edit.setToolTip('The text in the box.')
         self.text_edit.setFixedHeight(80)
         self.text_edit.textChanged.connect(self._on_text_settings_changed)
         form.addRow("Text:", self.text_edit)
         self.text_auto_check = QCheckBox("Automatic letter (reading order)")
+        self.text_auto_check.setToolTip(
+            'Letter the panels A, B, C and so on by their position on the page, and update the letters when '
+            'panels move.')
         self.text_auto_check.toggled.connect(self._on_text_settings_changed)
         form.addRow(self.text_auto_check)
         self.text_size_spin = QDoubleSpinBox()
+        self.text_size_spin.setToolTip('Size of the text, in points as printed.')
         self.text_size_spin.setRange(4.0, 72.0)
         self.text_size_spin.setDecimals(1)
         self.text_size_spin.setSuffix(" pt")
@@ -9483,19 +9604,23 @@ class WorkspaceTab(QWidget):
         form.addRow("Size:", self.text_size_spin)
         style_row = QHBoxLayout()
         self.text_bold_check = QCheckBox("Bold")
+        self.text_bold_check.setToolTip('Bold text.')
         self.text_bold_check.toggled.connect(self._on_text_settings_changed)
         style_row.addWidget(self.text_bold_check)
         self.text_italic_check = QCheckBox("Italic")
+        self.text_italic_check.setToolTip('Italic text.')
         self.text_italic_check.toggled.connect(self._on_text_settings_changed)
         style_row.addWidget(self.text_italic_check)
         style_row.addStretch()
         form.addRow(style_row)
         self.text_align_combo = QComboBox()
+        self.text_align_combo.setToolTip('Which side the lines of text line up on.')
         self.text_align_combo.addItems(['left', 'centre', 'right'])
         self.text_align_combo.currentTextChanged.connect(self._on_text_settings_changed)
         _style_combo_popup(self.text_align_combo)
         form.addRow("Lines:", self.text_align_combo)
         self.text_colour_btn = QPushButton()
+        self.text_colour_btn.setToolTip('Colour of the text. Click to change it.')
         self.text_colour_btn.clicked.connect(self._pick_text_colour)
         form.addRow("Colour:", self.text_colour_btn)
         self._text_panel_item = None
@@ -9567,6 +9692,7 @@ class WorkspaceTab(QWidget):
         self.group_label.setWordWrap(True)
         layout.addWidget(self.group_label)
         ungroup = QPushButton("Ungroup")
+        ungroup.setToolTip('Separate the items so that each can be moved on its own.')
         ungroup.clicked.connect(self.ungroup_selected)
         layout.addWidget(ungroup)
         hint = QLabel("Drag the group to move it; drag its orange corner to scale it "
@@ -9962,9 +10088,13 @@ class WorkspaceTab(QWidget):
         dlg.setWindowTitle("Export pages")
         form = QFormLayout(dlg)
         fmt_combo = QComboBox()
+        fmt_combo.setToolTip(
+            'File type. PDF and SVG stay sharp at any size and can be edited in a drawing program. PNG and TIFF '
+            'are images.')
         fmt_combo.addItems(list(drc_workspace_export.FORMATS))
         form.addRow("Format:", fmt_combo)
         pages_combo = QComboBox()
+        pages_combo.setToolTip('Export every page, or only the one shown.')
         pages_combo.addItems([f"All pages ({len(self.scene.pages)})",
                               f"Current page ({self.scene.current_page + 1})"])
         form.addRow("Pages:", pages_combo)
@@ -10175,7 +10305,9 @@ class WorkspaceTab(QWidget):
         self.figure_source_label.setWordWrap(True)
         form.addRow("From:", self.figure_source_label)
         self.figure_w_spin = QDoubleSpinBox()
+        self.figure_w_spin.setToolTip('Width of the figure on the page.')
         self.figure_h_spin = QDoubleSpinBox()
+        self.figure_h_spin.setToolTip('Height of the figure on the page.')
         for spin in (self.figure_w_spin, self.figure_h_spin):
             spin.setRange(PLOT_MIN_MM, PAGE_MAX_MM)
             spin.setDecimals(1)
@@ -10185,6 +10317,7 @@ class WorkspaceTab(QWidget):
         form.addRow("Width:", self.figure_w_spin)
         form.addRow("Height:", self.figure_h_spin)
         self.figure_aspect_check = QCheckBox("Lock aspect ratio")
+        self.figure_aspect_check.setToolTip('Keep the proportions of the figure when its size changes.')
         self.figure_aspect_check.toggled.connect(self._on_figure_aspect_toggled)
         form.addRow(self.figure_aspect_check)
         buttons = QHBoxLayout()
@@ -10194,6 +10327,7 @@ class WorkspaceTab(QWidget):
             self._figure_panel_item))
         buttons.addWidget(update)
         original = QPushButton("Original size")
+        original.setToolTip('Go back to the size the figure had when it was added.')
         original.clicked.connect(lambda: self._figure_panel_item and self._resize_source_undoable(
             self._figure_panel_item, self._figure_panel_item.figure_source.natural_mm))
         buttons.addWidget(original)
@@ -10507,6 +10641,9 @@ class PlotCard(QFrame):
         self._form.addRow("Sample:", self.sample_combo)
 
         self.colour_mode_combo = QComboBox()
+        self.colour_mode_combo.setToolTip(
+            'What the colour of the cells shows: their cluster, the brightness of a marker, their sample group, '
+            'or their gated population.')
         self.colour_mode_combo.addItems(self._COLOUR_MODES)
         self.colour_mode_combo.currentTextChanged.connect(self._on_colour_mode_changed)
         _style_combo_popup(self.colour_mode_combo)
@@ -10627,6 +10764,7 @@ class PlotCard(QFrame):
         app_form.addRow("Legend font:", self._legend_font_spin)
 
         self._axis_font_spin = QSpinBox()
+        self._axis_font_spin.setToolTip('Size of the text on the axes, in points.')
         self._axis_font_spin.setRange(5, 20)
         self._axis_font_spin.setValue(7)
         self._axis_font_spin.setSuffix(" pt")
@@ -10635,14 +10773,17 @@ class PlotCard(QFrame):
 
         checks = QHBoxLayout()
         self._show_grid = QCheckBox("Grid")
+        self._show_grid.setToolTip('Draw grid lines.')
         self._show_grid.setChecked(False)
         self._show_grid.stateChanged.connect(self._schedule_refresh)
         checks.addWidget(self._show_grid)
         self._show_ticks = QCheckBox("Tick labels")
+        self._show_ticks.setToolTip('Show the numbers along the axes.')
         self._show_ticks.setChecked(True)
         self._show_ticks.stateChanged.connect(self._schedule_refresh)
         checks.addWidget(self._show_ticks)
         self._show_axis_labels = QCheckBox("Axis labels")
+        self._show_axis_labels.setToolTip('Show the names of the axes.')
         self._show_axis_labels.setChecked(True)
         self._show_axis_labels.stateChanged.connect(self._schedule_refresh)
         checks.addWidget(self._show_axis_labels)
@@ -12922,9 +13063,11 @@ class ClusterAnnotationTab(QWidget):
 
         ch_btn_col = QVBoxLayout()
         self.select_all_channels_btn = QPushButton("All")
+        self.select_all_channels_btn.setToolTip('Show every marker.')
         self.select_all_channels_btn.setFixedWidth(50)
         self.select_all_channels_btn.clicked.connect(lambda: self._set_all_channels(True))
         self.select_none_channels_btn = QPushButton("None")
+        self.select_none_channels_btn.setToolTip('Show no marker.')
         self.select_none_channels_btn.setFixedWidth(50)
         self.select_none_channels_btn.clicked.connect(lambda: self._set_all_channels(False))
         ch_btn_col.addWidget(self.select_all_channels_btn)
@@ -13059,6 +13202,21 @@ class ClusterAnnotationTab(QWidget):
         )
         suggest_row.addWidget(self.species_combo)
 
+        suggest_row.addWidget(QLabel("Tissue:"))
+        self.tissue_combo = block_wheel(QComboBox())
+        self.tissue_combo.addItem("Any", "")
+        self.tissue_combo.addItem("Blood", "Blood")
+        for tissue in drc_cluster_id.database_tissues():
+            self.tissue_combo.addItem(tissue, tissue)
+        self.tissue_combo.addItem("Another tissue", "Other")
+        self.tissue_combo.setToolTip(
+            "Leaves out of Suggested Type the cells that live only in another\n"
+            "tissue: with Blood or Another tissue, no cluster is called\n"
+            "Microglia or Kupffer cell. Any compares with every cell type of\n"
+            "the species. Has no effect on MEM Label."
+        )
+        suggest_row.addWidget(self.tissue_combo)
+
         self.compute_suggestions_btn = QPushButton("Compute Cluster ID Suggestions")
         self.compute_suggestions_btn.setToolTip(
             "Scores the channels recorded for THIS clustering run when it "
@@ -13106,6 +13264,21 @@ class ClusterAnnotationTab(QWidget):
             "sample cannot (cut on the anchor's cells, which include negatives)."
         )
         reference_row.addWidget(self.anchor_combo)
+        reference_row.addWidget(QLabel("Score by:"))
+        self.scoring_combo = block_wheel(QComboBox())
+        self.scoring_combo.addItem("Definitions", drc_cluster_id.SCORING_DEFINITIONS)
+        self.scoring_combo.addItem("Definitions + expression", drc_cluster_id.SCORING_EXPRESSION)
+        self.scoring_combo.setCurrentIndex(self.scoring_combo.findData(drc_cluster_id.DEFAULT_SCORING))
+        self.scoring_combo.setToolTip(
+            "How Suggested Type is chosen.\n"
+            "Definitions: the markers each cell type should and should not have.\n"
+            "Definitions + expression: also compares the percentage of positive\n"
+            "cells in the cluster with the percentage expected of each cell type,\n"
+            "measured by CITE-seq, AbSeq and flow cytometry.\n"
+            "Has no effect on MEM Label."
+        )
+        reference_row.addWidget(self.scoring_combo)
+
         reference_row.addStretch()
         table_layout.addLayout(reference_row)
 
@@ -13128,6 +13301,16 @@ class ClusterAnnotationTab(QWidget):
         self.label_table.setHorizontalHeaderLabels(
             ['Name', 'Colour', 'Events', '% of total', 'MEM Label', 'Suggested Type']
         )
+        set_column_help(self.label_table, {
+            'Name': 'Name of the cluster, used in every figure and table. Double-click to change it.',
+            'Colour': 'Colour of the cluster in the figures. Double-click to change it.',
+            'Events': 'Number of cells in the cluster.',
+            '% of total': "The cluster's share of all clustered cells.",
+            'MEM Label': (
+                'The markers that set this cluster apart from the others. + means higher and − lower, and a '
+                'larger number means a larger difference.'),
+            'Suggested Type': 'A cell type whose known markers fit the cluster. Check it before you use it.',
+        })
         self.label_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.label_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.label_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -13581,7 +13764,7 @@ class ClusterAnnotationTab(QWidget):
             self._suggestions_status.setText(
                 f"Suggestions restored for {len(self._mem_labels)} cluster(s), "
                 f"{n_channels} channel(s), "
-                f"{self.species_combo.currentText()} cell types."
+                f"{self._cell_types_text(details)}."
                 + _cluster_id_reference_text(details)
             )
         else:
@@ -13657,6 +13840,7 @@ class ClusterAnnotationTab(QWidget):
         n_cols = 4
         for grid_idx, ch in enumerate(channels):
             cb = QCheckBox(labels.get(ch, ch))
+            cb.setToolTip('Show this marker in the plots.')
             cb.setChecked(ch in previously_checked)
             cb.toggled.connect(self._on_violin_channel_checkbox_toggled)
             self.channel_checkboxes[ch] = cb
@@ -14416,6 +14600,17 @@ class ClusterAnnotationTab(QWidget):
     # Panel 4 — Cluster ID suggestions
     # ------------------------------------------------------------------
 
+    def _cell_types_text(self, details: dict | None = None) -> str:
+        """The cell types the suggestions were compared with, in words."""
+        details = details or {}
+        i = self.species_combo.findData(details.get('species', self.species_combo.currentData()))
+        species = self.species_combo.itemText(max(i, 0))
+        tissue = (details.get('tissue') if details else self.tissue_combo.currentData()) or ''
+        text = self.tissue_combo.itemText(self.tissue_combo.findData(tissue)) if tissue else ''
+        by_expression = details.get('scoring') == drc_cluster_id.SCORING_EXPRESSION
+        return (f"{species} cell types" + (f" ({text.lower()})" if text else '')
+                + (", scored by definitions and expression" if by_expression else ''))
+
     def _compute_cluster_id_suggestions(self):
         """
         Runs both suggestion mechanisms for the selected run over the
@@ -14501,7 +14696,9 @@ class ClusterAnnotationTab(QWidget):
 
         mem_threshold = self.mem_threshold_spin.value()
         species = self.species_combo.currentData()
+        tissue = self.tissue_combo.currentData() or None
         mem_reference = self.mem_reference_combo.currentData()
+        scoring = self.scoring_combo.currentData()
         anchor, anchor_note = drc_cluster_id.resolve_run_anchor(
             self.controller, cl_run, self.anchor_combo.currentData() or '')
 
@@ -14545,12 +14742,14 @@ class ClusterAnnotationTab(QWidget):
                         self_._cl_run, self_._channels,
                         mem_threshold=self_._mem_threshold,
                         species=self_._species,
+                        tissue=tissue,
                         progress_callback=lambda n: self_.progress.emit(n),
                         af_state=self_._af_state,
                         unstained_af_states=self_._unstained_af_states,
                         live_mode=live_mode,
                         anchor=anchor,
                         mem_reference=mem_reference,
+                        scoring=scoring,
                     )
                     self_.finished.emit(True, '', result)
                 except Exception as exc:
@@ -14563,14 +14762,14 @@ class ClusterAnnotationTab(QWidget):
         worker.progress.connect(self._suggestions_progress.setValue)
         worker.finished.connect(
             lambda success, err, result, run_id=cl_run.get('run_id'), n_channels=len(channels),
-                   note=anchor_note:
-                self._on_cluster_id_finished(success, err, result, run_id, n_channels, note)
+                   note=anchor_note, chosen={'species': species, 'tissue': tissue or ''}:
+                self._on_cluster_id_finished(success, err, result, run_id, n_channels, note, chosen)
         )
         self._cluster_id_worker = worker
         worker.start()
 
     def _on_cluster_id_finished(self, success: bool, error_msg: str, result, run_id, n_channels,
-                                anchor_note: str = ''):
+                                anchor_note: str = '', chosen: dict | None = None):
         self._cluster_id_worker = None
         self.compute_suggestions_btn.setEnabled(True)
         self._suggestions_progress.setVisible(False)
@@ -14586,6 +14785,7 @@ class ClusterAnnotationTab(QWidget):
             return
 
         mem_labels, _mem_scores, cell_type_df, unmatched_markers, details = result
+        details = {**details, **(chosen or {})}
         self._mem_labels = mem_labels
         self._cell_type_df = cell_type_df
         self._suggestions_run_id = run_id
@@ -14615,7 +14815,7 @@ class ClusterAnnotationTab(QWidget):
         self._suggestions_status.setText(
             f"Suggestions ready for {len(mem_labels)} cluster(s), "
             f"{n_channels + n_extra} channel(s) ({n_extra} beyond the run's clustering channels), "
-            f"{self.species_combo.currentText()} cell types."
+            f"{self._cell_types_text(details)}."
             + _cluster_id_reference_text(details)
             + (f" {anchor_note}" if anchor_note else '')
         )
@@ -15870,6 +16070,11 @@ class PluginWidget(QWidget):
                     s.setValue('annotation_channels_checked', cat._checked_channels())
                     if hasattr(cat, 'species_combo'):
                         s.setValue('cluster_id_species', cat.species_combo.currentData() or 'human')
+                    if hasattr(cat, 'tissue_combo'):
+                        s.setValue('cluster_id_tissue', cat.tissue_combo.currentData() or '')
+                    if hasattr(cat, 'scoring_combo'):
+                        s.setValue('cluster_id_scoring', cat.scoring_combo.currentData()
+                                   or drc_cluster_id.DEFAULT_SCORING)
                     if hasattr(cat, 'mem_reference_combo'):
                         s.setValue('cluster_id_mem_reference',
                                    cat.mem_reference_combo.currentData()
@@ -16318,6 +16523,8 @@ class PluginWidget(QWidget):
             self._pending_annotation_channels = _qs_list(
                 s, 'annotation_channels_checked')
             self._pending_cluster_id_species = s.value('cluster_id_species', 'human')
+            self._pending_cluster_id_tissue = s.value('cluster_id_tissue', '')
+            self._pending_cluster_id_scoring = s.value('cluster_id_scoring', drc_cluster_id.DEFAULT_SCORING)
             self._pending_cluster_id_mem_reference = s.value(
                 'cluster_id_mem_reference', drc_cluster_id.MEM_REFERENCE_CLUSTERS)
             self._pending_cluster_id_anchor = s.value('cluster_id_anchor', '')
@@ -16931,6 +17138,14 @@ class PluginWidget(QWidget):
             idx = cat.species_combo.findData(getattr(self, '_pending_cluster_id_species', 'human'))
             if idx >= 0:
                 cat.species_combo.setCurrentIndex(idx)
+        if hasattr(cat, 'tissue_combo'):
+            idx = cat.tissue_combo.findData(getattr(self, '_pending_cluster_id_tissue', '') or '')
+            if idx >= 0:
+                cat.tissue_combo.setCurrentIndex(idx)
+        if hasattr(cat, 'scoring_combo'):
+            idx = cat.scoring_combo.findData(getattr(self, '_pending_cluster_id_scoring', None))
+            if idx >= 0:
+                cat.scoring_combo.setCurrentIndex(idx)
         if hasattr(cat, 'mem_reference_combo'):
             idx = cat.mem_reference_combo.findData(getattr(
                 self, '_pending_cluster_id_mem_reference', drc_cluster_id.MEM_REFERENCE_CLUSTERS))

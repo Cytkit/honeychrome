@@ -9,7 +9,11 @@ import warnings
 import logging
 
 from honeychrome.settings import label_offset_default, roi_handle_size
+from honeychrome.controller_components.boolean_gates import refresh_references
 from honeychrome.controller_components.functions import rename_label_offset
+from honeychrome.controller_components.gate_clipboard import (
+    CLIPBOARD_KEY, COPY_PASTE_MODES, can_paste, has_gates_below, is_quadrant,
+)
 from honeychrome.controller_components.per_sample_gating_functions import displayed_gate_name
 
 logger = logging.getLogger(__name__)
@@ -32,6 +36,7 @@ class LabelEditDialog(QDialog):
         layout = QVBoxLayout(self)
 
         self.line_edit = QLineEdit(self)
+        self.line_edit.setToolTip('The new name of the gate.')
         self.line_edit.setText(text)
         self.line_edit.selectAll()   # auto-select text
         self.line_edit.setFocus()    # auto-focus
@@ -144,6 +149,9 @@ class DraggableRoiLabel(pg.TextItem):
 
     def mouseDoubleClickEvent(self, event):
         """Open small dialog for editing text."""
+        if not self.gating.find_matching_gate_paths(self.gate_name):
+            logger.warning(f'DraggableRoiLabel: gate "{self.gate_name}" is no longer in the gating strategy')
+            return
         gate_names = ['root'] + [g[0] for g in self.gating.get_gate_ids()]
         dlg = LabelEditDialog(self.gate_name, existing_names=gate_names, parent=self.parent_roi.vb.parent())
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -212,6 +220,7 @@ def rename_gate_in_experiment(gating, data_for_cytometry_plots, bus, mode, old_n
     if gating.find_matching_gate_paths(new_name):
         raise Exception(f"gate name {new_name} already exists")
     gating.rename_gate(old_name, new_name)
+    refresh_references(gating)
     for plot in data_for_cytometry_plots['plots']:
         if old_name in plot['child_gates']:
             idx = plot['child_gates'].index(old_name)
@@ -223,6 +232,49 @@ def rename_gate_in_experiment(gating, data_for_cytometry_plots, bus, mode, old_n
             bus.rawGateRenamed.emit(old_name, new_name)
         bus.updateSourceChildGates.emit(mode, new_name)
         bus.changedGatingHierarchy.emit(mode, new_name)
+
+
+def add_copy_paste_actions(menu, bus, mode, data_for_cytometry_plots, gate_name):
+    """Append the actions that copy ``gate_name`` and paste the copied gates
+    into its population, and return what was added. Shared by the gates on the
+    plots and the gating hierarchy tree. The root and single quadrants can only
+    be pasted into."""
+    if mode not in COPY_PASTE_MODES:
+        return []
+    data = data_for_cytometry_plots
+    gating = data['gating']
+    added = [menu.addSeparator()]
+    if gate_name != 'root' and not is_quadrant(gating, gate_name):
+        added.append(menu.addAction(
+            f"Copy '{gate_name}'", lambda: bus.copyGatesRequested.emit(mode, [gate_name], False)))
+        if has_gates_below(gating, gate_name):
+            added.append(menu.addAction(
+                f"Copy '{gate_name}' and all gates below it",
+                lambda: bus.copyGatesRequested.emit(mode, [gate_name], True)))
+    added.append(add_paste_action(menu, bus, mode, data, gate_name))
+    return added
+
+
+def add_paste_action(menu, bus, mode, data_for_cytometry_plots, target, plot_index=-1):
+    """Append the action that pastes the copied gates into population
+    ``target``, greyed out when there is nothing to paste or it cannot go
+    there."""
+    clipboard = data_for_cytometry_plots.get(CLIPBOARD_KEY)
+    action = menu.addAction(f"Paste {clipboard.label if clipboard else 'gates'} into '{target}'",
+                            lambda: bus.pasteGatesRequested.emit(mode, target, plot_index))
+    action.setEnabled(can_paste(data_for_cytometry_plots['gating'], clipboard, target))
+    return action
+
+
+def _build_copy_paste_actions(menu, label):
+    """The copy and paste actions for the gate that ``label`` belongs to."""
+    bus = getattr(label, 'bus', None)
+    gate_name = getattr(label, 'gate_name', None)
+    if bus is None or not gate_name or gate_name == 'root':
+        return []
+    plot_data = label.parent_roi.vb.parent().data_for_cytometry_plots
+    return add_copy_paste_actions(menu, bus, label.mode, plot_data, gate_name)
+
 
 def _build_custom_gate_actions(menu, label):
     """Append the per-sample custom gate actions to ``menu``, mirroring the
@@ -260,16 +312,32 @@ def _build_custom_gate_actions(menu, label):
     return added
 
 
-def exec_gate_menu(menu, label, screen_pos):
-    """Show an ROI's context menu with fresh per-sample custom gate actions.
+def _build_boolean_gate_actions(menu, label):
+    """Append the actions that make a NOT or AND gate from this gate to
+    ``menu``, and return what was added. A quadrant gate has none: its
+    quadrants are the populations, and the gating hierarchy lists them."""
+    bus = getattr(label, 'bus', None)
+    gate_name = getattr(label, 'gate_name', None)
+    if bus is None or not gate_name or gate_name == 'root' or isinstance(label.parent_roi, QuadROI):
+        return []
+    return [menu.addSeparator()] + [
+        menu.addAction(text, lambda kind=kind: bus.booleanGateRequested.emit(label.mode, label.gate_name, kind))
+        for kind, text in (('not', f"New NOT Gate from '{gate_name}'"), ('and', f"New AND Gate from '{gate_name}'"))]
 
-    Those actions are rebuilt on every right-click because whether the gate is
-    customised for the current sample changes as the user works, and the menus
-    themselves are built once in each ROI's ``__init__``.
+
+def exec_gate_menu(menu, label, screen_pos):
+    """Show an ROI's context menu with fresh copy, paste, NOT, AND and
+    per-sample custom gate actions.
+
+    Those actions are rebuilt on every right-click because what has been copied
+    and whether the gate is customised for the current sample change as the
+    user works, and the menus themselves are built once in each ROI's
+    ``__init__``.
     """
-    for action in getattr(menu, '_custom_gate_actions', ()):
+    for action in getattr(menu, '_rebuilt_actions', ()):
         menu.removeAction(action)
-    menu._custom_gate_actions = _build_custom_gate_actions(menu, label)
+    menu._rebuilt_actions = (_build_copy_paste_actions(menu, label) + _build_boolean_gate_actions(menu, label)
+                             + _build_custom_gate_actions(menu, label))
     menu.exec(screen_pos)
 
 
@@ -591,6 +659,61 @@ class EllipseROI(pg.EllipseROI):
         self.vb.removeItem(self.label)
         self.vb.removeItem(self)
 
+class DrawingSurface(pg.GraphicsObject):
+    """Invisible sheet over a plot that takes the left mouse button while a gate is drawn.
+
+    It lies above the gates already on the plot, so that a press on one of their
+    vertices, edges or interiors does not move or reshape them. A press during
+    which the pointer slips counts as a drag rather than a click; it is reported
+    through ``sigPressed`` with the position where the button went down (scene
+    coordinates) and whether it was the second press of a double click.
+    """
+    sigPressed = Signal(object, bool)
+
+    def __init__(self, vb):
+        super().__init__()
+        self.vb = vb
+        self.setZValue(1000)
+        vb.addItem(self, ignoreBounds=True)
+        vb.sigRangeChanged.connect(self.prepareGeometryChange)
+        # labels receive mouse presses directly from Qt, so they are switched off separately
+        self.labels = [item for item in vb.scene().items() if isinstance(item, DraggableRoiLabel)]
+        for label in self.labels:
+            label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
+    def boundingRect(self):
+        return self.vb.viewRect()
+
+    def paint(self, *args):
+        pass
+
+    def hoverEvent(self, event):
+        if not event.isExit():
+            event.acceptClicks(Qt.MouseButton.LeftButton)
+            event.acceptDrags(Qt.MouseButton.LeftButton)
+
+    def mouseClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+
+    def mouseDragEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        event.accept()
+        if event.isFinish():
+            double = any(press.double() for press in self.scene().clickEvents
+                         if press.button() == Qt.MouseButton.LeftButton)
+            self.sigPressed.emit(event.buttonDownScenePos(), double)
+
+    def remove(self):
+        """Give the mouse back to the gates and their labels."""
+        self.vb.sigRangeChanged.disconnect(self.prepareGeometryChange)
+        for label in self.labels:
+            label.setAcceptedMouseButtons(Qt.MouseButton.AllButtons)
+        self.vb.removeItem(self)
+
+
 class PolygonROIConstructor(QObject):
     def __init__(self, parent):
         super().__init__(parent)
@@ -605,36 +728,40 @@ class PolygonROIConstructor(QObject):
         self.vertices = []
         self.parent().vb.setCursor(Qt.CursorShape.CrossCursor)
         self.parent().vb.scene().sigMouseClicked.connect(self.drawing_polygon_handle_click)
+        self.surface = DrawingSurface(self.parent().vb)
+        self.surface.sigPressed.connect(self.drawing_polygon_add_vertex)
 
     def drawing_polygon_handle_click(self, event):
-        pos = self.parent().vb.mapSceneToView(event.scenePos())
-        # print(pos)
         if event.button() == Qt.MouseButton.LeftButton:
-            # Add vertex to current polygon
-            self.vertices.append(pos)
-            self.drawing_polygon_update_vertex_display()
+            self.drawing_polygon_add_vertex(event.scenePos(), event.double())
 
-            if event._double:
-                if len(self.vertices) >= 4:
-                    # Finish polygon
-                    # remove last point which is duplicated
+    def drawing_polygon_add_vertex(self, scene_pos, double):
+        # Add vertex to current polygon
+        self.vertices.append(self.parent().vb.mapSceneToView(scene_pos))
+        self.drawing_polygon_update_vertex_display()
+
+        if double:
+            if len(self.vertices) >= 4:
+                # Finish polygon
+                # remove last point which is duplicated
+                self.vertices = self.vertices[:-1]
+                # remove another point if it coincides with first point
+                length = QLineF(self.vertices[0], self.vertices[-1]).length()
+                if length < 0.1:
                     self.vertices = self.vertices[:-1]
-                    # remove another point if it coincides with first point
-                    length = QLineF(self.vertices[0], self.vertices[-1]).length()
-                    if length < 0.1:
-                        self.vertices = self.vertices[:-1]
 
-                    # Remove temporary connector
-                    self.parent()._mouse_events_enabled = True
-                    self.parent().vb.scene().sigMouseClicked.disconnect(self.drawing_polygon_handle_click)
-                    if self.connector is not None:
-                        self.parent().vb.removeItem(self.connector)
-                        self.parent().vb.removeItem(self.vertex_plot)
+                # Remove temporary connector
+                self.parent()._mouse_events_enabled = True
+                self.parent().vb.scene().sigMouseClicked.disconnect(self.drawing_polygon_handle_click)
+                self.surface.remove()
+                if self.connector is not None:
+                    self.parent().vb.removeItem(self.connector)
+                    self.parent().vb.removeItem(self.vertex_plot)
 
-                    self.parent().create_polygon_gate(self.vertices)
-                    self.parent().vb.setCursor(Qt.CursorShape.ArrowCursor)
-                else:
-                    self.parent().bus.warningMessage.emit("Need at least 3 vertices to create polygon")
+                self.parent().create_polygon_gate(self.vertices)
+                self.parent().vb.setCursor(Qt.CursorShape.ArrowCursor)
+            else:
+                self.parent().bus.warningMessage.emit("Need at least 3 vertices to create polygon")
 
     def drawing_polygon_update_vertex_display(self):
         """Show the vertices being added"""

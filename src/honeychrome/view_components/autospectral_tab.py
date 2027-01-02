@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 import pyqtgraph as pg
 import warnings
 
+from honeychrome.controller_components.boolean_gates import with_requirements
 from honeychrome.controller_components.functions import (
     sample_from_fcs,
     apply_transfer_matrix,
@@ -365,6 +366,9 @@ class AfComparisonPlotWidget(QWidget):
         main_layout.setContentsMargins(0, 0, 0, 0)
 
         self.graphics_widget = TransparentGraphicsLayoutWidget(parent=self)
+        self.graphics_widget.setWhatsThis(
+            'Cells of the current sample, coloured by how many lie in the same place. Click an axis name to '
+            'change the channel, click the title to change the population, and drag an axis to zoom.')
         gl = self.graphics_widget.ci.layout
         gl.setHorizontalSpacing(0)
         gl.setVerticalSpacing(0)
@@ -713,7 +717,7 @@ class AfComparisonPlotWidget(QWidget):
             return None
         if not paths:
             return None
-        for gate_name in [g for g in paths[0] if g != 'root'] + [self._source_gate]:
+        for gate_name in with_requirements(gating, [self._source_gate]):
             try:
                 gate = gating.get_gate(gate_name)
                 if gate.gate_type == 'QuadrantGate':
@@ -758,7 +762,7 @@ class AfComparisonPlotWidget(QWidget):
             return None
         if not paths:
             return None
-        gate_sequence = [g for g in paths[0] if g != 'root'] + [self._source_gate]
+        gate_sequence = with_requirements(gating, [self._source_gate])
 
         data = {'event_data': event_data, 'pnn': list(pnn), 'transformations': transforms,
                 'lookup_tables': lookup_tables, 'gating': gating,
@@ -1140,6 +1144,8 @@ class AutofluorescencePage(QWidget):
         layout.addRow('AF abundance:', af_row)
 
         self._extract_btn = QPushButton('Extract AF Profile')
+        self._extract_btn.setToolTip(
+            'Find the autofluorescence spectra of the chosen unstained sample and store them as a profile.')
         self._extract_btn.clicked.connect(self._run_extraction)
         layout.addRow(self._extract_btn)
         guard_while_busy(self.controller, self._extract_btn)
@@ -1172,6 +1178,7 @@ class AutofluorescencePage(QWidget):
         layout.addWidget(self._profile_plot)
 
         self._profile_list = QListWidget()
+        self._profile_list.setToolTip('The stored profiles. Select one to plot its spectra, save it or delete it.')
         self._profile_list.setMaximumHeight(120)
         self._profile_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self._profile_list.currentRowChanged.connect(self._on_profile_row_changed)
@@ -1266,6 +1273,9 @@ class AutofluorescencePage(QWidget):
         # are draggable and names elide in the middle when a column is narrow.
         # The sample column stays in view when the profiles scroll sideways.
         self._assign_table = FrozenFirstColumnTable()
+        self._assign_table.setWhatsThis(
+            'Which autofluorescence profiles each sample is unmixed with. Tick a cell to use that profile '
+            '(column) for that sample (row). A sample can use more than one.')
         self._assign_table.setSelectionMode(QAbstractItemView.NoSelection)
         self._assign_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._assign_table.setFocusPolicy(Qt.NoFocus)

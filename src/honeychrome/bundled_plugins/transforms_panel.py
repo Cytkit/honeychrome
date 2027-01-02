@@ -35,7 +35,6 @@ it as a tab.
 from __future__ import annotations
 
 import csv
-import math
 from copy import deepcopy
 
 import numpy as np
@@ -49,6 +48,10 @@ from PySide6.QtWidgets import (
 )
 
 import honeychrome.settings as hc_settings
+from honeychrome.controller_components.auto_transform import (
+    AUTO_W_MIN_NEGATIVE_FRACTION, MAX_POOLED_SAMPLES, TRANSFORM_TARGET_EVENTS, default_population,
+    parks_moore_w, pool_population_events, split_by_counts, spread_picks,
+)
 from honeychrome.controller_components.job_gate import wait_if_busy
 
 __all__ = ['TransformInspector', 'PopulationTransformsPanel', 'TransformSet', 'BiplotTile',
@@ -61,23 +64,6 @@ SKIP_CHANNELS = frozenset({'ribbon', 'Time', 'event_id'})
 TRANSFORM_KEYS = ('id', 'scale_t', 'linear_a', 'logicle_w', 'logicle_m', 'logicle_a',
                   'log_m', 'limits')
 _ZOOM_RATE = 1.04
-# Events of the chosen population pooled over the samples for display and
-# Auto-transform: ample for the 5th percentile of the negative events.
-TRANSFORM_TARGET_EVENTS = 30_000
-# Auto-transform headroom: W is chosen so the axis reaches about this many
-# times the 5th-percentile negative value (W rises by log10(k) / 2), keeping
-# the negative tail on scale rather than piled up at the axis edge.
-AUTO_W_HEADROOM = 2
-# A sample's negative events count towards Auto-transform only when they are
-# a population: at least this fraction of its events and (for an estimate of
-# its own) at least this many events. Below that, the negatives are mostly
-# outliers and their 5th percentile says nothing about the spread at zero.
-AUTO_W_MIN_NEGATIVE_FRACTION = 0.01
-AUTO_W_MIN_NEGATIVE_EVENTS = 50
-# Fewest events read from each sample when many samples share the target.
-MIN_EVENTS_PER_SAMPLE = 2_000
-# Most events read from one sample while topping up a rare population.
-MAX_EVENTS_READ_PER_SAMPLE = 2_000_000
 
 # ---------------------------------------------------------------------------
 # Deferred Qt imports: pyqtgraph and the cytometry plot components create Qt
@@ -144,63 +130,26 @@ def transform_from_params(params: dict, template=None):
     return tr
 
 
-def negative_reference(arrays) -> float | None:
-    """The negative value r of Parks, Roederer & Moore 2006 for one channel,
-    with *arrays* one array per sample.
+def auto_width_changes(events, counts, channels, transforms: dict) -> tuple[dict, list]:
+    """Logicle widths for the channels nobody has set a width for.
 
-    A sample counts only when its negative events are a population (at
-    least AUTO_W_MIN_NEGATIVE_FRACTION of its events): in a channel where
-    nearly every event is positive, the few negative events are outliers
-    whose 5th percentile can lie a hundred times further out than the
-    spread at zero. r is the median over the samples with at least
-    AUTO_W_MIN_NEGATIVE_EVENTS negative events of each one's 5th percentile
-    of the negative events, so one sample cannot set it; when no sample has
-    that many, the 5th percentile of the counted samples' negative events
-    pooled, if they reach AUTO_W_MIN_NEGATIVE_EVENTS together. None when
-    no sample counts."""
-    own, counted = [], []
-    for a in arrays:
-        a = np.asarray(a, dtype=float)
-        a = a[np.isfinite(a)]
-        if not len(a):
+    *events* (pooled, untransformed, one column per channel of *channels*)
+    and *counts* ({sample: n events}, in pooling order) give the width of
+    parks_moore_w for every logicle channel of *transforms* ({channel:
+    Transform}) that still has the default width; a width of the user's own
+    is left alone. Returns ({channel: transform parameters}, channels
+    without a negative population to set the width from)."""
+    found, skipped = {}, []
+    for i, ch in enumerate(channels):
+        tr = transforms.get(ch)
+        if tr is None or tr.id != 1 or tr.logicle_w != hc_settings.logicle_w:
             continue
-        neg = a[a < 0]
-        if not len(neg) or len(neg) < AUTO_W_MIN_NEGATIVE_FRACTION * len(a):
-            continue
-        counted.append(neg)
-        if len(neg) >= AUTO_W_MIN_NEGATIVE_EVENTS:
-            own.append(float(np.percentile(neg, 5)))
-    if own:
-        return float(np.median(own))
-    if counted and sum(len(n) for n in counted) >= AUTO_W_MIN_NEGATIVE_EVENTS:
-        return float(np.percentile(np.concatenate(counted), 5))
-    return None
-
-
-def parks_moore_w(arrays, top: float, decades: float) -> float | None:
-    """Logicle width basis for one channel, after Parks, Roederer & Moore
-    2006 (Eq. 6): W = (M − log10(T / (k·|r|))) / 2, with r from
-    negative_reference(*arrays*) (one array per sample), k =
-    AUTO_W_HEADROOM, T the channel's top of scale and M the channel's own
-    logicle M (decades). Clamped to [0, M/2]. None when the channel has no
-    negative population to set W from."""
-    r = negative_reference(arrays)
-    if r is None:
-        return None
-    try:
-        w = (decades - math.log10(top / (AUTO_W_HEADROOM * abs(r)))) / 2.0
-    except (ValueError, ZeroDivisionError):
-        return None
-    return max(0.0, min(decades / 2.0, w))
-
-
-def split_by_counts(events, counts) -> list:
-    """Pooled *events* (one column, or rows) split back into one array per
-    sample; *counts* is {key: n events} in pooling order."""
-    sizes = [int(n) for n in (counts or {}).values()]
-    if not sizes or sum(sizes) != len(events):
-        return [events]
-    return [part for part in np.split(events, np.cumsum(sizes)[:-1]) if len(part)]
+        w = parks_moore_w(split_by_counts(events[:, i], counts), tr.scale_t, tr.logicle_m)
+        if w is None:
+            skipped.append(ch)
+        elif round(w, 3) != tr.logicle_w:
+            found[ch] = {**transform_params(tr), 'logicle_w': round(w, 3)}
+    return found, skipped
 
 
 def skipped_channels_note(skipped) -> str:
@@ -222,25 +171,6 @@ def antigen_dash_labels(controller) -> dict:
         return {}
     antigen_of = {c.get('label'): (c.get('antigen') or '') for c in spectral_model}
     return {ch: (f"{antigen_of[ch]} - {ch}" if antigen_of.get(ch) else ch) for ch in pnn}
-
-
-def default_population(gate_names) -> str:
-    """The population a transform view opens on: Singlets, else Cells, else
-    the root (names matched without regard to case)."""
-    names = list(gate_names or [])
-    lower = {n.lower(): n for n in names}
-    for wanted in ('singlets', 'single cells'):
-        if wanted in lower:
-            return lower[wanted]
-    for n in names:
-        if 'singlet' in n.lower():
-            return n
-    if 'cells' in lower:
-        return lower['cells']
-    for n in names:
-        if 'cells' in n.lower():
-            return n
-    return 'root'
 
 
 class TransformSet:
@@ -606,6 +536,7 @@ class TransformInspector(QWidget):
         channels_col.setContentsMargins(0, 0, 0, 0)
         channels_col.addWidget(QLabel("Channels"))
         self.channel_list = QListWidget()
+        self.channel_list.setWhatsThis('The channels. Click one to see its histogram and adjust its scale.')
         self.channel_list.setFixedWidth(180)
         self.channel_list.currentItemChanged.connect(self._on_channel_item_changed)
         channels_col.addWidget(self.channel_list, stretch=1)
@@ -617,6 +548,10 @@ class TransformInspector(QWidget):
         # 1-D histogram, built once and updated in place.
         self.plots_layout.addWidget(QLabel("1-D Histogram  (drag axis to adjust transform)"))
         self._hist_gw = TransparentGraphicsLayoutWidget()
+        self._hist_gw.setWhatsThis(
+            'Histogram of the selected channel. Drag the lower part of the axis to change the width of the region'
+            ' around zero, and the upper part to change the range. The negative population should be one even '
+            'peak around zero.')
         self._hist_gw.setMinimumHeight(180)
         self._hist_gw.setMaximumHeight(280)
         self._hist_gw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -646,10 +581,12 @@ class TransformInspector(QWidget):
         biplot_header.addWidget(QLabel("Biplots  (drag axes to adjust transforms)"))
         biplot_header.addStretch()
         add_btn = QPushButton("＋ Add biplot")
+        add_btn.setToolTip('Add a plot of this channel against another one.')
         add_btn.setFixedHeight(24)
         add_btn.clicked.connect(self._add_biplot)
         biplot_header.addWidget(add_btn)
         remove_btn = QPushButton("－ Remove last")
+        remove_btn.setToolTip('Remove the last plot.')
         remove_btn.setFixedHeight(24)
         remove_btn.clicked.connect(self._remove_biplot)
         biplot_header.addWidget(remove_btn)
@@ -1107,6 +1044,7 @@ class SampleSelectorDialog(QDialog):
         layout = QVBoxLayout(self)
 
         self.filter_edit = QLineEdit()
+        self.filter_edit.setToolTip('Show only the samples whose name or folder contains this text.')
         self.filter_edit.setPlaceholderText("Filter by name or folder")
         self.filter_edit.textChanged.connect(self._apply_filter)
         layout.addWidget(self.filter_edit)
@@ -1116,12 +1054,15 @@ class SampleSelectorDialog(QDialog):
                          ("None", lambda: self._set_shown(False)),
                          ("Invert", self._invert_shown)):
             b = QPushButton(text)
+            b.setToolTip({'All': 'Tick every sample shown.', 'None': 'Untick every sample shown.',
+                          'Invert': 'Swap ticked and unticked among the samples shown.'}[text])
             b.clicked.connect(fn)
             buttons.addWidget(b)
         buttons.addStretch()
         layout.addLayout(buttons)
 
         self.tree = QTreeWidget()
+        self.tree.setWhatsThis('Tick the samples to use. Ticking a folder ticks all its samples.')
         self.tree.setHeaderHidden(True)
         self.tree.itemChanged.connect(self._update_count)
         layout.addWidget(self.tree, stretch=1)
@@ -1289,63 +1230,6 @@ class SampleSelector(QWidget):
 # Population view for the gating plugins
 # ---------------------------------------------------------------------------
 
-def pool_population_events(experiment_dir, keys, snap, gating, pnn, gates,
-                           target: int = TRANSFORM_TARGET_EVENTS, seed: int = 42,
-                           max_read: int = MAX_EVENTS_READ_PER_SAMPLE,
-                           min_share: int = MIN_EVENTS_PER_SAMPLE):
-    """About *target* events of a population, pooled evenly over samples.
-
-    Each sample is read with an equal share of *target* (at least
-    *min_share*, so many samples still give each one enough events) as its
-    event cap
-    (only those events are read from the file; see
-    ``sample_loader.load_unmixed``), unmixed and gated with its own gates.
-    A sample whose share of the population falls short is read again with
-    a cap raised from the fraction it showed (at most *max_read* events),
-    so a small population still reaches its share where the file holds
-    enough events. Worker-safe.
-
-    keys   : sample keys (paths relative to *experiment_dir*).
-    snap   : unmixing snapshot (``sample_loader.snapshot_unmix_state``).
-    gating : ``SampleGating``, or None to keep every event.
-    pnn    : unmixed channel names, in column order.
-    gates  : gate names whose union is kept; None, [] or ['root'] keeps all.
-
-    Returns (events, {key: n_events}) with the events as float32.
-    """
-    from honeychrome.controller_components.sample_loader import load_unmixed
-
-    keys = [str(k) for k in keys]
-    gates = [g for g in (gates or []) if g != 'root']
-    share = max(1, int(min_share), int(math.ceil(target / max(len(keys), 1))))
-
-    def _load(key, cap):
-        out = load_unmixed(experiment_dir, key, snap, max_events=cap, seed=seed)
-        events = np.asarray(out['unmixed'], dtype=np.float32)
-        n_read = len(events)
-        if gates and gating is not None:
-            events = events[gating.population_mask(key, events, list(pnn), list(gates))]
-        return events, n_read, int(out['n_events_kept'])
-
-    chunks, counts = {}, {}
-    for key in keys:
-        events, n_read, n_kept = _load(key, share)
-        if len(events) < share and n_read < n_kept:
-            fraction = len(events) / max(n_read, 1)
-            wanted = int(math.ceil(1.2 * share / fraction)) if fraction > 0 else max_read
-            cap = min(max(wanted, n_read + 1), max_read, n_kept)
-            if cap > n_read:
-                events, _n_read, _n_kept = _load(key, cap)
-                if len(events) > share:
-                    keep = (np.arange(share, dtype=np.int64) * len(events)) // share
-                    events = events[keep]
-        chunks[key] = events
-        counts[key] = int(len(events))
-    pooled = (np.concatenate(list(chunks.values()), axis=0) if chunks
-              else np.empty((0, len(pnn)), dtype=np.float32))
-    return pooled, counts
-
-
 class _PopulationLoader(QThread):
     """Load, unmix and gate a few samples; emits finished(ok, message,
     (events, n_per_sample)) with the events of one population pooled
@@ -1407,7 +1291,7 @@ class PopulationTransformsPanel(TransformInspector):
     populationChanged = Signal(str)
     samplesChanged = Signal(list)
 
-    MAX_SAMPLES = 6
+    MAX_SAMPLES = MAX_POOLED_SAMPLES
     TARGET_EVENTS = TRANSFORM_TARGET_EVENTS
     _HELP_SCROLLS = True
 
@@ -1457,9 +1341,11 @@ class PopulationTransformsPanel(TransformInspector):
 
     def _extend_toolbar(self, toolbar: QHBoxLayout):
         self.reset_btn = QPushButton("↺ Reset")
+        self.reset_btn.setToolTip('Put the scales back to those of the Unmixed Data tab.')
         self.reset_btn.clicked.connect(self._on_reset)
         toolbar.addWidget(self.reset_btn)
         self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setToolTip('Use the scales saved with the gating model.')
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._on_apply)
         toolbar.addWidget(self.apply_btn)
@@ -1593,9 +1479,7 @@ class PopulationTransformsPanel(TransformInspector):
                 available = analysis_sample_keys(self.controller)
                 keys = [k for k in available if current and str(current).endswith(str(k))][:1] \
                     or available[:1]
-            if len(keys) > self.MAX_SAMPLES:
-                picks = np.linspace(0, len(keys) - 1, self.MAX_SAMPLES).round().astype(int)
-                keys = [keys[i] for i in sorted(set(picks.tolist()))]
+            keys = spread_picks(keys, self.MAX_SAMPLES)
         request = (tuple(keys), self._population)
         if not keys:
             self.lbl_samples.setText("No samples to show.")

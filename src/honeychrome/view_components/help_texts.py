@@ -43,6 +43,14 @@ Normally, this is only applicable in conventional cytometry with a low number of
 </li>
 </ul>
 
+<h4>How to fill in the markers from a spreadsheet</h4>
+<p>
+<i>Import Markers</i>, below the table, fills in the marker of each control from a CSV or Excel (.xlsx) file that lists the fluorophores and their markers, such as a panel design. 
+Set up the controls first, then import. Fluorophores are recognised by their usual names and abbreviations (BV421, Brilliant Violet 421). 
+<i>Standardize marker names</i> (ticked by default) replaces each marker by its name in the marker database, so CD279 becomes PD-1; clear it to keep the names as written. 
+The matches are shown for review, and can be edited, before anything is filled in. Two markers on one fluorophore are joined with an underscore.
+</p>
+
 <h4>How to use <i>Auto Generate Spectral Controls</i></h4>
 <p>
 This function parses the names of the FCS files in the single stain controls and builds the spectral model automatically. 
@@ -245,7 +253,7 @@ autospectral_correction_help_text = '''
 <li><b>Setup</b> lists what the other pages provide: the AF profiles (every sample is unmixed with its own, by per-cell AF), the spillover spread (it widens the positivity boundaries), the spectral variants (a prior on how large each correction can plausibly be) and the experiment's unmixing method, which the corrected spectra feed.</li>
 <li><b>Samples:</b> by default every sample that is not a bead sample, an unstained sample or a single-stain control, run together; the <i>Include</i> tick boxes offer those types too. <i>Concatenate per group</i> runs each raw subfolder on its own, and each sample is then unmixed with its own group's corrected spectra. Each group needs an unstained sample for its positivity thresholds: <i>Auto</i> takes the unstained cell sample whose scatter fits the group best. The events are drawn equally from the group's samples, in the gate.</li>
 <li><b>Fluorophores kept fixed:</b> ticked fluorophores keep their spectra; Fix Unmix gathers no evidence with them as the source and does not re-measure them.</li>
-<li><b>Fix Unmix</b> runs in two phases. Phase one fits, for every pair of fluorophores, the residual spillover from the clearly positive cells of one into the cells negative for the other, with a trust weight for each coefficient; phase two re-measures the spectrum of every fluorophore phase one changed from the cells it dominates, fitting it jointly with the dyes present on those cells, and adopts it only if it passes every check (fit, offset, angle, collinearity, conditioning, leakage); when the re-measured spectrum fails a leakage, conditioning or no-fit check and phase one's evidence for the fluorophore is strong, phase one's own back-solved spectrum is tried through the same checks instead; a tandem whose parent is in the panel (PE-Cy7 and PE, say) has a last candidate, its starting spectrum with only the parent fraction changed by the tandem-to-parent coefficient phase one measured, which is what tandem breakdown, or a reference with more breakdown than the sample, looks like. The leakage check counts only the channels the fluorophore's own cells are negative for, so a marker expressed on the same cells does not block a correction. Every run starts from the base spectra. With <i>Smooth updates</i> (Advanced Settings, on by default) Fix My Unmix runs five rounds, each on a fresh half of the events unmixed with the current spectra, and moves the spectra only part of the way toward each round's result, so the noise of one subsample is averaged rather than adopted; it takes longer than a single pass. <i>Smooth updates: keep</i> set to <i>Only corrections the rounds agree on</i> runs every round from the base spectra instead and adopts a fluorophore only when most rounds corrected it and their results agree (their mean angle to the average within half the change), which keeps the corrections that reproduce between halves of the events and drops the rest. Every change is held to a plausible size (Advanced Settings, <i>Plausible change</i>): a detector may change by at most its starting value (it can at most double) or by 0.003 of the peak, whichever is greater, so a dye cannot pick up signal where it had none, as it does when another dye is expressed on the same cells; a fluorophore whose change lies mostly outside these bounds keeps its spectrum. Two further checks are off by default: shrinking coefficients that several unrelated dyes share toward the same dye (a marker expressed on the cells of several others), and damping steps that look more like autofluorescence than the dye itself does.</li>
+<li><b>Fix Unmix</b> runs in two phases. Phase one fits, for every pair of fluorophores, the residual spillover from the clearly positive cells of one into the cells negative for the other, with a trust weight for each coefficient; phase two re-measures the spectrum of every fluorophore phase one changed from the cells it dominates, fitting it jointly with the dyes present on those cells, and adopts it only if it passes every check (fit, offset, angle, collinearity, conditioning, leakage); when the re-measured spectrum fails a leakage, conditioning or no-fit check and phase one's evidence for the fluorophore is strong, phase one's own back-solved spectrum is tried through the same checks instead; a tandem whose parent is in the panel (PE-Cy7 and PE, say) has a last candidate, its starting spectrum with only the parent fraction changed by the tandem-to-parent coefficient phase one measured, which is what tandem breakdown, or a reference with more breakdown than the sample, looks like. The leakage check counts only the channels the fluorophore's own cells are negative for, so a marker expressed on the same cells does not block a correction. Every run starts from the base spectra. With <i>Smooth updates</i> (Advanced Settings, on by default) Fix My Unmix runs ten rounds, each on a fresh half of the events unmixed with the current spectra, and moves the spectra only part of the way toward each round's result, so the noise of one subsample is averaged rather than adopted; it takes longer than a single pass. <i>Smooth updates: rounds</i> sets how many: ten is enough when the base spectra come from single-stained controls of the experiment, and 20 is worth trying when they come from a spectral library. <i>Smooth updates: keep</i> set to <i>Only corrections the rounds agree on</i> runs every round from the base spectra instead and adopts a fluorophore only when most rounds corrected it and their results agree (their mean angle to the average within half the change), which keeps the corrections that reproduce between halves of the events and drops the rest. Every change is held to a plausible size (Advanced Settings, <i>Plausible change</i>): a detector may change by at most its starting value (it can at most double) or by 0.003 of the peak, whichever is greater, so a dye cannot pick up signal where it had none, as it does when another dye is expressed on the same cells; a fluorophore whose change lies mostly outside these bounds keeps its spectrum. Two further checks are off by default: shrinking coefficients that several unrelated dyes share toward the same dye (a marker expressed on the cells of several others), and damping steps that look more like autofluorescence than the dye itself does.</li>
 <li><b>Results:</b> the change of every corrected spectrum (heatmap and before/after traces), and a table of the fluorophores phase one changed or phase two corrected, with the angle adopted, the angle phase one implied and phase two's verdict. Untick <i>Active</i> to keep a fluorophore's base spectrum. What depends on the spectra follows the corrected ones: the AF envelopes are rebuilt, the spillover spread is recomputed from the controls, and spectral variants and positivity thresholds move with each correction (the noise model describes the detectors and is kept).</li>
 <li><b>Use spectral corrections for the experiment's unmixing</b> (ticked after Fix Unmix): every fully stained sample (not an unstained, single-stain or bead sample) is unmixed with the corrected spectra by the experiment's method (per-cell AF, the noise model or spectral variants), in the main window, exports, Honeycluster, the gating plugins and Statistics. After a run per group, each sample takes its own raw subfolder's corrections; a subfolder Fix Unmix did not run on keeps the base spectra. Untick a raw subfolder under <i>Apply the corrections to the samples of</i> to keep its samples on the base spectra. The corrections are cleared when the base spectra change.</li>
 <li><b>Comparison:</b> the current sample, whichever it is, with the base spectra and with the corrected spectra it takes, both by the experiment's method, on the channel pair that changes most. For a sample the experiment's unmixing does not correct (a control, an unticked subfolder, or with <i>Use spectral corrections</i> unticked) it is marked as a preview.</li>
@@ -273,4 +281,93 @@ simple_stats_help_text = '''
 <p>Then select a gate to compare between samples. Finally select a statistic to plot, which can either be numbers or proportions of cells, or a mean intensity of a marker.</p> 
 <p>(Note: if you are looking for high-dimensional statistical analysis, enable the Honeycluster plugin in Edit > App Configuration!)</p>
 <br/>
+'''
+
+plots_and_gates_help_text = '''
+<h4>Plots</h4>
+<ul>
+<li>Press <b>+</b> in the toolbar to add a plot. Click a plot to select it; the toolbar then has buttons to move or delete it and to draw gates.</li>
+<li>Click an <b>axis title</b> to choose its channel and the <b>plot title</b> to choose the source gate, the population the plot shows. Choose <i>Count</i> on the y axis for a 1D histogram, and <i>All Fluorescence</i> on the x axis for a ribbon plot of every channel.</li>
+<li>Right-click an <b>axis</b> for a linear, log or logicle scale. Drag the top of an axis to change its range. On a logicle axis, drag near the bottom to change the width of the linear region around zero, for example when a negative population is squashed or split in two.</li>
+<li>In Unmixed Data, double-click a logicle <b>axis</b>, or right-click its title and choose <i>Auto</i>, to set the width of the linear region from the negative cells. The width comes from the viable single cells of up to six fully stained samples together, never from unstained samples, single-stain controls or beads. Draw the viability gate first: without one the Singlets or Cells gate is used, or all events, and dead cells and debris can make the scale too wide. The message afterwards names the population used. Right-click a plot and choose <i>Auto-transform All Channels</i> to do this for every logicle channel. The scales are shared by the whole experiment, and gates keep their place on the plot while the cells move, so check the gates on those channels afterwards. <i>Undo Auto-transform</i> puts the previous scales back, and <i>Reset Axes</i> the default ones.</li>
+<li>Double-click a plot to open it in a large window of its own.</li>
+<li>Right-click a plot to fit or reset its axes, copy, paste or delete its gates, export it or copy it as an image.</li>
+</ul>
+<h4>Gates</h4>
+<ul>
+<li>Select a 2D plot to draw a rectangle, polygon, ellipse or quadrant gate, or a 1D histogram to draw a range gate.</li>
+<li>Drag a gate to move it, or its corners to change its shape. On a polygon, click a highlighted line to add a corner and right-click a highlighted corner to remove it.</li>
+<li>Drag the label to move it and double-click it to rename the gate.</li>
+<li>Right-click a gate to plot its population, copy it, delete it, or customise it for this sample.</li>
+<li><b>NOT and AND gates</b> combine gates that are already drawn. Right-click a gate, on a plot or in the gating hierarchy, and choose <i>New NOT Gate</i> for the events outside it, or <i>New AND Gate</i> for the events that are in it and in another gate. In the window that opens, tick <i>Inside</i> or <i>Outside</i> for each gate to combine: for example inside CD4+ and CD25+, and outside FoxP3+. <i>Parent</i> is the population that the events are taken from. These gates have no outline on the plots. They are in italics in the hierarchy, where you can edit or delete them, and you can choose one as the source gate in a plot title. They follow every change to the gates they refer to, and a gate that one of them refers to cannot be deleted.</li>
+<li><b>Copy and paste gates:</b> right-click a gate, on a plot or in the gating hierarchy, and choose <i>Copy</i>, alone or with all gates below it. Then right-click a plot, or a population in the hierarchy, and choose <i>Paste</i>. The copies go below the population that the plot shows, or the one you clicked. Ctrl/Cmd + C copies the gates of the selected plot, or the selected gate in the hierarchy, each with the gates below, and Ctrl/Cmd + V pastes. Pasted gates keep their channels, so a gate that does not fit the axes of the plot gets a plot of its own. A copy whose name is in use is named after its new population, and editing it does not change the original.</li>
+<li>All samples share the same gates, so a change applies to every sample unless you customise the gate for one of them.</li>
+</ul>
+<h4>Gating hierarchy</h4>
+<p>The table beside the plots lists the gates with their statistics for the selected sample. Show or hide it with the button in the toolbar. Right-click it to copy the statistics, or to copy and paste gates.</p>
+'''
+
+raw_data_help_text = '''
+<h3>Raw Data shows the signal of each detector, before unmixing.</h3>
+<p>Select a sample in the sample panel to see it here. Use this tab to check the data and to set the gates of the single stained controls: scatter gates for cells and singlets, and the positive and negative gates that the spectral model uses. Analyse your samples in the Unmixed Data tab.</p>
+''' + plots_and_gates_help_text
+
+unmixed_data_help_text = '''
+<h3>Unmixed Data shows the amount of each fluorophore, after unmixing.</h3>
+<p>Select a sample in the sample panel to see it here. This is where to gate and analyse your samples. It needs a spectral model: set one up in the Spectral Process tab first.</p>
+''' + plots_and_gates_help_text
+
+sample_panel_help_text = '''
+<h3>The sample panel lists the samples of the experiment.</h3>
+<ul>
+<li>Click a sample to show it in every tab.</li>
+<li>Samples are kept in folders. Folders can be used as groups in statistical comparisons. To make or move folders, open the sample directory with the button above the list, then press Refresh.</li>
+<li>The droplet beside a sample shows what it is: green for beads, blue for unstained cells, split for unstained beads and empty for a sample without events yet.</li>
+<li>Right-click a sample to rename, move or delete it, to make a report, or to mark it as unstained or as beads. Mark your unstained samples: the spectral model and the autofluorescence tools list only those that are marked.</li>
+<li>The buttons above the list add samples, make a report of the selected sample and export the unmixed samples as FCS files.</li>
+</ul>
+'''
+
+acquisition_help_text = '''
+<h3>The acquisition panel runs the cytometer.</h3>
+<ol>
+<li><b>Initialise</b> switches on the laser and the sheath flow. Pressing it again puts the instrument on standby, which also happens by itself after 10 minutes without use.</li>
+<li>Select or add the sample to record in the sample panel, and set the sample flow rate.</li>
+<li><b>Start Acquisition</b> primes the sample line, brings the sample up to speed, lets the flow settle and then records.</li>
+<li><b>Stop Acquisition</b> ends the recording and runs the pump backwards for a moment to clear the line. <b>Restart Acquisition</b> discards the events recorded so far and begins again.</li>
+<li><b>Flush</b> washes the sample line and <b>Backflush</b> clears it by pumping backwards. Use them between samples or when the line is blocked.</li>
+</ol>
+<p>Speeds and times for priming, flushing and settling are in the Cytkit Hardware tab.</p>
+'''
+
+gains_help_text = '''
+<h3>The gains panel sets how sensitive each fluorescence detector is.</h3>
+<p>A higher gain (detector bias) makes every signal brighter, including the background. Set the gains so that dim stains stand clear of zero and the brightest events stay on scale. Keep the same gains for the controls and the samples: the spectral model is only right for the gains it was measured with.</p>
+<p>Start from <b>Default AB</b> for antibody staining or <b>Default xFP</b> for fluorescent proteins, then adjust all channels together or open <b>Individual Channels</b>. The gains do not affect forward and side scatter.</p>
+'''
+
+oscilloscope_help_text = '''
+<h3>The oscilloscope shows the raw signals as particles cross the laser.</h3>
+<p>Each trace is one channel: the signal in microvolts against time in microseconds. Use it to check that the laser and flow are aligned, that particles are being detected, and that the threshold is right.</p>
+<ul>
+<li>A good particle signal is one smooth, single peak that appears in all channels at the same time.</li>
+<li>Traces with no peak mean that the threshold is so low that it is set off by noise. Raise it in Instrument Configuration.</li>
+<li>Two peaks in one trace mean that two particles passed close together. Lower the sample flow rate or dilute the sample.</li>
+<li><b>Subtract Baselines</b> takes the resting level of each channel away, so that all traces start at zero.</li>
+</ul>
+'''
+
+app_configuration_help_text = '''
+<h3>These settings apply to Honeychrome as a whole, for every experiment.</h3>
+<p>They cover how plots look and how they are exported, how controls are gated and cleaned automatically, what goes in the sample report, which plugins are switched on, and what is sent to the developers. Right-click a setting to read what it does. Settings of one experiment are in Experiment Settings.</p>
+'''
+
+instrument_configuration_help_text = '''
+<h3>These settings tell Honeychrome how to detect particles on your cytometer.</h3>
+<p>The instrument watches the peak detection channel and records a particle each time its signal rises above the threshold. If too much debris or noise is recorded, raise the threshold; if small particles are missed, lower it. The volume calibration turns pump steps into microlitres. More settings are in the Cytkit Hardware tab.</p>
+'''
+
+experiment_settings_help_text = '''
+<h3>These settings belong to the open experiment.</h3>
+<p>Set the folders where its FCS files are. Click a folder box to choose a folder. A folder outside the experiment is not copied: Honeychrome makes a link to it, so keep the original folder where it is.</p>
 '''

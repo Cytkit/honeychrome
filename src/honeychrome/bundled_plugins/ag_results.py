@@ -1883,7 +1883,8 @@ def statistics_tables(stats: dict, labels: dict | None = None,
     """The statistics run as tables: {'frequencies', 'counts', 'markers'}
     for the tests that were run (every comparison, with a population label
     and, for markers, the antigen), plus 'values_frequencies' (samples ×
-    populations, % of the denominator) and 'values_markers'. Counts tested
+    populations, % of the denominator) and 'values_markers'; a mixed chimera
+    run adds '_differences' tables of the donor differences. Counts tested
     against the parent carry a 'counts_only_hit' column
     (``counts_only_hits``)."""
     labels = labels or {}
@@ -1905,20 +1906,26 @@ def statistics_tables(stats: dict, labels: dict | None = None,
             df['counts_only_hit'] = [(c, f) in only for c, f in zip(df['comparison'], df['feature'])]
         out[name] = df
     values = stats.get('freq_values')
+    rows = (stats.get('chimera') or {}).get('rows')
+
+    def _add_values(name, table):
+        # A donor comparison has rows of values and, in a table of their
+        # own because their unit differs, rows of donor differences.
+        table.insert(0, 'group', list(stats.get('group_vec') or [''] * len(table)))
+        table.index.name = 'sample'
+        if rows:
+            donor = np.array([bool(rows[s][1]) for s in table.index])
+            out[f'{name}_differences'] = table[~donor]
+            table = table[donor]
+        out[name] = table
     if values is not None:
-        vf = values.rename(columns=lambda c: labels.get(c, c)).copy()
-        vf.insert(0, 'group', list(stats.get('group_vec') or [''] * len(vf)))
-        vf.index.name = 'sample'
-        out['values_frequencies'] = vf
+        _add_values('values_frequencies', values.rename(columns=lambda c: labels.get(c, c)).copy())
     mvalues = stats.get('marker_values')
     if mvalues is not None:
         def _label(feature):
             pop, _sep, ch = str(feature).partition(FEATURE_SEP)
             return f"{labels.get(pop, pop)} | {antigens.get(ch, ch)}"
-        vm = mvalues.rename(columns=_label).copy()
-        vm.insert(0, 'group', list(stats.get('group_vec') or [''] * len(vm)))
-        vm.index.name = 'sample'
-        out['values_markers'] = vm
+        _add_values('values_markers', mvalues.rename(columns=_label).copy())
     for key, name in (('anova_freq', 'variance_frequencies'),
                       ('anova_markers', 'variance_markers')):
         df = stats.get(key)
