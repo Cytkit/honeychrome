@@ -18,6 +18,11 @@ is positive further up the line. They count for a gate above them only when
 a marker between the two is positive on them (``stand_in``, set by
 ag_gating_plan.build_gates).
 
+A part of a cell type, such as the PD-1+ cells of the central memory T cells
+(``subset``, set there too), does not count for the gates above it: the cell
+type itself does. Without CCR7, the PD-1+ central memory cells also hold the
+effector memory cells, and dead cells are bright in many channels.
+
 Method
 ------
 A population runs on past a threshold up to the first of three places: the
@@ -227,7 +232,8 @@ class _Check:
                          and not ag_core.is_shape_boundary(result.boundaries[n])}
         self.keys = [ag_core.population_key(n, p) for n in self.built
                      if plain[n].get('gate_type') != 'replicate'
-                     for p in ag_core.population_regions(self.by_name[n])]
+                     for p in ag_core.population_regions(self.by_name[n])
+                     if not ((self.by_name[n].get('populations') or {}).get(p) or {}).get('subset')]
         self.conditions = {k: _conditions(k, self.by_name) for k in self.keys}
         self._seen: dict = {}
 

@@ -533,6 +533,64 @@ def test_a_cell_type_told_only_by_a_missing_marker_does_not_move_the_gate_above_
     assert 's/memory' in checked(gates, trained, data, index, 'live')
 
 
+def test_a_part_of_a_cell_type_does_not_move_the_gates_above_it():
+    """CM and EM cells differ in C alone. The P+ ones are found in both."""
+    r = np.random.default_rng(1)
+    kind = r.choice(3, 20000, p=[.5, .2, .3])                 # naive, CM, EM
+    data = np.column_stack([
+        r.normal(np.array((.6, .6, .25))[kind], .05), r.normal(np.array((.7, .2, .2))[kind], .05),
+        np.where((kind > 0) & (r.random(len(kind)) < .5), .8, .2) + r.normal(0, .03, len(kind))])
+    index = {'C': 0, 'R': 1, 'P': 2}
+
+    def gates(subset):
+        memory = _gate('m', 'C', 'mixture', populations={'CM': 'x+y-', 'EM': 'x-y-'})
+        memory.update(gate_type='2dsep', gate_marker_y='R')
+        part = _gate('p', 'P', 'mixture', 'm/CM', {'P+': 'above'})
+        if subset:
+            part['populations']['P+']['subset'] = True
+        return [memory, part]
+    own = ag.train_boundaries(gates(True), data, index)
+
+    def checked(subset):
+        return {c['population'] for c in backgating.backgate_checks(gates(subset), own, data, index,
+                                                                    ['m'])}
+    assert 'p/P+' in checked(False) and 'p/P+' not in checked(True)
+    out = backgating.train_with_backgating(gates(True), data, index)
+    assert not [m for m in out['moves'] if m['gate'] == 'm']
+
+
+def test_a_plan_marks_the_parts_of_a_cell_type():
+    row = gating_plan.row
+    plan = [row(['T cell'], 'CD3+', 'T cell'), row(['T cell', 'CD4'], 'CD4+;CD8-', 'CD4'),
+            row(['T cell', 'CD8'], 'CD4-;CD8+', 'CD8'), row(['T cell', 'CD8', 'CD8 PD1+'], 'PD1+'),
+            row(['T cell', 'CD8', 'CD8 PD1+', 'CD8 PD1+CCR7+'], 'CCR7+'),
+            row(['T cell', 'CD8', 'CD8 CD38+PD1+'], 'CD38+;PD1+')]
+    panel = ['FSC-A', 'FSC-H', 'SSC-A', 'Viability', 'CD3', 'CD4', 'CD8', 'CCR7', 'CD38', 'PD1']
+    defs = gating_plan.build_gates(plan, {a: a for a in panel}, 'human')['gate_defs']
+    marked = {p for g in defs for p, v in g['populations'].items() if v.get('subset')}
+    assert marked == {'CD8 PD1+', 'CD8 PD1+CCR7+', 'CD8 CD38+PD1+'}
+    plan = [row(['T'], 'CD3+', 'T cell'), row(['T', 'CD8'], 'CD8+', 'CD8'), row(['T', 'own'], 'x')]
+    assert not gating_plan.is_part_of_type(plan[2]['path'], 2, plan)
+
+
+def test_the_tail_beside_double_negative_cells_is_that_of_the_dimmest_group():
+    r = np.random.default_rng(1)
+    line = np.array([[0, .5], [1, .6]])
+
+    def cut(values, tail):
+        other = r.normal(.3, .05, len(values))
+        return float(ag.curve_values(ag.lower_beside_negatives(line, values, other, .5, .58,
+                                                               tail, 100), .3))
+    # A few dimmer cells form a peak of their own below the negatives.
+    few = np.r_[r.normal(.28, .04, 3000), r.normal(.05, .015, 150)]
+    assert cut(few, .01) < .5 and np.mean(few > cut(few, .01)) < .02
+    # CD8 dim T cells of the gut epithelium outnumber the CD4- CD8- ones.
+    dim = np.r_[r.normal(.22, .03, 1000), r.normal(.43, .03, 2000)]
+    assert .28 < cut(dim, 1e-3) < .36
+    assert ag.dimmest_peak(dim) == pytest.approx(.22, abs=.01)
+    assert ag.dimmest_peak(dim[:1000]) == ag.kde_mode(dim[:1000])
+
+
 def test_a_plan_marks_cell_types_told_only_by_a_missing_marker():
     def marked(antigens, cd8):
         plan = [gating_plan.row(['T cell'], 'CD3+', 'T cell'),

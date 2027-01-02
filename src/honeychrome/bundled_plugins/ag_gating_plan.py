@@ -184,6 +184,23 @@ def is_stand_in(cell_type: str | None, signs, known: dict, db: GatingDatabase) -
     return any(s != '-' and known.get(plain_marker(m), '-') == '-' for m, s in parse_signs(first))
 
 
+def is_part_of_type(path: str, n_markers: int, plan) -> bool:
+    """Whether the population at *path* of *plan*, defined by *n_markers*
+    markers, is only a part of the cell type above it, as the PD-1+ cells
+    among central memory T cells: it has no cell type of its own and none
+    below it, and one marker defines it or the nearest cell type above it is
+    not divided into other cell types. Such cells lie wherever the cell type
+    does, so backgating does not place the gates above by them."""
+    typed = [r['path'] for r in plan if r['cell_type']]
+
+    def below(p):
+        return any(t.startswith(p + SEP) for t in typed)
+    if path in typed or below(path):
+        return False
+    above = [t for t in typed if path.startswith(t + SEP)]
+    return n_markers == 1 or bool(above) and not below(max(above, key=len))
+
+
 # ---------------------------------------------------------------------------
 # Plans from cell types
 # ---------------------------------------------------------------------------
@@ -853,6 +870,8 @@ class _Builder:
         elif is_stand_in(r['cell_type'], signs, known, self.db) \
                 or (on['type'] and STACKED_PARENTS.get(r['cell_type']) == on['type']):
             self.gates[key[0]]['populations'][key[1]]['stand_in'] = True
+        elif is_part_of_type(r['path'], len(signs), self.plan):
+            self.gates[key[0]]['populations'][key[1]]['subset'] = True
         return key, extend_signs(known, definition)
 
     # definitions -------------------------------------------------------------

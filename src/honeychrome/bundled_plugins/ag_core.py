@@ -376,6 +376,10 @@ SLOPE_AUTO_SHIFT = 1.0
 # the upper point of a split boundary.
 SLOPE_DENSITY_EVENTS = 20_000
 SLOPE_EASE_POINTS = 12
+# Groups of cells negative for both markers (dimmest_peak): smallest share of the
+# cells in one, and highest density between two as a share of the lower peak.
+SLOPE_GROUP_SHARE = 0.1
+SLOPE_GROUP_VALLEY = 0.8
 # Points along a sloped threshold when it is drawn or exported.
 CURVE_POINTS = 64
 # Exported polygons of sloped thresholds reach this many axis spans past the
@@ -2253,6 +2257,30 @@ def fit_split_threshold(values: np.ndarray, cond: np.ndarray, algorithm: str,
     return (beside(knots) if auto else knots), ''
 
 
+def dimmest_peak(x: np.ndarray, share: float = SLOPE_GROUP_SHARE,
+                 valley: float = SLOPE_GROUP_VALLEY) -> float:
+    """Density peak of the dimmest group of cells that holds at least *share*
+    of *x*. Two peaks are two groups where the density between them falls
+    below *valley* times the lower one. The highest peak (kde_mode) where no
+    group is large enough."""
+    from scipy.signal import find_peaks
+    x = np.asarray(x, dtype=float)
+    if len(x) < 3 or float(x.max()) == float(x.min()):
+        return kde_mode(x)
+    grid, density = _kde_grid(x)
+    top, start = None, -np.inf
+    for p in find_peaks(density)[0]:
+        if top is not None:
+            low = top + int(np.argmin(density[top:p + 1]))
+            if density[low] < valley * min(density[top], density[p]):
+                if np.mean((x > start) & (x <= grid[low])) >= share:
+                    return float(grid[top])
+                top, start = None, grid[low]
+        if top is None or density[p] > density[top]:
+            top = p
+    return float(grid[top]) if top is not None and np.mean(x > start) >= share else kde_mode(x)
+
+
 def lower_beside_negatives(knots: np.ndarray | None, values: np.ndarray, cond: np.ndarray,
                            straight: float, split: float, tail_fraction: float,
                            min_events: int) -> np.ndarray | None:
@@ -2265,15 +2293,21 @@ def lower_beside_negatives(knots: np.ndarray | None, values: np.ndarray, cond: n
     cells (*straight*, and *split* for the other marker), which tells the two
     sides of the other marker apart. On the side negative for the other
     marker the threshold is then the robust tail of the cells negative for
-    both, where that is lower than the line. From the densest place of these
-    cells on the other channel the line bends up, and it joins the line as it
-    was at *split*. Unchanged with fewer than *min_events* cells negative for
+    both, where that is lower than the line. The tail is measured from the peak
+    of the dimmest group that holds a fair share of these cells
+    (dimmest_peak): a few dimmer cells can form a small peak below the
+    negatives, and dim cells, such as CD8 dim T cells of the gut, a higher one
+    above them. From the densest place of these cells on the other channel the
+    line bends up, and it joins the line as it was at *split*. Unchanged with fewer than *min_events* cells negative for
     both, or a tail that is not lower; otherwise the line as it was is in a
     third column (see shift_knots)."""
+    from scipy.stats import norm
     both = (values < straight) & (cond < split)
     if knots is None or int(both.sum()) < min_events:
         return knots
-    level = threshold_robust_tail(values[both], tail_fraction)
+    peak = dimmest_peak(values[both])
+    level = peak + float(norm.ppf(1.0 - min(max(float(tail_fraction), 1e-12), 0.5))) \
+        * negative_spread(values[both], peak)
     start = kde_mode(cond[both])
     if not (level < float(curve_values(knots, start)) and start < split):
         return knots
